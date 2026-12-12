@@ -41,7 +41,7 @@ pub fn nextSyncReq() u32 {
 
 /// A subscribed-or-subscribable sync participant.
 pub fn isSyncPeer(cl: *const Client) bool {
-    return !cl.isRemote() and cl.state == .ready and cl.hello_done and cl.has(.cookie_sync);
+    return !cl.observer and !cl.isRemote() and cl.state == .ready and cl.hello_done and cl.has(.cookie_sync);
 }
 
 pub fn syncPeerCount() usize {
@@ -55,8 +55,7 @@ pub fn syncPeerCount() usize {
 
 pub fn enableSyncOn(cl: *Client) void {
     if (cl.sync_enabled or !isSyncPeer(cl)) return;
-    cl.post(proto.CookieSyncEnable{ .enable = 1 });
-    cl.sync_enabled = true;
+    cl.sync_enabled = cl.postChecked(proto.CookieSyncEnable{ .enable = 1 });
 }
 
 /// An instance finished its handshake: with two or more peers alive
@@ -76,9 +75,29 @@ pub fn cookieSyncOnReady(cl: *Client) void {
 }
 
 pub fn requestSeed(target: *Client, context: u32) void {
+    requestPage(target, context, 0);
+}
+
+fn requestPage(target: *Client, context: u32, cursor: u32) void {
+    const src = &host_mod.g_client;
+    if (!isSyncPeer(src) or !isSyncPeer(target)) return;
+    g_seed_jobs.ensureUnusedCapacity(src.gpa, 1) catch return;
     const req = nextSyncReq();
-    g_seed_jobs.append(host_mod.g_client.gpa, .{ .req = req, .target = target, .context = context }) catch return;
-    host_mod.g_client.post(proto.CookieDumpReq{ .req = req, .context = context, .cursor = 0 });
+    // A write failure synchronously cancels every job on this connection.
+    if (!src.postChecked(proto.CookieDumpReq{ .req = req, .context = context, .cursor = cursor })) return;
+    g_seed_jobs.appendAssumeCapacity(.{ .req = req, .target = target, .context = context });
+}
+
+pub fn cookieSyncOnDisconnect(cl: *Client) void {
+    if (cl == &host_mod.g_client) {
+        g_seed_jobs.clearAndFree(cl.gpa);
+        return;
+    }
+    var i = g_seed_jobs.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (g_seed_jobs.items[i].target == cl) _ = g_seed_jobs.swapRemove(i);
+    }
 }
 
 /// A jar changed in `src`: replay it into every other peer. The helper
@@ -117,23 +136,15 @@ pub fn onCookieDump(src: *Client, ev: proto.EvCookieDump) void {
         }
     }
     const i = idx orelse return;
-    const job = g_seed_jobs.items[i];
-    if (ev.ok == 0 or !isSyncPeer(job.target)) {
-        _ = g_seed_jobs.swapRemove(i);
-        return;
-    }
+    // Applying a cookie can disconnect the target and mutate the list.
+    const job = g_seed_jobs.swapRemove(i);
+    if (ev.ok == 0 or !isSyncPeer(job.target)) return;
     for (ev.cookies) |ck| {
         var ubuf: [1024]u8 = undefined;
         const url = cookieUrl(&ubuf, ck) orelse continue;
         applyTo(job.target, job.context, 0, url, ck);
     }
-    if (ev.more != 0) {
-        const req = nextSyncReq();
-        g_seed_jobs.items[i].req = req;
-        host_mod.g_client.post(proto.CookieDumpReq{ .req = req, .context = job.context, .cursor = ev.next_cursor });
-    } else {
-        _ = g_seed_jobs.swapRemove(i);
-    }
+    if (ev.more != 0) requestPage(job.target, job.context, ev.next_cursor);
 }
 
 /// The url a dumped cookie is applied under: its domain (dot-less) and
@@ -170,4 +181,46 @@ test "a dumped cookie is applied under the url its attributes imply" {
     var nodomain = base;
     nodomain.domain = "";
     try t.expect(cookieUrl(&buf, nodomain) == null);
+}
+
+test "cookie seed jobs belong to both connections and require a successful post" {
+    const t = std.testing;
+    const c = @import("../../c.zig").c;
+    const src = &host_mod.g_client;
+    const saved = src.*;
+    const saved_req = g_sync_req;
+    src.* = .{ .state = .ready, .hello_done = true };
+    src.prepare(t.allocator);
+    src.caps.insert(.cookie_sync);
+    defer {
+        cookieSyncOnDisconnect(src);
+        src.out.deinit();
+        src.* = saved;
+        g_sync_req = saved_req;
+    }
+    var a: Client = .{ .state = .ready, .hello_done = true, .caps = src.caps };
+    var b = a;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(0, @import("../../util/platform.zig").socketpairCloexec(&pair));
+    defer _ = c.close(pair[1]);
+    src.fd = pair[0];
+    defer if (src.fd >= 0) {
+        _ = c.close(src.fd);
+    };
+    requestSeed(&a, 0);
+    requestSeed(&b, 1);
+    requestSeed(&a, 2);
+    try t.expect(g_seed_jobs.items.len == 3);
+    cookieSyncOnDisconnect(&a);
+    try t.expect(g_seed_jobs.items.len == 1 and g_seed_jobs.items[0].target == &b);
+    requestSeed(&b, 3);
+    _ = c.close(src.fd);
+    src.fd = -1;
+    onCookieDump(src, .{ .req = g_seed_jobs.items[0].req, .context = 1, .ok = 1, .cursor = 0, .next_cursor = 1, .more = 1, .total = 2, .cookies = &.{} });
+    try t.expect(src.state == .unavailable and g_seed_jobs.capacity == 0);
+    src.state = .ready;
+    src.hello_done = true;
+    src.caps.insert(.cookie_sync);
+    requestSeed(&a, 0);
+    try t.expect(src.state == .unavailable and g_seed_jobs.capacity == 0);
 }

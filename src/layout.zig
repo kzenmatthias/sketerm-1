@@ -108,6 +108,8 @@ pub const TabSpec = struct {
 pub const Layout = struct {
     version: u32 = 2,
     tabs: []const TabSpec,
+    /// Index among saved tabs, independent of pinning and skipped transient tabs.
+    selected_tab: ?u32 = null,
 };
 
 // NOTE: a `cwdOfPid` used to live here as well as in the daemon, and the
@@ -353,8 +355,9 @@ test "round trip preserves tab-tree nesting; old files load flat" {
         .{ .title = "child", .tree = .{ .pane = .{ .cwd = "/", .command = &cmd } }, .tree_parent = 0 },
         .{ .title = "root2", .tree = .{ .pane = .{ .cwd = "/", .command = &cmd } } },
     };
-    const parsed = try rt.cycle("tree.json", .{ .tabs = &tabs });
+    const parsed = try rt.cycle("tree.json", .{ .tabs = &tabs, .selected_tab = 2 });
     defer parsed.deinit();
+    try std.testing.expectEqual(@as(?u32, 2), parsed.value.selected_tab);
     try std.testing.expectEqual(@as(?u32, null), parsed.value.tabs[0].tree_parent);
     try std.testing.expectEqual(true, parsed.value.tabs[0].collapsed);
     try std.testing.expectEqual(@as(?u32, 0), parsed.value.tabs[1].tree_parent);
@@ -370,6 +373,7 @@ test "round trip preserves tab-tree nesting; old files load flat" {
     ;
     const old_parsed = try rt.loadRaw("oldtree.json", old_json);
     defer old_parsed.deinit();
+    try std.testing.expectEqual(@as(?u32, null), old_parsed.value.selected_tab);
     try std.testing.expectEqual(@as(?u32, null), old_parsed.value.tabs[0].tree_parent);
     try std.testing.expectEqual(false, old_parsed.value.tabs[0].collapsed);
 }

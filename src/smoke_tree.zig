@@ -165,12 +165,12 @@ fn rowAt(l: Listing, pos: u32) ?Row {
     return null;
 }
 
-/// A collapsed top-level `d-NNN` with `NNN % 4 == kind`, in the middle
-/// of the visible rows so its children land on screen.
-fn pickDir(l: Listing, kind: u32, path_buf: []u8) ?[]const u8 {
-    const lo = l.rows.len / 4;
-    const hi = l.rows.len / 2 + 2;
-    for (l.rows[lo..@min(hi, l.rows.len)]) |r| {
+/// Pick a collapsed top-level `d-NNN` with room for the rows the stage visits.
+fn pickDir(l: Listing, kind: u32, below: usize, path_buf: []u8) ?[]const u8 {
+    // Expanded children can fill the middle of a shorter viewport. Search
+    // all usable rows, excluding clipped edges and leaving a row above.
+    if (l.rows.len < below + 4) return null;
+    for (l.rows[2 .. l.rows.len - below - 1]) |r| {
         if (r.depth != 0 or r.expanded or r.expander_x == 0) continue;
         const base = std.fs.path.basename(r.path);
         if (base.len != 5 or !std.mem.startsWith(u8, base, "d-")) continue;
@@ -222,7 +222,7 @@ fn collapseUnderStage(app: *appdrive.App) ?[]const u8 {
     const s0 = rows(app, "collapse under the cursor") orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 3, &pb) orelse return "no suitable directory on screen";
+    const path = pickDir(s0.value.listing, 3, 3, &pb) orelse return "no suitable directory on screen";
     const t = findRow(s0.value.listing, path).?;
     say("collapse under the cursor: {s}, Right, Down, chevron", .{std.fs.path.basename(path)});
     app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
@@ -262,7 +262,7 @@ fn collapseLeftStage(app: *appdrive.App) ?[]const u8 {
     const s0 = rows(app, "collapse with Left") orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 3, &pb) orelse return "no suitable directory on screen";
+    const path = pickDir(s0.value.listing, 3, 3, &pb) orelse return "no suitable directory on screen";
     const t = findRow(s0.value.listing, path).?;
     say("collapse with Left: {s}, Right, Down, Ctrl+Up, Left, Shift+Down", .{std.fs.path.basename(path)});
     app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
@@ -309,7 +309,7 @@ fn collapseMultiStage(app: *appdrive.App) ?[]const u8 {
     const s0 = rows(app, "collapse a multi-selection") orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 3, &pb) orelse return "no suitable directory on screen";
+    const path = pickDir(s0.value.listing, 3, 3, &pb) orelse return "no suitable directory on screen";
     const t = findRow(s0.value.listing, path).?;
     const above = (if (t.pos == 0) null else rowAt(s0.value.listing, t.pos - 1)) orelse return "no row above the directory";
     var above_buf: [512]u8 = undefined;
@@ -385,7 +385,8 @@ fn aboveStage(app: *appdrive.App) ?[]const u8 {
     const s0 = rows(app, "cursor below") orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 1, &pb) orelse return "no suitable directory on screen";
+    // Select three below, insert one above the selection, then step Down.
+    const path = pickDir(s0.value.listing, 1, 5, &pb) orelse return "no suitable directory on screen";
     const d = findRow(s0.value.listing, path).?;
     const r = rowAt(s0.value.listing, d.pos + 3) orelse return "no row three below";
     var r_buf: [512]u8 = undefined;
@@ -446,7 +447,7 @@ fn clickStage(app: *appdrive.App, kind: u32, children: u32, label: []const u8) ?
     const s0 = rows(app, label) orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, kind, &pb) orelse return "no suitable directory on screen";
+    const path = pickDir(s0.value.listing, kind, children, &pb) orelse return "no suitable directory on screen";
     const t = findRow(s0.value.listing, path).?;
     say("{s}: clicking the chevron of {s}", .{ label, std.fs.path.basename(path) });
     app.click(g_win, t.expander_x, t.expander_y, 1) catch return "click failed";
@@ -475,7 +476,7 @@ fn keyStage(app: *appdrive.App, kind: u32, children: u32, label: []const u8) ?[]
     const s0 = rows(app, label) orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, kind, &pb) orelse return "no suitable directory on screen";
+    const path = pickDir(s0.value.listing, kind, children, &pb) orelse return "no suitable directory on screen";
     const t = findRow(s0.value.listing, path).?;
     say("{s}: selecting {s}, then Right", .{ label, std.fs.path.basename(path) });
     app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
@@ -526,7 +527,7 @@ fn nestedStage(app: *appdrive.App) ?[]const u8 {
     const s0 = rows(app, "nested") orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 2, &pb) orelse return "no suitable directory on screen";
+    const path = pickDir(s0.value.listing, 2, 3, &pb) orelse return "no suitable directory on screen";
     const t = findRow(s0.value.listing, path).?;
     say("nested: selecting {s}, Right, down to inner, Right", .{std.fs.path.basename(path)});
     app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
@@ -572,7 +573,7 @@ fn emptyStage(app: *appdrive.App) ?[]const u8 {
     const s0 = rows(app, "empty") orelse return "no rows";
     defer s0.deinit();
     var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 0, &pb) orelse return "no suitable directory on screen";
+    const path = pickDir(s0.value.listing, 0, 1, &pb) orelse return "no suitable directory on screen";
     const t = findRow(s0.value.listing, path).?;
     say("empty: selecting {s}, then Right", .{std.fs.path.basename(path)});
     app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
@@ -761,7 +762,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (pid < 0) return fail("fork", .{});
     if (pid == 0) {
         platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", "dev.sker.sketerm.treesmoke", 1);
+        var id_buf: [64]u8 = undefined;
+        const app_id = std.fmt.bufPrintSentinel(&id_buf, "dev.sker.sketerm.treesmoke.p{d}", .{c.getpid()}, 0) catch c._exit(127);
+        _ = c.setenv("SKETERM_APP_ID", app_id.ptr, 1);
         _ = c.setenv("WAYLAND_DISPLAY", &wl_z, 1);
         _ = c.setenv("GDK_BACKEND", "wayland", 1);
         _ = unsetEnv("DISPLAY");

@@ -113,7 +113,7 @@ pub const PickerHooks = struct {
 /// The session a view borrows its host's connection from.
 pub const Lender = struct {
     /// Liveness fence of the lending pane's Terminal.
-    drain: *DrainHandle,
+    drain: DrainHandle,
     /// The lender's host in browser form (owned by the view).
     host: ?[]u8,
 };
@@ -199,6 +199,7 @@ pub const BrowserView = struct {
     pending_history: std.ArrayList(PendingHistory) = .empty,
     /// Batch renames (and their undo/redo) waiting for replies.
     rename_runs: std.ArrayList(*RenameRun) = .empty,
+    next_history_batch: u64 = 1,
     history_busy: bool = false,
     search_bar: *c.GtkWidget = undefined,
     search_entry: *c.GtkEntry = undefined,
@@ -737,7 +738,6 @@ pub const BrowserView = struct {
     pub const performUndo = @import("ops.zig").performUndo;
     pub const performRedo = @import("ops.zig").performRedo;
     pub const beginHistory = @import("ops.zig").beginHistory;
-    pub const deferHistory = @import("ops.zig").deferHistory;
     pub const finishHistory = @import("ops.zig").finishHistory;
     pub const restoreHistory = @import("ops.zig").restoreHistory;
     pub const updateTrashResult = @import("ops.zig").updateTrashResult;
@@ -941,7 +941,7 @@ pub const BrowserView = struct {
     /// same connections, no pane coupling. The caller (PickerWindow)
     /// owns teardown: destroy the widget tree, then call deinit()
     /// once the destroy has unwound. `hooks` must outlive the view.
-    pub fn attachForPicker(allocator: std.mem.Allocator, hooks: *PickerHooks, start_spec: ?[]const u8, lender: ?*DrainHandle) !*BrowserView {
+    pub fn attachForPicker(allocator: std.mem.Allocator, hooks: *PickerHooks, start_spec: ?[]const u8, lender: ?DrainHandle) !*BrowserView {
         const self = try createCommon(allocator, hooks);
         // Before the first tab: its host connection is the lent one.
         if (lender) |drain| self.adoptLender(drain);
@@ -958,9 +958,8 @@ pub const BrowserView = struct {
         return self;
     }
 
-    fn adoptLender(self: *BrowserView, drain: *DrainHandle) void {
-        if (!drain.alive.load(.acquire)) return;
-        const term = drain.terminal orelse return;
+    fn adoptLender(self: *BrowserView, drain: DrainHandle) void {
+        const term = drain.resolve() orelse return;
         const remote = term.remote orelse return;
         const paths = @import("../../filebrowser/paths.zig");
         const host = paths.browserHost(remote.host);
@@ -1088,6 +1087,12 @@ pub const BrowserView = struct {
         if (widgets_dead) self.widgets_dead = true;
         self.verifyInlineRenameTeardown(null, "view");
         self.cancelInlineRename(null);
+        if (!self.widgets_dead) {
+            for (self.tabs.items) |tab| {
+                tab.releaseSorter();
+                @import("colview.zig").clearColumns(tab);
+            }
+        }
         self.fenceWidgets();
     }
 

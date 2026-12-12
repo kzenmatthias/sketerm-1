@@ -125,10 +125,24 @@ const STATUS_SEP = "  \u{2014}  ";
 // Per-tab state
 // ======================================================================
 
+pub fn saveSnapshot(tab: *const ETab, alloc: std.mem.Allocator) ?[]u8 {
+    // Save As rebinds *after* the write; the old server's capabilities
+    // say nothing about the destination's didSave contract.
+    if (tab.save_as_spec == null) {
+        const st = tab.lsp orelse return null;
+        if (st.conn) |cn| {
+            if (cn.sess.state == .ready and !cn.sess.caps.save_include_text) return null;
+        } else if (st.pending_save == null) return null;
+    }
+    return tab.doc.textAlloc(alloc) catch null;
+}
+
 pub const TabState = struct {
     alloc: std.mem.Allocator,
     tab: *ETab,
     conn: ?*Conn = null,
+    /// Latest successful save while the destination is opening or initializing.
+    pending_save: ?[]u8 = null,
     sync: docsync.DocSync,
     diags: diagnostics.Store,
     /// Debounced didChange flush; 0 = idle.
@@ -194,7 +208,13 @@ pub const TabState = struct {
         return self;
     }
 
+    pub fn clearPendingSave(self: *TabState) void {
+        if (self.pending_save) |text| self.alloc.free(text);
+        self.pending_save = null;
+    }
+
     pub fn destroy(self: *TabState) void {
+        self.clearPendingSave();
         self.stopTimers();
         self.sync.deinit();
         self.diags.deinit();
@@ -612,7 +632,7 @@ pub const Manager = struct {
         switch (link.state) {
             .dead => {},
             .up => link.sendOpen(conf, tab),
-            .connecting => link.park(tab.id),
+            .connecting => link.park(tab),
         }
     }
 
@@ -656,6 +676,7 @@ pub const Manager = struct {
             if (st.conn != cn) continue;
             any = true;
             st.conn = null;
+            st.clearPendingSave();
             st.sync.open = false;
             st.passive = false;
             st.diags.clear();
@@ -757,6 +778,7 @@ pub const Manager = struct {
         if (registry.uriOpenElsewhere(cn, st.sync.uri, tab.id)) {
             dbg("{s} is open in another face: passive copy", .{st.sync.uri});
             st.passive = true;
+            st.clearPendingSave();
             return;
         }
         st.passive = false;
@@ -764,6 +786,10 @@ pub const Manager = struct {
         defer self.alloc.free(text);
         dbg("didOpen {s} ({s}, {d} bytes)", .{ st.sync.uri, st.sync.language_id, text.len });
         st.sync.openDocument(&cn.sess, tab.doc.revision, text) catch return;
+        if (st.pending_save) |saved| {
+            cn.sess.didSave(st.sync.uri, saved);
+            st.clearPendingSave();
+        }
         st.dropDecorations();
         cn.pumpWrite();
         self.armDecorations(tab);
@@ -802,6 +828,7 @@ pub const Manager = struct {
 
     /// The tab is closing (or its document was replaced by a reload).
     pub fn detachTab(self: *Manager, tab: *ETab) void {
+        tab.lsp_epoch += 1;
         const st = tab.lsp orelse return;
         if (self.list.open and self.list.tab_id == tab.id) self.closePopup();
         if (self.hover.open) self.closeHover();
@@ -871,14 +898,28 @@ pub const Manager = struct {
         return synchronized and st.conn == cn and cn.sess.state == .ready;
     }
 
-    pub fn onSaved(self: *Manager, tab: *ETab) void {
-        const st = tab.lsp orelse return;
-        const cn = st.conn orelse return;
+    pub fn onSaved(self: *Manager, tab: *ETab, saved_text: ?[]const u8) void {
+        const cn = if (tab.lsp) |st| st.conn else null;
+        if (cn == null or cn.?.sess.state == .initializing or cn.?.sess.state == .idle) {
+            if (cn == null) {
+                const host = paths.parseSpec(tab.spec orelse return).host orelse return;
+                const link = registry.findLink(host) orelse return;
+                if (!link.hasOpen(tab)) return;
+            }
+            const st = tab.lsp orelse TabState.create(self.alloc, tab) orelse return;
+            tab.lsp = st;
+            st.clearPendingSave();
+            if (saved_text) |text| st.pending_save = st.alloc.dupe(u8, text) catch null;
+            return;
+        }
+        const st = tab.lsp.?;
+        st.clearPendingSave();
         if (!self.flushChanges(tab)) return;
-        const text = tab.doc.textAlloc(self.alloc) catch return;
-        defer self.alloc.free(text);
-        cn.sess.didSave(st.sync.uri, text);
-        cn.pumpWrite();
+        // didChange describes the live buffer; didSave must describe the
+        // snapshot that actually reached disk, even after further edits.
+        if (cn.?.sess.caps.save_include_text and saved_text == null) return;
+        cn.?.sess.didSave(st.sync.uri, saved_text orelse "");
+        cn.?.pumpWrite();
     }
 
     /// The document object was replaced (a load/reload): the old
@@ -889,6 +930,7 @@ pub const Manager = struct {
             self.attachTab(tab);
             return;
         };
+        st.clearPendingSave();
         st.diags.clear();
         // Queue AND anchor map, as a pair: the two early returns below
         // skip `noteSent`, and a map describing the dead document would
@@ -1995,10 +2037,12 @@ pub const Manager = struct {
                 .invalid => return false,
                 .numeric => |v| v,
             };
-            const uri = strOf(td.object.get("uri")) orelse continue;
-            const tab = self.tabForUri(cn, uri) orelse continue;
-            const st = tab.lsp orelse continue;
-            if (st.sync.open and !st.sync.acceptsEditVersion(version, tab.doc.revision)) return false;
+            // A numeric version belongs to an open document on this
+            // connection. Never queue its offsets across a reload.
+            const uri = strOf(td.object.get("uri")) orelse return false;
+            const tab = self.tabForUri(cn, uri) orelse return false;
+            const st = tab.lsp orelse return false;
+            if (tab.loading or !st.sync.acceptsEditVersion(version, tab.doc.revision)) return false;
         }
         return true;
     }
@@ -4293,6 +4337,25 @@ const SyncFixture = struct {
     }
 };
 
+test "lsp workspace edit: versioned edits cannot cross a load or reopen a closed document" {
+    var fx: SyncFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var edit = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"documentChanges":[{"textDocument":{"uri":"file:///a.zig","version":1},"edits":[]}]}
+    , .{});
+    defer edit.deinit();
+    const st = fx.tab.lsp.?;
+    try std.testing.expect(fx.mgr.applyWorkspaceEdit(&fx.cn, edit.value).stale);
+    fx.mgr.openDocument(&fx.tab, st);
+    try std.testing.expect(fx.mgr.documentChangesCurrent(&fx.cn, edit.value.object.get("documentChanges").?.array.items));
+    fx.tab.loading = true;
+    try std.testing.expect(fx.mgr.applyWorkspaceEdit(&fx.cn, edit.value).stale);
+    fx.tab.loading = false;
+    fx.view.tabs.clearRetainingCapacity();
+    try std.testing.expect(fx.mgr.applyWorkspaceEdit(&fx.cn, edit.value).stale);
+}
+
 test "lsp sync: a failed didOpen retries from edits and explicit readiness" {
     const t = std.testing;
     for ([_]bool{ false, true }) |from_edit| {
@@ -4316,6 +4379,95 @@ test "lsp sync: a failed didOpen retries from edits and explicit readiness" {
     }
 }
 
+test "lsp sync: replacement during initialization opens only the new text and drops the previous save" {
+    var fx: SyncFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.cn.sess.state = .initializing;
+    fx.cn.sess.caps.save_include_text = true;
+    fx.mgr.onSaved(&fx.tab, "abc");
+    try fx.edit();
+    try std.testing.expectEqualStrings("abc", fx.tab.lsp.?.pending_save.?);
+    const replacement = try Document.initFromBytes(std.testing.allocator, "external");
+    fx.tab.doc.deinit();
+    fx.tab.doc = replacement;
+    fx.mgr.onDocumentReplaced(&fx.tab);
+    fx.cn.sess.state = .ready;
+    fx.mgr.onServerReady(&fx.cn);
+    try fx.expectFrames(&.{"textDocument/didOpen"}, "external");
+}
+
+test "lsp sync: Save As snapshots before rebinding and delivers after didOpen, even during initialization" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |initializing| {
+        var fx: SyncFixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        fx.tab.language.lang = .zig;
+        fx.tab.save_as_spec = @constCast("/new.zig");
+        fx.cn.sess.caps.save_include_text = false;
+        const snapshot = saveSnapshot(&fx.tab, t.allocator) orelse return error.MissingSnapshot;
+        defer t.allocator.free(snapshot);
+        try fx.edit();
+        // Keep the source session alive in a second tab during detach.
+        fx.cn.refs = 2;
+        fx.mgr.detachTab(&fx.tab);
+        fx.tab.spec = fx.tab.save_as_spec;
+        fx.tab.save_as_spec = null;
+        var dest = Conn{
+            .name = @constCast("dest"),
+            .root = @constCast("/"),
+            .root_uri = @constCast("file:///"),
+            .sess = session.Session.init(t.allocator, undefined),
+        };
+        defer dest.sess.deinit();
+        dest.sess.state = if (initializing) .initializing else .ready;
+        dest.sess.caps = fx.cn.sess.caps;
+        dest.sess.caps.save_include_text = true;
+        try t.expect(fx.mgr.bindTabToConn(&fx.tab, &dest));
+        fx.mgr.onSaved(&fx.tab, snapshot);
+        if (initializing) {
+            try t.expectEqual(@as(usize, 0), dest.sess.out.items.len);
+            dest.sess.state = .ready;
+            fx.mgr.onServerReady(&dest);
+        }
+        var reader: rpc.Reader = .{};
+        defer reader.deinit(t.allocator);
+        try reader.feed(t.allocator, dest.sess.out.items);
+        for ([_][]const u8{ "textDocument/didOpen", "textDocument/didSave" }, 0..) |method, i| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, (try reader.next()) orelse return error.MissingFrame, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            try t.expectEqualStrings(method, obj.get("method").?.string);
+            const params = obj.get("params").?.object;
+            const td = params.get("textDocument").?.object;
+            try t.expectEqualStrings("file:///new.zig", td.get("uri").?.string);
+            try t.expectEqualStrings(if (i == 0) "xabc" else "abc", (if (i == 0) td else params).get("text").?.string);
+        }
+        try t.expect(try reader.next() == null);
+    }
+}
+
+test "lsp sync: didSave reports the written snapshot when newer edits are pending" {
+    var fx: SyncFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.cn.sess.caps.save_include_text = true;
+    fx.mgr.openDocument(&fx.tab, fx.tab.lsp.?);
+    fx.cn.sess.out.clearRetainingCapacity();
+    try fx.edit();
+    fx.mgr.onSaved(&fx.tab, "abc");
+    var reader: rpc.Reader = .{};
+    defer reader.deinit(std.testing.allocator);
+    try reader.feed(std.testing.allocator, fx.cn.sess.out.items);
+    _ = (try reader.next()) orelse return error.MissingFrame;
+    const body = (try reader.next()) orelse return error.MissingFrame;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("textDocument/didSave", parsed.value.object.get("method").?.string);
+    try std.testing.expectEqualStrings("abc", parsed.value.object.get("params").?.object.get("text").?.string);
+}
+
 test "lsp sync: failed changes block requests and save until current text is queued" {
     const t = std.testing;
     for ([_]bool{ false, true }) |snapshot_failure| {
@@ -4335,7 +4487,7 @@ test "lsp sync: failed changes block requests and save until current text is que
         try t.expect(!fx.mgr.requestOutlineSymbols());
         fx.mgr.refreshDecorations(&fx.tab);
         fx.mgr.requestCompletion(.invoked);
-        fx.mgr.onSaved(&fx.tab);
+        fx.mgr.onSaved(&fx.tab, null);
         const r = Manager.Ready{ .tab = &fx.tab, .st = st, .cn = &fx.cn };
         try t.expect(Manager.queueRequest(r, .hover, "textDocument/hover", "{}", fx.tab.doc.revision, 0) == null);
         try t.expect(st.sync.hasPendingChanges());

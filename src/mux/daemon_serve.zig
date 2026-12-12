@@ -715,6 +715,39 @@ fn testClient(d: *Daemon, id: u32) !*Client {
     return cl;
 }
 
+test "attach after a fast exit preserves negotiated identity and final screen ordering" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try a.create(Daemon);
+    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
+    defer d.deinit();
+    const s = try d.spawnSession(.{ .name = "brief", .argv = &.{ "/bin/sh", "-c", "exit 7" }, .local = true, .rows = 2, .cols = 8 });
+    try d.sessions.append(a, s);
+    s.exited = true;
+    s.exit_status = 7;
+    for ([_]bool{ true, false }) |identity_first| {
+        const cl = try testClient(d, if (identity_first) 1 else 2);
+        d.attachClientToSession(cl, s, .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 1, .identity_first = identity_first }, "test");
+        var frames = cl.wbuf.items;
+        if (identity_first) {
+            const meta = (try wire.peelFrame(frames)).?;
+            try t.expectEqual(wire.FrameType.session_meta, meta.frame.ftype);
+            try t.expect(std.mem.indexOf(u8, meta.frame.payload, &s.origin_id) != null);
+            frames = frames[meta.consumed..];
+        }
+        const snap = (try wire.peelFrame(frames)).?;
+        try t.expectEqual(wire.FrameType.snapshot, snap.frame.ftype);
+        frames = frames[snap.consumed..];
+        while (try wire.peelFrame(frames)) |p| {
+            frames = frames[p.consumed..];
+            if (p.frame.ftype == .exit) {
+                try t.expectEqual(@as(i32, 7), std.mem.readInt(i32, p.frame.payload[0..4], .little));
+                break;
+            }
+        } else return error.MissingExit;
+    }
+}
+
 test "a view-only client cannot type into, paste into or resize a terminal session" {
     const t = std.testing;
     const a = t.allocator;

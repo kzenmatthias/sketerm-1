@@ -71,7 +71,7 @@ fn teardown() void {
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) u8 {
-    var buf: [512]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     const s = std.fmt.bufPrintSentinel(&buf, "smoke-split: FAIL - " ++ fmt ++ "\n", args, 0) catch "FAIL\n";
     _ = c.fprintf(platform.stderr(), "%s", s.ptr);
     teardown();
@@ -101,6 +101,7 @@ const Split = struct {
     end: i32,
     handle_x: f64,
     handle_y: f64,
+    titles: [2]?struct { id: u32, x: f64, y: f64, menu_x: f64, menu_y: f64 },
 };
 const GeometryReply = struct { ok: bool = false, splits: []Split = &.{} };
 
@@ -234,7 +235,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (pid < 0) return fail("fork", .{});
     if (pid == 0) {
         platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", "dev.sker.sketerm.splitsmoke", 1);
+        var id_buf: [64]u8 = undefined;
+        const app_id = std.fmt.bufPrintSentinel(&id_buf, "dev.sker.sketerm.splitsmoke.p{d}", .{c.getpid()}, 0) catch c._exit(127);
+        _ = c.setenv("SKETERM_APP_ID", app_id.ptr, 1);
         _ = c.setenv("WAYLAND_DISPLAY", &wl_z, 1);
         _ = c.setenv("GDK_BACKEND", "wayland", 1);
         _ = unsetEnv("DISPLAY");
@@ -357,9 +360,25 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // Move the left file pane to the right; close the pane now at the left
     // via its titlebar. The original left pane must be the only survivor.
-    app.drag(win_id, 220, 120, 980, 120, 1) catch return fail("dragging the pane title", .{});
-    pumpFor(app, 500);
-    app.clickEx(win_id, 40, 120, 1, 100, 1) catch return fail("opening the pane menu", .{});
+    const before = geometry(app, gui_sock, 1) orelse return fail("no split before title drag", .{});
+    const left = before.titles[0] orelse return fail("missing left title", .{});
+    const right = before.titles[1] orelse return fail("missing right title", .{});
+    if (left.id != 1 or right.id != second or left.x >= before.handle_x or right.x <= before.handle_x)
+        return fail("unexpected title positions before drag: left {d}, right {d}", .{ left.id, right.id });
+    app.drag(win_id, left.x, left.y, right.x, right.y, 1) catch return fail("dragging the pane title", .{});
+    const moved = blk: {
+        const deadline = clock.nowMs() + 5000;
+        while (clock.nowMs() < deadline) {
+            pumpFor(app, 100);
+            const after = geometry(app, gui_sock, 1) orelse continue;
+            const title = after.titles[0] orelse continue;
+            const other = after.titles[1] orelse continue;
+            if (title.id == right.id and other.id == left.id and title.x < after.handle_x and other.x > after.handle_x)
+                break :blk title;
+        }
+        return fail("the title drag did not swap the two panes", .{});
+    };
+    app.clickEx(win_id, moved.menu_x, moved.menu_y, 1, 100, 1) catch return fail("opening the pane menu", .{});
     const pop = blk: {
         const deadline = clock.nowMs() + 5000;
         while (clock.nowMs() < deadline) {
@@ -370,8 +389,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     pumpFor(app, 250);
     savePng(app, pop, "5-menu");
-    app.clickEx(pop, 80, 90, 1, 100, 1) catch return fail("clicking Close Pane", .{});
+    const menu = app.winById(pop) orelse return fail("pane menu vanished", .{});
+    // Aim at the centre of the third of faceMenu's three rows. The
+    // popup buffer includes shadows and is in device pixels; the visible
+    // geometry and seat coordinates are in logical pixels.
+    const scale = @as(f64, SCALE120) / 120;
+    const x = @as(f64, @floatFromInt(menu.w)) / (2 * scale);
+    const y = @as(f64, @floatFromInt(menu.h)) / (2 * scale) + @as(f64, @floatFromInt(menu.geo_h)) / 3;
+    app.clickEx(pop, x, y, 1, 100, 1) catch return fail("clicking Close Pane", .{});
     pumpFor(app, 600);
+    savePng(app, win_id, "6-closed");
     const reply = ctlsock.roundtrip(allocator, app, gui_sock, "{\"cmd\":\"list\"}\n") orelse return fail("listing remaining panes", .{});
     defer allocator.free(reply);
     const PaneList = struct { tabs: []struct { panes: []struct { id: u32 } } };

@@ -134,10 +134,10 @@ pub fn exitHints(self: *Window) void {
         ictx.hint_sink = null;
         ictx.hint_ctx = null;
     }
-    imBypass(pane, false);
+    if (!self.destroying) imBypass(pane, false);
     pane.terminal.screen.hints_overlay = &.{};
     pane.terminal.screen.dirty = true;
-    c.gtk_gl_area_queue_render(@ptrCast(pane.surface.area));
+    if (!self.destroying) c.gtk_gl_area_queue_render(@ptrCast(pane.surface.area));
     @import("hints.zig").freeMatches(self.allocator, self.hints.matches);
     self.allocator.free(self.hints.matches);
     self.hints.matches = &.{};
@@ -344,7 +344,10 @@ pub fn openSearch(self: *Window) void {
 
 /// Close the search bar and clear any selection used as highlight.
 pub fn closeSearch(self: *Window) void {
-    if (self.search.bar) |w| c.gtk_widget_set_visible(w, 0);
+    // A pending detach retains the page, not the window's search bar.
+    if (!self.destroying) {
+        if (self.search.bar) |w| c.gtk_widget_set_visible(w, 0);
+    }
     if (self.search.pane) |p| {
         p.terminal.screen.selection.clear();
         // Clear borrowed highlight slice BEFORE freeing the
@@ -352,7 +355,7 @@ pub fn closeSearch(self: *Window) void {
         p.terminal.screen.search_highlights = &.{};
         p.terminal.screen.search_active_idx = -1;
         p.terminal.screen.dirty = true;
-        _ = c.gtk_widget_grab_focus(@ptrCast(p.surface.area));
+        if (!self.destroying) _ = c.gtk_widget_grab_focus(@ptrCast(p.surface.area));
     }
     self.search.pane = null;
     self.search.matches.clearRetainingCapacity();
@@ -534,12 +537,12 @@ pub fn exitCopyMode(self: *Window) void {
         ictx.copymode_sink = null;
         ictx.copymode_ctx = null;
     }
-    imBypass(pane, false);
+    if (!self.destroying) imBypass(pane, false);
     const screen = pane.terminal.screen;
     screen.copy_cursor = null;
     screen.selection.clear();
     screen.dirty = true;
-    c.gtk_gl_area_queue_render(@ptrCast(pane.surface.area));
+    if (!self.destroying) c.gtk_gl_area_queue_render(@ptrCast(pane.surface.area));
 }
 
 /// Copy-mode key dispatch. Returns true when the key is

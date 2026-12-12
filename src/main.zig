@@ -815,6 +815,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.g_unix_signal_add(c.SIGUSR1, onSignalReloadConfig, null);
 
     const status = c.g_application_run(@ptrCast(app), argc, c_argv);
+    @import("ui/browser/ops.zig").shutdownClipboard();
+    @import("ui/webext.zig").resetRegistry();
     return @intCast(status & 0xff);
 }
 
@@ -1313,9 +1315,15 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     g_app.editor_request = null;
     if (g_app.web_request) |*req| req.deinit();
     g_app.web_request = null;
-    // The editor owns no panes, no daemon sessions and no layout: its
-    // windows tear themselves down through their own destroy handlers.
-    if (g_app.mode == .editor) return;
+    const gtk_app: ?*c.GtkApplication = @ptrCast(@alignCast(app));
+    // SIGTERM quits the application without closing its standalone
+    // windows. Their destroy and finalize handlers own all view state.
+    if (g_app.mode == .editor or g_app.mode == .viewer) {
+        while (c.gtk_application_get_windows(gtk_app)) |head| {
+            c.gtk_window_destroy(@ptrCast(@alignCast(head.*.data)));
+        }
+        if (g_app.mode == .editor) return;
+    }
     if (g_app.files_path) |path| g_app.allocator.free(path);
     g_app.files_path = null;
     if (g_app.files_reveal) |path| g_app.allocator.free(path);
@@ -1324,25 +1332,31 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
         @import("ui/hostmount.zig").shutdownAll();
         return;
     }
-    // Every live window, not just the primary: a secondary window (tab
-    // drag-out, repeat launch) owns real panes and GUI-owned daemon
-    // sessions, and skipping it leaked both. GTK destroys the windows
-    // AFTER this handler, so detach our handlers first, or the
-    // destroy calls back into freed Window state.
+    // GTK removes a normally closed primary from its window list before
+    // shutdown. Its destroy handler requests quit and leaves the Zig
+    // owner to us. Only live windows still have callable GTK pointers.
     //
     // Only the PRIMARY window's layout is saved: last.json holds one
     // window's tabs (layout.Layout has no window dimension), so writing
     // several would just leave the last one standing. Multi-window
     // layout persistence needs a format change and is not attempted
     // here.
-    const gtk_app: ?*c.GtkApplication = @ptrCast(@alignCast(app));
     if (Window.liveWindows(g_app.allocator, gtk_app)) |wins| {
         defer g_app.allocator.free(wins);
-        for (wins) |w| shutdownWindow(w);
+        var closed_primary = g_app.primary;
+        for (wins) |w| {
+            if (w == closed_primary) closed_primary = null;
+            shutdownWindow(w);
+        }
+        if (closed_primary) |w| w.deinit();
     } else |_| {
-        if (g_app.primary) |w| shutdownWindow(w);
+        if (g_app.primary) |w| {
+            if (w.destroying) w.deinit() else shutdownWindow(w);
+        }
     }
     g_app.primary = null;
+    Window.flushTeardowns();
+    @import("ui/webstore.zig").shutdown();
     // After the windows: a FUSE mount can still be serving a file an
     // application opened from a pane, and the panes are what own those
     // opens. A crash instead leaves the next start's sweep to clean up.
@@ -1355,5 +1369,8 @@ fn shutdownWindow(w: *Window) void {
         w.layout_saved_final = true;
     }
     w.detachWindowSignals();
+    // Let page-detached release tab trees and widget-owned contexts
+    // while their Window and its pane registry are still valid.
+    w.destroyToplevel();
     w.deinit();
 }

@@ -173,6 +173,8 @@ pub const HostConn = struct {
     /// way its frames arrive through the lender, and its end is `hostDied`.
     lease: ?Lease = null,
     state: enum { connecting, ready, dead } = .connecting,
+    /// Only in-flight mutations eligible for the unclaimed-reply error toast.
+    pending_mutations: std.AutoHashMapUnmanaged(u32, void) = .empty,
     watch_id: c.guint = 0,
     /// POLLOUT watch draining a queued-send backlog (0 = none). Sends
     /// on the GUI thread only queue; this finishes the delivery.
@@ -252,6 +254,7 @@ pub const HostConn = struct {
         if (self.lease) |*l| {
             l.release();
         } else if (self.state == .ready) self.conn.deinit();
+        self.pending_mutations.deinit(allocator);
         if (self.templates_dir) |td| allocator.free(td);
         if (self.known_tags) |kt| allocator.free(kt);
         if (self.home_dir) |hd| allocator.free(hd);
@@ -1473,12 +1476,23 @@ pub const UndoOp = struct {
     a: []u8,
     b: []u8 = &.{},
     p: []u8 = &.{},
+    // Split replays keep the canonical path order; an empty mask means all pairs.
+    batch_id: u64 = 0,
+    batch_members: []bool = &.{},
+
+    pub fn batchCount(self: *const UndoOp) usize {
+        if (self.batch_members.len == 0) return @import("../../filebrowser/batchrename.zig").count(self.a);
+        var count: usize = 0;
+        for (self.batch_members) |member| count += @intFromBool(member);
+        return count;
+    }
 
     pub fn destroy(self: *UndoOp, allocator: std.mem.Allocator) void {
         if (self.host) |h| allocator.free(h);
         allocator.free(self.a);
         if (self.b.len > 0) allocator.free(self.b);
         if (self.p.len > 0) allocator.free(self.p);
+        if (self.batch_members.len != 0) allocator.free(self.batch_members);
         allocator.destroy(self);
     }
 
@@ -1526,6 +1540,8 @@ pub const RenameRun = struct {
     /// Set when this run replays a `rename_batch` record.
     history_op: ?*UndoOp = null,
     history_direction: HistoryDirection = .undo,
+    /// Reserved before sending so a partial replay can settle without allocation.
+    split_op: ?*UndoOp = null,
     /// Selection batch the landed entries join.
     select_batch: u64 = 0,
     reqs: std.ArrayList(u32) = .empty,
@@ -1545,6 +1561,7 @@ pub const RenameRun = struct {
         self.outcome.deinit(allocator);
         if (self.first_error) |e| allocator.free(e);
         if (self.history_op) |op| op.destroy(allocator);
+        if (self.split_op) |op| op.destroy(allocator);
         allocator.destroy(self);
     }
 

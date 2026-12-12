@@ -38,9 +38,7 @@ pub const Client = struct {
     pub const State = enum { idle, connecting, ready, unavailable };
 
     gpa: std.mem.Allocator = undefined,
-    /// `gpa`/`out` are set on the FIRST ensure and reused for the
-    /// process's life; a restart re-uses them rather than leaking the
-    /// outbox's buffer.
+    /// Registration can precede the first handshake on a route change.
     initialized: bool = false,
     state: State = .idle,
     /// Why `state == .unavailable`. Static strings only.
@@ -80,6 +78,7 @@ pub const Client = struct {
     cache_dir: [128:0]u8 = undefined,
     cache_dir_len: usize = 0,
     bridge: ?*webremote.Bridge = null,
+    remote_idle_timer: c.guint = 0,
     /// The loopback SOCKS5 -> mux bridge a `.mux` route instance's
     /// proxy points at. Created on the first `ensure`, kept across
     /// helper restarts (its port is baked into the helper's argv only
@@ -90,6 +89,7 @@ pub const Client = struct {
     /// because clients are never freed.
     reason_buf: [384]u8 = undefined,
     in: std.ArrayList(u8) = .empty,
+    read_depth: usize = 0,
     out: proto.Outbox = undefined,
     /// Descriptors received through SCM_RIGHTS, in arrival order. A
     /// `frame_buffer` frame pops the front one — the helper attaches
@@ -135,10 +135,6 @@ pub const Client = struct {
     /// empty = the helper beside that daemon itself.
     obs_instance: [48]u8 = undefined,
     obs_instance_len: usize = 0,
-    /// Identity an observer client was minted for; an idle one with the
-    /// same key is reused by the next watch on that assistant.
-    obs_key: [384]u8 = undefined,
-    obs_key_len: usize = 0,
     /// The `webwatch.Watch` this observer client serves, nulled by the
     /// watch before it frees itself (the back-pointer fence).
     watch: ?*anyopaque = null,
@@ -166,16 +162,19 @@ pub const Client = struct {
         return self.caps.contains(cap);
     }
 
+    pub fn prepare(self: *Client, gpa: std.mem.Allocator) void {
+        if (self.initialized) return;
+        self.gpa = gpa;
+        self.out = proto.Outbox.init(gpa);
+        self.initialized = true;
+    }
+
     /// Bring the helper up if it is not already. Never blocks: a
     /// missing binary or a helper that never answers leaves the client
     /// `.unavailable` and every face showing `reason`.
     pub fn ensure(self: *Client, gpa: std.mem.Allocator) void {
         if (self.state != .idle) return;
-        if (!self.initialized) {
-            self.gpa = gpa;
-            self.out = proto.Outbox.init(gpa);
-            self.initialized = true;
-        }
+        self.prepare(gpa);
         if (self.isRemote()) {
             self.ensureRemote();
             return;
@@ -335,14 +334,21 @@ pub const Client = struct {
 
     /// End an observer connection deliberately (the watch closed):
     /// the helper drops every subscription on EOF and its owner never
-    /// notices. The client goes back to idle so the next watch on the
-    /// same assistant can reuse it.
+    /// notices. Only a fully detached client can serve another watch.
     pub fn stopObserving(self: *Client) void {
         if (!self.observer) return;
         self.watch = null;
         self.teardownConnection();
         self.state = .idle;
         self.reason = "";
+    }
+
+    pub fn reusableObserver(self: *const Client) bool {
+        return self.initialized and self.observer and self.state == .idle and self.watch == null and
+            self.read_depth == 0 and self.faces.capacity == 0 and self.fd < 0 and
+            self.bridge == null and self.read_watch == 0 and self.write_watch == 0 and
+            self.connect_timer == 0 and self.remote_idle_timer == 0 and
+            self.in.capacity == 0 and self.fds.capacity == 0 and self.out.queue.capacity == 0;
     }
 
     /// Drop everything and allow a later `ensure` to start over. The
@@ -374,6 +380,8 @@ pub const Client = struct {
     }
 
     fn teardownConnection(self: *Client) void {
+        self.cancelRemoteIdle();
+        host_mod.cookieSyncOnDisconnect(self);
         if (self.read_watch != 0) {
             _ = c.g_source_remove(self.read_watch);
             self.read_watch = 0;
@@ -401,9 +409,17 @@ pub const Client = struct {
             br.stop();
         }
         for (self.fds.items) |fd| _ = c.close(fd);
-        self.fds.clearRetainingCapacity();
-        self.in.clearRetainingCapacity();
-        while (self.out.front()) |m| self.out.advance(m.bytes.len);
+        if (!self.initialized) return;
+        self.fds.clearAndFree(self.gpa);
+        self.in.clearAndFree(self.gpa);
+        self.out.deinit();
+        self.out = proto.Outbox.init(self.gpa);
+        self.releaseEmptyFaces();
+    }
+
+    fn releaseEmptyFaces(self: *Client) void {
+        if (self.read_depth == 0 and self.faces.items.len == 0)
+            self.faces.clearAndFree(self.gpa);
     }
 
     /// Non-blocking child reap. The helper is our own child, so an
@@ -681,6 +697,7 @@ pub const Client = struct {
 
     pub fn register(self: *Client, face: *WebFace) void {
         self.faces.append(self.gpa, face) catch {};
+        self.cancelRemoteIdle();
         tabsChanged(); // MV2 onCreated
     }
 
@@ -688,10 +705,30 @@ pub const Client = struct {
         for (self.faces.items, 0..) |f, i| {
             if (f == face) {
                 _ = self.faces.swapRemove(i);
+                if (self.fd < 0) self.releaseEmptyFaces();
                 tabsChanged(); // MV2 onRemoved
+                // A remote helper has no listening socket another GUI can
+                // join. Release its exclusive CEF profile when unused, but
+                // let ViewDestroy drain and consecutive opens reuse it.
+                if (self.faces.items.len == 0 and self.isRemote() and !self.observer and self.state == .ready)
+                    self.remote_idle_timer = c.g_timeout_add(1_000, @ptrCast(&onRemoteIdle), self);
                 return;
             }
         }
+    }
+
+    fn cancelRemoteIdle(self: *Client) void {
+        if (self.remote_idle_timer == 0) return;
+        _ = c.g_source_remove(self.remote_idle_timer);
+        self.remote_idle_timer = 0;
+    }
+
+    fn onRemoteIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = cast.userData(Client, user);
+        self.remote_idle_timer = 0;
+        self.teardownConnection();
+        self.state = .idle;
+        return 0;
     }
 
     pub fn findFace(self: *Client, view: u32) ?*WebFace {
@@ -824,7 +861,16 @@ pub const Client = struct {
             self.lost();
             return 0;
         }
-        if (!self.readIn()) {
+        const watch = self.read_watch;
+        self.read_depth += 1;
+        defer {
+            self.read_depth -= 1;
+            if (self.fd < 0) self.releaseEmptyFaces();
+        }
+        if (!self.readIn(watch)) {
+            // Dispatch may already have removed this source and returned
+            // the observer to idle. Never lose a replacement connection.
+            if (self.read_watch != watch) return 0;
             self.read_watch = 0;
             self.lost();
             return 0;
@@ -834,25 +880,30 @@ pub const Client = struct {
 
     /// Drain the socket into `in`, collecting passed descriptors, then
     /// dispatch every complete frame. False = the connection is done.
-    fn readIn(self: *Client) bool {
+    fn readIn(self: *Client, watch: c.guint) bool {
         switch (scmrights.drain(self.fd, self.gpa, &self.in, &self.fds)) {
             .open => {},
             .eof, .failed => return false,
         }
 
-        var reader = proto.Reader.init(self.in.items);
+        // A post from dispatch can tear down the connection while the
+        // handler still borrows strings from the frame payload.
+        var input = self.in;
+        self.in = .empty;
+        defer {
+            if (self.read_watch == watch) self.in = input else input.deinit(self.gpa);
+        }
+        var reader = proto.Reader.init(input.items);
         while (true) {
             const frame = (reader.next() catch return false) orelse break;
             self.dispatch(frame);
-            // A frame can end the connection (protocol mismatch), which
-            // empties `in` underneath us.
-            if (self.fd < 0) return false;
+            if (self.read_watch != watch) return false;
         }
         const used = reader.consumed();
-        if (used != 0 and used <= self.in.items.len) {
-            const rest = self.in.items.len - used;
-            std.mem.copyForwards(u8, self.in.items[0..rest], self.in.items[used..]);
-            self.in.shrinkRetainingCapacity(rest);
+        if (used != 0) {
+            const rest = input.items.len - used;
+            std.mem.copyForwards(u8, input.items[0..rest], input.items[used..]);
+            input.shrinkRetainingCapacity(rest);
         }
         return true;
     }
@@ -941,6 +992,10 @@ pub const Client = struct {
                 for (self.faces.items) |face| face.syncFrameEncode();
                 // Nor, until now, that their file choosers can be intercepted.
                 for (self.faces.items) |face| face.syncUploadWatch();
+                // Retry availability was unknown when the disconnect failed these rows.
+                for (self.faces.items) |face| {
+                    for (face.downloads.items) |d| if (d.state == .failed) face.updateDlRow(d);
+                }
             },
             .ev_webext_state => {
                 const st = proto.decode(proto.EvWebextState, frame.payload) catch return;
@@ -1280,3 +1335,43 @@ pub const Client = struct {
         }
     }
 };
+
+pub fn testDisconnectBuffers() !void {
+    const t = std.testing;
+    var cl: Client = .{ .observer = true, .state = .ready };
+    cl.prepare(t.allocator);
+    defer cl.stopObserving();
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(0, platform.socketpairCloexec(&pair));
+    defer _ = c.close(pair[1]);
+    cl.fd = pair[0];
+    cl.watchReadable();
+    try cl.faces.ensureTotalCapacity(t.allocator, 16);
+    try cl.fds.ensureTotalCapacity(t.allocator, 16);
+    try cl.out.post(proto.ObserveEnable{ .enable = 1 }, null);
+    var ack: std.ArrayList(u8) = .empty;
+    defer ack.deinit(t.allocator);
+    try proto.encode(t.allocator, &ack, proto.HelloAck{
+        .proto = proto.PROTO_VERSION,
+        .engine_name = "test",
+        .engine_version = "1",
+        .caps = &.{},
+    });
+    try t.expect(c.write(pair[1], ack.items.ptr, ack.items.len) == ack.items.len);
+    try t.expectEqual(0, Client.onReadable(cl.fd, c.G_IO_IN, &cl));
+    try t.expect(cl.state == .unavailable and !cl.reason_retryable);
+    try t.expect(cl.read_watch == 0 and cl.fd == -1);
+    try t.expect(cl.in.capacity == 0 and cl.fds.capacity == 0 and cl.faces.capacity == 0 and cl.out.queue.capacity == 0);
+    cl.stopObserving();
+    try t.expect(cl.reusableObserver());
+
+    cl.observer = false;
+    cl.host_len = 1;
+    cl.host[0] = 'x';
+    cl.state = .ready;
+    try cl.in.resize(t.allocator, 1024 * 1024);
+    try cl.out.post(proto.FrameMode{ .mode = proto.frame_mode_inline }, null);
+    _ = Client.onRemoteIdle(&cl);
+    try t.expect(cl.state == .idle and cl.in.capacity == 0 and cl.out.queue.capacity == 0);
+    try t.expectEqualStrings("x", cl.hostSlice());
+}

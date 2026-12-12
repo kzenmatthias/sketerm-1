@@ -1044,9 +1044,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
     // so a reload never resizes an ordinary window under the user.
     if (self.is_primary) self.applyQuakeGeometry();
 
-    // Start / stop the watcher: this config may have flipped
-    // `config_auto_reload`. Before the write below, so the write is
-    // stamped on a watcher that exists.
+    // Start or stop the watcher if this config flipped config_auto_reload.
     @import("configwatch.zig").afterApply(self);
 
     // Debounced: a spin row emits one apply per tick and a colour
@@ -1097,13 +1095,12 @@ pub fn persistConfig(self: *Window) void {
         return;
     };
     defer self.allocator.free(path);
+    const previous = self.config.disk;
     self.config.save(self.allocator, path) catch |err| {
         reportConfigPersistError(self, err);
         return;
     };
-    // Our own write must not come back through the file watcher as a
-    // user edit — every in-app save lands here, sliders included.
-    @import("configwatch.zig").noteSelfWrite(self);
+    @import("prefs.zig").noteSaved(@ptrCast(self), previous, self.config.disk);
 }
 
 /// Repeat-suppressor for a toast that a retrying writer would
@@ -1128,9 +1125,19 @@ pub const ToastGate = struct {
 };
 
 fn reportConfigPersistError(self: *Window, err: anyerror) void {
-    std.debug.print("sketerm: prefs persist failed: {s}\n", .{@errorName(err)});
+    self.config.save_failed = true;
+    const notice: ?[:0]const u8 = switch (err) {
+        error.ConfigChanged => "Config changed on disk. Edits are active but unsaved. Note your changes, close Preferences, reload config and reapply them.",
+        error.ConfigUnreadable, error.ConfigNotLoaded => "Could not read the config. Edits are active but unsaved. Note your changes, restore access, close Preferences, reload config and reapply them.",
+        else => null,
+    };
+    std.debug.print("sketerm: prefs persist failed: {s}\n", .{notice orelse @errorName(err)});
     if (self.destroying) return;
     if (!self.persist_toast.allow(@errorName(err), @import("../util/clock.zig").nowMs())) return;
+    if (notice) |text| {
+        if (!@import("prefs.zig").showNotice(@ptrCast(self), text)) winmod.showToast(self, text);
+        return;
+    }
     var msg: [224]u8 = undefined;
     winmod.showToast(
         self,
@@ -1389,10 +1396,20 @@ pub fn refreshTitlebarCss(self: *Window) void {
 /// process was started with) and does NOT write the result back — see
 /// `ApplyOpts.persist`.
 pub fn reloadConfigFromDisk(self: *Window) void {
+    if (@import("prefs.zig").showNotice(@ptrCast(self), "Close Preferences before reloading. Reloading discards unsaved edits.")) return;
+    if (self.config_save.pending) {
+        winmod.showToast(self, "Preferences are still saving. Retry reload in a moment.");
+        return;
+    }
+    // Explicit reload restores defaults after deletion. A failed read of
+    // an existing file must leave the live settings and revision intact.
     var new_cfg = Config.loadWithOverride(self.allocator, configPathOverride());
-    // applyConfigChange deep-copies; the loaded config (and its
-    // arena) is ours to free.
     defer new_cfg.deinit();
+    if (new_cfg.disk == .failed) {
+        std.debug.print("sketerm: config reload failed, keeping live settings\n", .{});
+        winmod.showToast(self, "Config reload failed. Check that the file is readable. Current edits are still active.");
+        return;
+    }
     self.applyConfigChangeOpts(&new_cfg, .{ .persist = false });
     std.debug.print("sketerm: config reloaded\n", .{});
 }

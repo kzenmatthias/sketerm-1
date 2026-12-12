@@ -33,7 +33,8 @@ pub fn findDl(self: *Host, view: u32, id: u32) ?*Dl {
 /// A view cannot be discarded while its browser still owns an unfinished download.
 pub fn hasActiveDownloads(self: *const Host, view: u32) bool {
     for (self.dl_pending.items) |p| if (p.view == view) return true;
-    for (self.downloads.items) |*d| if (d.view == view and !d.terminal()) return true;
+    // Discard must not eat a terminal update still waiting for the poll-loop flush.
+    for (self.downloads.items) |*d| if (d.view == view and (!d.terminal() or d.dirty)) return true;
     return false;
 }
 
@@ -46,7 +47,7 @@ pub fn downloadDecide(self: *Host, req: proto.DownloadDecide) void {
         self.cancelDl(d);
         return;
     }
-    if (d.decided) return;
+    if (d.decided or d.cancel_requested or d.terminal() or d.before_cb == null) return;
     var target = req.path;
     if (req.stage != 0) {
         const staged = stagingFile(&d.staging, "webdl") orelse {
@@ -85,12 +86,11 @@ pub fn cancelDl(self: *Host, d: *Dl) void {
     // anyway, the throwaway is unlinked when the entry drops.
     if (d.before_cb) |cb| {
         d.before_cb = null;
-        const p = std.fmt.bufPrint(
-            d.trash[0 .. d.trash.len - 1],
-            "/tmp/sketerm-webdl-cancel-{d}-{d}.part",
-            .{ c.getpid(), d.id },
-        ) catch "";
-        d.trash_len = p.len;
+        // Never continue into (or unlink) a pre-existing, predictable name.
+        const p: []const u8 = if (stagingFile(&d.trash, "webdl-cancel")) |tmp| blk: {
+            d.trash_len = tmp.len;
+            break :blk tmp;
+        } else "/dev/null/sketerm-canceled";
         var path = std.mem.zeroes(cef.cef_string_t);
         setStr(p, &path);
         defer cef.cef_string_utf16_clear(&path);
@@ -232,6 +232,17 @@ pub fn flushDownloadProgress(self: *Host) void {
         }
         if (d.dirty) {
             d.dirty = false;
+            // A cancellation can lose the engine race. The throwaway or
+            // canceled staging file is about to be removed, never delivered.
+            if (d.cancel_requested and d.done) {
+                d.done = false;
+                d.failed = true;
+                if (d.interrupt_reason == 0) d.interrupt_reason = 40;
+            } else if (d.done and d.staging_len != 0 and !@import("../download.zig").stageComplete(&d.staging, d.received)) {
+                d.done = false;
+                d.failed = true;
+                d.interrupt_reason = 13;
+            }
             // Progress is only worth a frame once the client has a
             // row for it — but a TERMINAL state must reach an
             // offered download either way, or a client whose decide
@@ -244,7 +255,7 @@ pub fn flushDownloadProgress(self: *Host) void {
                 .done = if (d.done) 1 else 0,
                 .failed = if (d.failed) 1 else 0,
                 .req = d.req,
-                .path = d.staging[0..d.staging_len],
+                .path = if (d.failed) "" else d.staging[0..d.staging_len],
                 .interrupt_reason = d.interrupt_reason,
             });
         }
@@ -289,14 +300,13 @@ pub fn dropDownloadsOf(self: *Host, view: u32) void {
             i += 1;
             continue;
         }
-        const was_terminal = d.terminal();
-        const was_offered = d.offered;
-        const was_decided = d.decided;
         self.cancelDl(d);
+        // A completed stage that never reached the client has no owner.
+        d.cancel_requested = true;
         var gone = self.downloads.swapRemove(i);
         gone.releaseCbs();
         gone.dropTrash();
-        if (!was_terminal and was_offered and was_decided) self.post(proto.EvDownloadProgress{
+        if (gone.offered) self.post(proto.EvDownloadProgress{
             .view = view,
             .id = gone.id,
             .received = gone.received,
@@ -418,6 +428,7 @@ pub fn onDownloadUpdated(
     const view_id: u32 = if (viewOf(browser)) |v| v.id else 0;
     const cb_arg: ?*cef.cef_download_item_callback_t = callback;
     const d = (found orelse dlSlot(host, view_id, id)) orelse return;
+    if (d.terminal()) return;
 
     if (item.get_received_bytes) |gr| {
         const r = gr(item);
@@ -480,4 +491,70 @@ test "untrusted download callbacks cancel without creating offers or target file
     onDownloadUpdated(null, null, null, &updated);
     try std.testing.expectEqual(@as(usize, 2), Fake.releases);
     try std.testing.expectEqual(@as(usize, 1), Fake.cancels);
+}
+
+test "canceled offer cannot be resurrected by a late decision or engine completion" {
+    const t = std.testing;
+    var out = proto.Outbox.init(t.allocator);
+    defer out.deinit();
+    var host = Host.init(t.allocator, &out);
+    defer host.deinit();
+    const d = dlSlot(&host, 7, 42).?;
+    d.offered = true;
+    host.cancelDl(d);
+    host.downloadDecide(.{ .view = 7, .id = 42, .path = "ignored", .stage = 1 });
+    try t.expect(!d.decided and d.staging_len == 0);
+    d.done = true;
+    d.dirty = true;
+    try t.expect(hasActiveDownloads(&host, 7));
+    host.flushDownloadProgress();
+    try t.expect(!hasActiveDownloads(&host, 7));
+    var reader = proto.Reader.init(out.front().?.bytes);
+    const ev = try proto.decode(proto.EvDownloadProgress, (try reader.next()).?.payload);
+    try t.expect(ev.done == 0 and ev.failed == 1 and ev.interrupt_reason == 40 and ev.path.len == 0);
+}
+
+test "closing a view retires its unflushed staged completion" {
+    const t = std.testing;
+    var out = proto.Outbox.init(t.allocator);
+    defer out.deinit();
+    var host = Host.init(t.allocator, &out);
+    defer host.deinit();
+    const d = dlSlot(&host, 7, 42).?;
+    const path = stagingFile(&d.staging, "webdl-test") orelse return error.SkipZigTest;
+    d.staging_len = path.len;
+    const saved = try t.allocator.dupeSentinel(u8, path, 0);
+    defer t.allocator.free(saved);
+    defer _ = c.unlink(saved.ptr);
+    d.offered = true;
+    d.decided = true;
+    d.done = true;
+    d.dirty = true;
+    host.dropDownloadsOf(7);
+    try t.expect(c.access(saved.ptr, c.F_OK) != 0);
+    try t.expect(!out.empty());
+}
+
+test "an empty staging placeholder cannot satisfy a nonempty download" {
+    const t = std.testing;
+    var out = proto.Outbox.init(t.allocator);
+    defer out.deinit();
+    var host = Host.init(t.allocator, &out);
+    defer host.deinit();
+    const d = dlSlot(&host, 7, 42).?;
+    const path = stagingFile(&d.staging, "webdl-test") orelse return error.SkipZigTest;
+    d.staging_len = path.len;
+    const saved = try t.allocator.dupeSentinel(u8, path, 0);
+    defer t.allocator.free(saved);
+    defer _ = c.unlink(saved.ptr);
+    d.offered = true;
+    d.decided = true;
+    d.received = 64;
+    d.done = true;
+    d.dirty = true;
+    host.flushDownloadProgress();
+    try t.expect(c.access(saved.ptr, c.F_OK) != 0);
+    var reader = proto.Reader.init(out.front().?.bytes);
+    const ev = try proto.decode(proto.EvDownloadProgress, (try reader.next()).?.payload);
+    try t.expect(ev.done == 0 and ev.failed == 1 and ev.interrupt_reason == 13 and ev.path.len == 0);
 }

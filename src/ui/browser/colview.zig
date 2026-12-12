@@ -332,11 +332,27 @@ fn rowOf(tagged: *c.GtkWidget) ?*c.GtkWidget {
     return null;
 }
 
+/// A pending rubber band can cover the destination until GTK finishes the drop.
+fn pickItemRoot(tab: *BTab, x: f64, y: f64) ?*c.GtkWidget {
+    const view: *c.GtkWidget = @ptrCast(@alignCast(tab.colview));
+    const hit = c.gtk_widget_pick(view, x, y, c.GTK_PICK_DEFAULT) orelse return null;
+    if (findItemWidget(hit)) |root| return root;
+    if (!std.mem.eql(u8, std.mem.span(c.gtk_widget_get_css_name(hit)), "rubberband")) return null;
+
+    var rows = boundRows(tab);
+    while (rows.next()) |br| {
+        var b: c.graphene_rect_t = undefined;
+        if (c.gtk_widget_get_mapped(br.row) == 0 or c.gtk_widget_compute_bounds(br.row, view, &b) == 0) continue;
+        if (x >= b.origin.x and x < b.origin.x + b.size.width and
+            y >= b.origin.y and y < b.origin.y + b.size.height) return br.root;
+    }
+    return null;
+}
+
 /// dnd.HoverFn for the column view: the folder row a drop at (x, y)
 /// would land in, null for a file row or empty space (the tab root).
 pub fn dropHoverWidget(tab: *BTab, x: f64, y: f64) ?*c.GtkWidget {
-    const hit = c.gtk_widget_pick(@ptrCast(@alignCast(tab.colview)), x, y, c.GTK_PICK_DEFAULT) orelse return null;
-    const root = findItemWidget(hit) orelse return null;
+    const root = pickItemRoot(tab, x, y) orelse return null;
     const data: *ItemData = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(@alignCast(root)), "sketerm-item") orelse return null));
     if (data.kind != .entry or !data.is_dir) return null;
     return rowOf(root);
@@ -347,8 +363,7 @@ pub const Picked = struct { data: *ItemData, pos: c.guint };
 /// The item under (x, y) in columnview coords, with its CURRENT
 /// position (read live from the cell, so it survives model shifts).
 pub fn pickItem(tab: *BTab, x: f64, y: f64) ?Picked {
-    const hit = c.gtk_widget_pick(@ptrCast(@alignCast(tab.colview)), x, y, c.GTK_PICK_DEFAULT) orelse return null;
-    const root = findItemWidget(hit) orelse return null;
+    const root = pickItemRoot(tab, x, y) orelse return null;
     const data: *ItemData = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(@alignCast(root)), "sketerm-item") orelse return null));
     const cellobj = c.g_object_get_data(@ptrCast(@alignCast(root)), "sketerm-cellobj") orelse return null;
     const pos = c.gtk_column_view_cell_get_position(@ptrCast(@alignCast(cellobj)));
@@ -707,12 +722,7 @@ pub fn syncColumns(self: *BrowserView, tab: *BTab) void {
     defer tab.col_syncing = false;
     if (sig != tab.col_sig) {
         tab.col_sig = sig;
-        const cols = c.gtk_column_view_get_columns(tab.colview);
-        while (c.g_list_model_get_n_items(cols) > 0) {
-            const col = c.g_list_model_get_item(cols, 0) orelse break;
-            c.gtk_column_view_remove_column(tab.colview, @ptrCast(@alignCast(col)));
-            c.g_object_unref(col);
-        }
+        clearColumns(tab);
         appendColumn(self, tab, "Name", .name);
         if (tab.view_mode == .details) {
             for (std.enums.values(browser_model.Column)) |col| {
@@ -730,6 +740,18 @@ pub fn syncColumns(self: *BrowserView, tab: *BTab) void {
     applyExpandPolicy(tab);
     alignHeaderIndicators(@ptrCast(@alignCast(tab.colview)));
     applySortIndicator(tab);
+}
+
+/// GTK 4.24 retains the next column each time it removes the focused one from the front.
+pub fn clearColumns(tab: *BTab) void {
+    const cols = c.gtk_column_view_get_columns(tab.colview);
+    var n = c.g_list_model_get_n_items(cols);
+    while (n > 0) {
+        n -= 1;
+        const col = c.g_list_model_get_item(cols, n) orelse continue;
+        c.gtk_column_view_remove_column(tab.colview, @ptrCast(@alignCast(col)));
+        c.g_object_unref(col);
+    }
 }
 
 /// Auto-width Name consumes spare room. Once the user gives Name an

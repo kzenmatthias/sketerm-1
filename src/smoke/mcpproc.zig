@@ -175,14 +175,16 @@ pub fn Mcp(comptime fail: anytype) type {
 
         /// Issue a tools/call and return the first reply line.
         pub fn callTool(self: *Self, name: []const u8, args_json: []const u8) []const u8 {
-            self.sendTool(name, args_json);
-            return self.recvLine(15_000);
+            return self.callToolTimeout(name, args_json, 15_000);
         }
 
         /// `callTool` with a reply budget of its own.
         pub fn callToolTimeout(self: *Self, name: []const u8, args_json: []const u8, timeout_ms: i64) []const u8 {
             self.sendTool(name, args_json);
-            return self.recvLine(timeout_ms);
+            return self.recvLineOrNull(timeout_ms) orelse {
+                std.debug.print("smoke-mcp: {s} reply timed out after {d}ms\n", .{ name, timeout_ms });
+                fail("timeout waiting for child reply");
+            };
         }
 
         /// Issue a tools/call WITHOUT reading the reply, for calls that

@@ -365,6 +365,8 @@ const IoJob = struct {
     kind: enum { load, save },
     spec: []u8,
     save_bytes: []u8 = &.{},
+    /// Normalized UTF-8 for servers requesting didSave.includeText.
+    lsp_text: ?[]u8 = null,
     expected_mtime: ?i64 = null,
     /// Document revision and history state the save snapshot was taken
     /// at: what is on disk once it lands.
@@ -373,6 +375,8 @@ const IoJob = struct {
 
     ok: bool = false,
     conflict: bool = false,
+    /// Once the atomic write starts, a lost reply does not prove the rename failed.
+    install_uncertain: bool = false,
     /// Load of a path that does not exist (yet): a new empty file.
     not_found: bool = false,
     binary: bool = false,
@@ -403,6 +407,7 @@ const IoJob = struct {
         const a = std.heap.c_allocator;
         a.free(self.spec);
         if (self.save_bytes.len > 0) a.free(self.save_bytes);
+        if (self.lsp_text) |text| a.free(text);
         if (self.bytes.len > 0) a.free(self.bytes);
         self.fence.unref();
         a.destroy(self);
@@ -471,11 +476,16 @@ const IoJob = struct {
         self.ok = true;
     }
 
+    fn writeFailed(self: *IoJob, err: fsdrive.Error) void {
+        self.conflict = err == error.Conflict;
+        self.install_uncertain = isTransportError(err) or err == error.OutOfMemory;
+    }
+
     fn save(self: *IoJob, fs: *fsdrive.Fs) void {
         const loc = paths.parseSpec(self.spec);
         const res = fs.writeFileAtomic(loc.path, self.save_bytes, self.expected_mtime) catch |err| {
-            if (err == fsdrive.Error.Conflict) {
-                self.conflict = true;
+            self.writeFailed(err);
+            if (self.conflict) {
                 if (fs.lastConflict()) |ci| self.disk = .{
                     .known = true,
                     .present = true,
@@ -548,6 +558,7 @@ fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
         .kind = .load,
         .spec = owned,
         .keep_position = keep_position,
+        .revision = tab.doc.revision,
     };
     tab.loading = true;
     view.updateStatus();
@@ -581,21 +592,45 @@ pub fn saveTab(view: *EditorView, tab: *ETab) void {
     startSave(view, tab, guard);
 }
 
-pub fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
-    const spec = tab.spec orelse return;
+pub fn startSaveAs(view: *EditorView, tab: *ETab, destination: []const u8) void {
+    if (tab.io_gen != 0 or tab.loading) {
+        view.setStatusText("Wait for the current load or save to finish.");
+        return;
+    }
+    tab.save_as_spec = view.allocator.dupe(u8, destination) catch {
+        tab.close_after_save = false;
+        view.setStatusText("Save failed: out of memory.");
+        return;
+    };
+    startSave(view, tab, null);
+}
+
+fn cancelSave(tab: *ETab) void {
+    if (tab.save_as_spec) |s| tab.view.allocator.free(s);
+    tab.save_as_spec = null;
+    tab.saving_state = null;
+    tab.close_after_save = false;
+}
+
+fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
+    if (tab.io_gen != 0 or tab.loading) return;
+    defer if (tab.io_gen == 0) cancelSave(tab);
+    const spec = tab.save_as_spec orelse tab.spec orelse return;
     const a = std.heap.c_allocator;
     const bytes = tab.doc.materializeFile(a) catch |err| {
         if (err == error.InvalidUtf8) errorDialog(view, "Save failed", "the buffer holds bytes that are not UTF-8, which " ++
-            "cannot be written as UTF-16");
+            "cannot be written as UTF-16") else view.setStatusText("Save failed: out of memory.");
         return;
     };
     const job = a.create(IoJob) catch {
         a.free(bytes);
+        view.setStatusText("Save failed: out of memory.");
         return;
     };
     const owned = a.dupe(u8, spec) catch {
         a.free(bytes);
         a.destroy(job);
+        view.setStatusText("Save failed: out of memory.");
         return;
     };
     view.fence.ref();
@@ -611,10 +646,13 @@ pub fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
         .revision = tab.doc.revision,
         .state = tab.doc.state(),
     };
+    job.lsp_text = @import("editorlsp.zig").saveSnapshot(tab, a);
+    tab.saving_state = job.state;
     view.setStatusText("Saving\u{2026}");
     const thread = std.Thread.spawn(.{}, ioThread, .{job}) catch {
         tab.io_gen = 0;
         job.destroy();
+        view.setStatusText("Save failed: could not start the writer.");
         return;
     };
     thread.detach();
@@ -623,10 +661,19 @@ pub fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
 fn onIoDone(view: *EditorView, job: *IoJob) void {
     const tab = view.findTabByGen(job.gen) orelse return;
     tab.io_gen = 0;
+    tab.disk_epoch += 1;
     switch (job.kind) {
         .load => onLoadDone(view, tab, job),
         .save => onSaveDone(view, tab, job),
     }
+}
+
+fn reloadFailure(job: *const IoJob, revision: u64) ?[]const u8 {
+    if (!job.keep_position) return null;
+    if (job.revision != revision) return "The buffer changed during reload. Your edits were kept.";
+    if (job.not_found) return "The file is missing or unreadable. The buffer was kept.";
+    if (job.binary or !job.ok) return job.errText();
+    return null;
 }
 
 fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
@@ -640,6 +687,12 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     var undelivered = true;
     const load_tab_id = tab.id; // the closing paths free `tab`
     defer if (undelivered) view.failDeferredEdits(load_tab_id, "the file could not be loaded");
+    if (reloadFailure(job, tab.doc.revision)) |detail| {
+        tab.keep_active = false;
+        view.updateStatus();
+        errorDialog(view, "Reload failed", detail);
+        return;
+    }
     if (job.binary) {
         errorDialog(view, "Cannot edit binary file", job.errText());
         view.closeTabForce(tab);
@@ -749,8 +802,19 @@ fn noteEncoding(view: *EditorView, tab: *ETab) void {
 }
 
 fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
+    tab.saving_state = null;
+    if (job.conflict or !job.ok) {
+        if (job.install_uncertain) {
+            // Neither the old saved state nor the attempted one is a
+            // known baseline. Do not invent a text edit or desync LSP.
+            tab.doc.markStateSaved(Document.NEVER_SAVED, Document.NEVER_SAVED);
+            editorjournal.arm(view);
+        }
+        cancelSave(tab);
+        editorjournal.onClean(view, tab);
+        view.refresh(tab);
+    }
     if (job.conflict) {
-        tab.close_after_save = false;
         // NOT a modal: the same inline banner the probe raises, so a
         // refused save and an observed change can never produce two
         // competing prompts.
@@ -763,10 +827,27 @@ fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
         return;
     }
     if (!job.ok) {
-        tab.close_after_save = false;
-        errorDialog(view, "Save failed", job.errText());
+        if (job.install_uncertain) {
+            errorDialog(view, "Save could not be confirmed", "The file may have been written. Your buffer is still marked unsaved. Check the file before retrying.");
+        } else errorDialog(view, "Save failed", job.errText());
         view.updateStatus();
         return;
+    }
+    if (tab.save_as_spec) |destination| {
+        if (view.lsp) |m| m.detachTab(tab);
+        if (tab.spec) |old| view.allocator.free(old);
+        tab.spec = destination;
+        tab.save_as_spec = null;
+        view.ensureHighlighter(tab);
+        view.attachLsp(tab);
+        // Answers for the old path can no longer describe this tab.
+        tab.proj_gen = 0;
+        tab.git_gen = 0;
+        tab.git.refreshing = false;
+        tab.git.clear();
+        view.projects.release(tab.project);
+        tab.project = null;
+        editorproj.resolveProject(view, tab);
     }
     tab.disk = job.disk;
     tab.seen = job.disk;
@@ -774,8 +855,8 @@ fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     // The history position the write snapshotted is what is on disk,
     // even when the user kept typing while it was in flight.
     tab.doc.markStateSaved(job.state, job.revision);
-    editorjournal.onClean(view, tab);
-    if (view.lsp) |m| m.onSaved(tab);
+    editorjournal.onSaved(view, tab);
+    if (view.lsp) |m| m.onSaved(tab, job.lsp_text);
     editorproj.refreshGit(view, tab);
     if (tab.close_after_save) {
         tab.close_after_save = false;
@@ -802,6 +883,8 @@ fn finishReloadInPlace(view: *EditorView, tab: *ETab, job: *IoJob) void {
         view.setStatusText("Reload failed: out of memory.");
         return;
     };
+    // The disk baseline moved even if its text already matched the buffer.
+    if (tab.lsp) |st| st.clearPendingSave();
     tab.doc.encoding = job.encoding;
     tab.disk = job.disk;
     tab.seen = job.disk;
@@ -834,6 +917,7 @@ fn finishReloadInPlace(view: *EditorView, tab: *ETab, job: *IoJob) void {
 }
 
 fn errorDialog(view: *EditorView, heading: [*:0]const u8, detail: []const u8) void {
+    if (view.widgets_dead) return;
     var body: [200:0]u8 = undefined;
     const b = std.fmt.bufPrintSentinel(&body, "{s}", .{detail}, 0) catch "unknown error";
     _ = confirm.present(view.dialogParent(), .{
@@ -853,10 +937,15 @@ fn errorDialog(view: *EditorView, heading: [*:0]const u8, detail: []const u8) vo
 const ProbeItem = struct {
     tab_id: u64,
     path: []u8,
+    disk_epoch: u64,
     state: reload.DiskState = .{},
     /// False when the probe could not be taken (transport failure) —
     /// which must never be reported as "the file is gone".
     ok: bool = false,
+
+    fn current(self: ProbeItem, tab: *const ETab) bool {
+        return tab.io_gen == 0 and !tab.loading and self.disk_epoch == tab.disk_epoch;
+    }
 };
 
 const ProbeJob = struct {
@@ -939,7 +1028,7 @@ fn probeHost(view: *EditorView, host: []const u8) void {
         const loc = paths.parseSpec(spec);
         if (!std.mem.eql(u8, loc.host orelse "", host)) continue;
         const path = a.dupe(u8, loc.path) catch continue;
-        items.append(a, .{ .tab_id = t.id, .path = path }) catch {
+        items.append(a, .{ .tab_id = t.id, .path = path, .disk_epoch = t.disk_epoch }) catch {
             a.free(path);
             continue;
         };
@@ -977,7 +1066,7 @@ fn onProbeDone(view: *EditorView, job: *ProbeJob) void {
         if (!it.ok) continue;
         const tab = view.findTabById(it.tab_id) orelse continue;
         // A load/save started after the probe owns the baseline.
-        if (tab.io_gen != 0 or tab.loading) continue;
+        if (!it.current(tab)) continue;
         applyDiskState(view, tab, it.state);
     }
     updateBanner(view);
@@ -1058,6 +1147,10 @@ fn applyDiskState(view: *EditorView, tab: *ETab, obs: reload.DiskState) void {
 }
 
 fn reloadKeepingPosition(view: *EditorView, tab: *ETab) void {
+    if (tab.io_gen != 0 or tab.loading) {
+        view.setStatusText("Wait for the current load or save to finish.");
+        return;
+    }
     tab.keep_active = true;
     startLoadEx(view, tab, true);
 }
@@ -1174,6 +1267,7 @@ pub fn revertTab(view: *EditorView, tab: *ETab) void {
 fn onBannerSave(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const view = cast.userData(EditorView, user);
     const tab = view.active orelse return;
+    if (tab.io_gen != 0 or tab.loading) return;
     clearAlert(view, tab);
     // Deliberate overwrite (or re-create): no conflict guard.
     startSave(view, tab, null);
@@ -1218,6 +1312,127 @@ fn onReloadDirtyResponse(user: ?*anyopaque, resp: []const u8) void {
 // ======================================================================
 
 const testing = std.testing;
+
+test "editorio: undo during Save As remains protected and failure preserves the original target" {
+    const a = testing.allocator;
+    var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    var tab: ETab = undefined;
+    tab.view = &view;
+    tab.spec = try a.dupe(u8, "/original");
+    defer a.free(tab.spec.?);
+    tab.doc = try Document.initFromBytes(a, "old");
+    defer tab.doc.deinit();
+    var tx = @import("../editor/transaction.zig").Transaction.init(tab.doc.revision);
+    defer tx.deinit(a);
+    try tx.addInsert(a, 3, "!");
+    _ = try tab.doc.applyTransaction(&tx);
+    tab.saving_state = tab.doc.state();
+    tab.close_after_save = true;
+    tab.save_as_spec = try a.dupe(u8, "/new");
+    _ = try tab.doc.undo();
+    try testing.expect(tab.isDirty());
+    tab.journal = null;
+    tab.disk = .{ .known = true, .present = true, .mtime_ns = 42 };
+    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .save, .spec = &.{}, .conflict = true };
+    onSaveDone(&view, &tab, &job);
+    try testing.expectEqual(@as(i64, 42), tab.disk.mtime_ns);
+    try testing.expect(!tab.isDirty() and !tab.close_after_save);
+    try testing.expectEqualStrings("/original", tab.spec.?);
+    try testing.expect(tab.save_as_spec == null);
+    _ = try tab.doc.redo();
+    try testing.expect(tab.isDirty());
+}
+
+test "editorio: lost install reply after undo keeps recovery and rejects automatic reload" {
+    const a = testing.allocator;
+    var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    defer editorjournal.stopTimer(&view);
+    defer view.tabs.deinit(a);
+    var tab: ETab = undefined;
+    tab.view = &view;
+    tab.doc = try Document.initFromBytes(a, "old");
+    defer tab.doc.deinit();
+    tab.io_gen = 7;
+    tab.disk_epoch = 0;
+    tab.save_as_spec = null;
+    tab.close_after_save = true;
+    tab.disk = .{ .known = true, .present = true, .mtime_ns = 42 };
+    tab.dismissed = null;
+    try view.tabs.append(a, &tab);
+    var tx = @import("../editor/transaction.zig").Transaction.init(tab.doc.revision);
+    defer tx.deinit(a);
+    try tx.addInsert(a, 3, "!");
+    _ = try tab.doc.applyTransaction(&tx);
+    tab.saving_state = tab.doc.state();
+    var job: IoJob = .{ .gen = 7, .fence = undefined, .kind = .save, .spec = &.{}, .state = tab.doc.state(), .revision = tab.doc.revision };
+    job.writeFailed(error.FsOpFailed);
+    try testing.expect(!job.install_uncertain);
+    job.writeFailed(error.Timeout);
+    _ = try tab.doc.undo();
+    const rev = tab.doc.revision;
+    // A snapshot of the undo is already on its worker when the reply is lost.
+    var slot: editorjournal.Slot = .{ .handle = undefined, .in_flight = true };
+    tab.journal = &slot;
+    onIoDone(&view, &job);
+    try testing.expect(tab.isDirty() and !tab.close_after_save and tab.saving_state == null);
+    try testing.expect(!slot.clear_pending and !slot.abandon.load(.acquire) and view.journal_timer != 0);
+    try testing.expect(tab.doc.saved_revision != rev and tab.doc.revision == rev);
+    applyDiskState(&view, &tab, .{ .known = true, .present = true, .mtime_ns = 43 });
+    try testing.expect(tab.alert == .changed and tab.io_gen == 0);
+    _ = try tab.doc.redo();
+    try testing.expect(tab.isDirty());
+    tab.doc.markSaved();
+    try testing.expect(!tab.isDirty());
+}
+
+test "editorio: only a successful reload supersedes pending didSave, even with no text diff" {
+    const a = testing.allocator;
+    var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    var tab: ETab = undefined;
+    tab.id = 1;
+    tab.journal = null;
+    tab.saving_state = null;
+    tab.doc = try Document.initFromBytes(a, "external");
+    defer tab.doc.deinit();
+    const st = @import("editorlsp.zig").TabState.create(a, &tab) orelse return error.OutOfMemory;
+    defer st.destroy();
+    tab.lsp = st;
+    st.pending_save = try a.dupe(u8, "previous");
+    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = &.{}, .keep_position = true, .revision = tab.doc.revision };
+    job.setErr("ShortRead");
+    onLoadDone(&view, &tab, &job);
+    try testing.expectEqualStrings("previous", st.pending_save.?);
+    job.ok = true;
+    job.bytes = @constCast("external");
+    finishReloadInPlace(&view, &tab, &job);
+    try testing.expect(st.pending_save == null);
+}
+
+test "editorio: a late deleted probe cannot drop the mtime guard after a completed save" {
+    var tab: ETab = undefined;
+    tab.loading = false;
+    tab.io_gen = 0;
+    tab.disk_epoch = 1;
+    const probe = ProbeItem{ .disk_epoch = 1, .tab_id = 1, .path = &.{}, .ok = true };
+    try testing.expect(probe.current(&tab));
+    tab.io_gen = 2;
+    try testing.expect(!probe.current(&tab));
+    tab.io_gen = 0;
+    tab.disk_epoch += 1;
+    try testing.expect(!probe.current(&tab));
+}
+
+test "editorio: failed or stale reload keeps the live buffer instead of taking the initial-load close path" {
+    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = &.{}, .keep_position = true, .revision = 2 };
+    job.setErr("ShortRead");
+    try testing.expectEqualStrings("ShortRead", reloadFailure(&job, 2).?);
+    job.ok = true;
+    job.not_found = true;
+    try testing.expect(reloadFailure(&job, 2) != null);
+    job.not_found = false;
+    try testing.expect(reloadFailure(&job, 3) != null);
+    try testing.expect(reloadFailure(&job, 2) == null);
+}
 
 const FakeConn = struct {
     id: u32,

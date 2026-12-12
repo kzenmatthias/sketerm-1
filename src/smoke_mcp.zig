@@ -786,6 +786,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         say("smoke-mcp: focused watch-along presenter stage ok");
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_MCP_APP_ONLY") != null) {
+        appToolsStage(allocator, exe, rt);
+        say("smoke-mcp: focused real windowed app stage ok");
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_MCP_AGENTSSH_ONLY") != null) {
         agentSshStage(allocator, exe, rt);
         say("smoke-mcp: focused sub-agents over ssh stage ok");
@@ -10118,12 +10123,16 @@ fn appToolsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
     m.initialize();
     defer m.closeStdinWait();
     var jb: [2048]u8 = undefined;
+    const window_wait_ms = 30_000;
     const launch = std.fmt.bufPrint(
         &jb,
-        "{{\"command\":[\"{s}\",\"view\",\"{s}\"],\"env\":{{\"SKETERM_APP_ID\":\"dev.sker.sketerm.smokemcp\",\"GTK_A11Y\":\"none\"}},\"wait_for\":\"window\",\"wait_ms\":30000,\"stable_ms\":0}}",
-        .{ std.mem.span(exe), png },
+        "{{\"command\":[\"{s}\",\"view\",\"{s}\"],\"env\":{{\"SKETERM_APP_ID\":\"dev.sker.sketerm.smokemcp\",\"GTK_A11Y\":\"none\"}},\"wait_for\":\"window\",\"wait_ms\":{d},\"stable_ms\":0}}",
+        .{ std.mem.span(exe), png, window_wait_ms },
     ) catch fail("launch args");
-    const opened = m.callTool("launch_app", launch);
+    // Allow for setup and the first screenshot reply outside the window wait.
+    const started = nowMs();
+    const opened = m.callToolTimeout("launch_app", launch, window_wait_ms + 5_000);
+    std.debug.print("smoke-mcp: launch_app first window reply in {d}ms\n", .{nowMs() - started});
     if (std.mem.indexOf(u8, opened, "isError") != null) {
         std.debug.print("smoke-mcp: launch_app reply: {s}\n", .{opened[0..@min(opened.len, 600)]});
         fail("launch_app of a real windowed app failed");

@@ -39,11 +39,6 @@ pub const Watcher = struct {
     monitor: ?*c.GFileMonitor = null,
     /// Pending debounce timer (0 = none).
     timer_id: c.guint = 0,
-    /// Hash of the file content as of the last apply (or the last
-    /// write we made ourselves). An event that resolves to the same
-    /// content is our own echo, or a touch, and is dropped.
-    last_hash: u64 = 0,
-    have_hash: bool = false,
 
     /// Start watching `path` for `window`. Returns null when the
     /// monitor cannot be created (no GIO backend, unreadable parent);
@@ -66,8 +61,6 @@ pub const Watcher = struct {
             allocator.destroy(self);
             return null;
         }
-        self.last_hash = hashFile(owned) orelse 0;
-        self.have_hash = true;
         return self;
     }
 
@@ -138,26 +131,10 @@ pub const Watcher = struct {
         self.timer_id = 0;
         // Switched off by the very config we last applied.
         if (!self.window.config.config_auto_reload) return;
-        // A live prefs dialog edits its own copy and re-applies it on
-        // the next row change; reloading under it would be undone
-        // silently. Its own writes are already dropped by the hash
-        // check — this is for a hand edit made while it is open.
-        if (@import("prefs.zig").isOpen()) return;
-
-        const hash = hashFile(self.path) orelse {
-            // Gone (a rename that has not landed yet, or a delete).
-            // The running config stays; the re-armed monitor picks up
-            // whatever appears next.
-            return;
-        };
-        if (hash == EMPTY_HASH) {
-            // Almost always a truncate-in-progress that our debounce
-            // caught mid-write. Refusing it costs a user who really
-            // did empty the file one extra save.
-            std.debug.print("sketerm: config file is empty, ignoring\n", .{});
-            return;
-        }
-        if (self.have_hash and hash == self.last_hash) return;
+        // A pending or rejected save belongs to the user even after the
+        // dialog closes. Only an explicit reload may discard those edits.
+        if (@import("prefs.zig").isOpenForWindow(@ptrCast(self.window))) return;
+        if (self.window.config_save.pending or self.window.config.save_failed) return;
 
         // loadFromPath, not loadWithOverride: a read that fails here
         // must leave the running config alone, where at startup it
@@ -170,8 +147,12 @@ pub const Watcher = struct {
             return;
         };
         defer new_cfg.deinit();
-        self.last_hash = hash;
-        self.have_hash = true;
+        if (std.meta.eql(new_cfg.disk, self.window.config.disk)) return;
+        if (std.meta.eql(new_cfg.disk, Config.DiskRevision.of(""))) {
+            // A truncate-in-progress may have outlasted the debounce.
+            std.debug.print("sketerm: config file is empty, ignoring\n", .{});
+            return;
+        }
         std.debug.print("sketerm: config reloaded ({s})\n", .{self.path});
         const window = self.window;
         // NOTHING may touch `self` past this call: a config that turns
@@ -179,27 +160,6 @@ pub const Watcher = struct {
         // uninstall — and free — this very Watcher.
         window.applyConfigChangeOpts(&new_cfg, .{ .persist = false });
     }
-};
-
-/// Hash of the file's bytes, or null when it cannot be read. FNV-1a
-/// over the whole file (they are kilobytes) — this is change
-/// detection, not a security boundary.
-fn hashFile(path: [:0]const u8) ?u64 {
-    const fp = c.fopen(path.ptr, "rb") orelse return null;
-    defer _ = c.fclose(fp);
-    var h = std.hash.Fnv1a_64.init();
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = c.fread(&buf, 1, buf.len, fp);
-        if (n == 0) break;
-        h.update(buf[0..n]);
-    }
-    return h.final();
-}
-
-const EMPTY_HASH: u64 = blk: {
-    var h = std.hash.Fnv1a_64.init();
-    break :blk h.final();
 };
 
 fn onTimeout(user: ?*anyopaque) callconv(.c) c.gboolean {
@@ -261,15 +221,4 @@ pub fn afterApply(window: *Window) void {
     } else if (window.config_watch == null) {
         install(window);
     }
-}
-
-/// Re-stamp the content hash right after WE wrote config.conf, so the
-/// events that write generates are recognised as our own echo. Must be
-/// called from every persisting path — including the shader sliders,
-/// which write per tick and would otherwise rebuild every pane's atlas
-/// once per tick through the watcher.
-pub fn noteSelfWrite(window: *Window) void {
-    const w = window.config_watch orelse return;
-    w.last_hash = hashFile(w.path) orelse w.last_hash;
-    w.have_hash = true;
 }

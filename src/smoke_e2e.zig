@@ -273,33 +273,23 @@ fn pidGone(pid: c.pid_t) bool {
     return std.posix.errno(rc) == .SRCH;
 }
 
-/// Kill, BY EXACT PID, every live process whose environment names `dir`
-/// — the isolated runtime dir of one smoke-e2e run. Nothing is ever
-/// matched by process NAME: `dir` embeds the owning harness's pid, so a
-/// process carrying it in its environment was started by that run and
-/// by nothing else. The user's real daemon can never match.
-///
-/// Two rounds, because killing a broker can let a worker fork one more
-/// child before it dies. Returns how many processes were killed.
+/// Release fenced descendants before resorting to exact-PID cleanup of this run's runtime directory.
 fn sweepRuntimeDir(dir: []const u8) usize {
-    const self = c.getpid();
+    // Named MCP brokers intentionally survive their client. Record who
+    // remained after ordered teardown, then let the lifetime pipe hit EOF.
+    var remaining = runtimeProcesses(dir, .report);
+    @import("util/lifetime.zig").dropWriteEnd();
+    const deadline = clock.nowMs() + 5_000;
+    while (remaining != 0 and clock.nowMs() < deadline) {
+        _ = c.usleep(100_000);
+        remaining = runtimeProcesses(dir, .probe);
+    }
     var killed: usize = 0;
     var round: usize = 0;
-    while (round < 3) : (round += 1) {
-        var hits: usize = 0;
-        // 16384 is above kern.maxproc (16000 here) and above any
-        // Linux pid_max worth sweeping, so the list is never truncated.
-        var pid_buf: [16384]c.pid_t = undefined;
-        for (platform.listPids(&pid_buf)) |pid| {
-            if (pid == self or pid <= 0) continue;
-            var env_buf: [64 * 1024]u8 = undefined;
-            const env = platform.environOfPid(pid, &env_buf) orelse continue;
-            if (!hasPathToken(env, dir)) continue;
-            _ = c.kill(pid, c.SIGKILL);
-            hits += 1;
-        }
-        killed += hits;
+    while (remaining != 0 and round < 3) : (round += 1) {
+        const hits = runtimeProcesses(dir, .kill);
         if (hits == 0) break;
+        killed += hits;
         // Give the kernel a moment to deliver, then look again: a
         // freshly forked grandchild inherits the same environment.
         _ = c.usleep(150_000);
@@ -308,6 +298,38 @@ fn sweepRuntimeDir(dir: []const u8) usize {
     var st: c_int = 0;
     while (c.waitpid(-1, &st, c.WNOHANG) > 0) {}
     return killed;
+}
+
+/// Only an isolated runtime path match authorizes a signal; process identity is diagnostic only.
+fn runtimeProcesses(dir: []const u8, mode: enum { report, probe, kill }) usize {
+    const self = c.getpid();
+    var hits: usize = 0;
+    var pid_buf: [16384]c.pid_t = undefined;
+    for (platform.listPids(&pid_buf)) |pid| {
+        if (pid == self or pid <= 0) continue;
+        var env_buf: [64 * 1024]u8 = undefined;
+        const env = platform.environOfPid(pid, &env_buf) orelse continue;
+        if (!hasPathToken(env, dir)) continue;
+        if (mode == .probe) return 1;
+
+        var argv_buf: [4096]u8 = undefined;
+        const argv = platform.argvOfPid(pid, &argv_buf) orelse "";
+        var exe_buf: [4096]u8 = undefined;
+        const exe = platform.exeOfPid(pid, &exe_buf) orelse "unknown";
+        const info = platform.infoOfPid(pid);
+        const role = if (@import("procinv.zig").identify(exe, argv)) |id| @tagName(id.role) else "other";
+        var socket: []const u8 = "";
+        var args = std.mem.tokenizeScalar(u8, argv, 0);
+        while (args.next()) |arg| {
+            if (std.mem.startsWith(u8, arg, dir) and std.mem.endsWith(u8, arg, "/mux.sock")) socket = arg;
+        }
+        if (mode == .kill and c.kill(pid, c.SIGKILL) != 0) continue;
+        hits += 1;
+        std.debug.print("smoke-e2e: {s} pid={d} parent={d} age_ms={d} role={s} exe={s} socket={s}\n", .{
+            if (mode == .kill) "sweep" else "drain", pid, if (info) |p| p.ppid else -1, if (info) |p| p.age_ms else -1, role, exe, socket,
+        });
+    }
+    return hits;
 }
 
 /// Startup self-defence: clean up after a PREVIOUS run that never got
@@ -774,6 +796,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // the runs that drive them publish the GUI's tree on a private bus,
     // set up before the GUI (toolkits check once, at startup).
     if (!platform.is_macos and popoverA11yRun() and @import("mux/a11yhub.zig").toolingPresent()) {
+        // The private bus has no desktop. Its portal service otherwise
+        // repeatedly launches a KDE backend that cannot reach a display.
+        var portal_buf: [350:0]u8 = undefined;
+        const portal_dir = std.fmt.bufPrintSentinel(&portal_buf, "{s}/xdg-desktop-portal", .{rt}, 0) catch return fail("portal directory");
+        if (c.mkdir(portal_dir.ptr, 0o700) != 0) return fail("creating private portal directory");
+        const portal_cfg = std.fmt.bufPrintSentinel(&portal_buf, "{s}/xdg-desktop-portal/portals.conf", .{rt}, 0) catch return fail("portal config path");
+        if (!writeFile(portal_cfg, "[preferred]\ndefault=none\n")) return fail("writing private portal config");
         // dbus-broker would reuse the HOST a11y bus otherwise.
         _ = c.setenv("ATSPI_DBUS_IMPLEMENTATION", "dbus-daemon", 1);
         a11y_hub = A11yHub.setup(allocator, rt, "e2e") orelse return fail("could not start the private a11y bus");
@@ -785,14 +814,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (pid < 0) return fail("fork");
     if (pid == 0) {
         platform.dieWithParent();
-        if (!platform.is_macos) {
-            _ = c.setenv("SKETERM_OFFLOAD_PROBE_DIR", rt.ptr, 1);
-            const previous = c.getenv("LD_PRELOAD");
-            _ = c.setenv("SKETERM_OFFLOAD_PRIOR_PRELOAD", if (previous != null) previous else "", 1);
-            var preload_buf: [4096:0]u8 = undefined;
-            const preload = std.fmt.bufPrintSentinel(&preload_buf, "{s}:{s}", .{ offload_lib, if (previous != null) std.mem.span(previous) else "" }, 0) catch c._exit(126);
-            _ = c.setenv("LD_PRELOAD", preload.ptr, 1);
-        }
+        if (!platform.is_macos) installGtkObserver(rt, false);
         _ = c.setenv("SKETERM_APP_ID", g_app_id.ptr, 1);
         if (have_wl) {
             // The ONLY display this child can reach is sketerm's own
@@ -1121,7 +1143,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const app = drive orelse return fail("focused files-bugs smoke has no display driver");
         if (!have_wl) return fail("focused files-bugs smoke is GTK/Wayland-only");
         if (filesBrowserBugsStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files bugs: hidden count, trash strip, Keep Both naming, location-entry focus, panel after Up and row drag all held");
+        say("files bugs: hidden count, trash tooltip, Keep Both naming, location-entry focus, panel after Up and row drag all held");
+        if (c.getenv("SKETERM_SMOKE_E2E_FILES_SELECTION_ONLY") != null) {
+            if (filesSelectionBugsStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
+        }
         teardown();
         return 0;
     }
@@ -1232,6 +1257,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (webPagesStages(allocator, app, sock_path, rt)) |why| return failMsg(why);
         if (remoteDownloadStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
         say("Download File: the picker opened on the remote pane's directory and the pick downloaded into the download directory");
+        // A separate Files process must be able to use the remote
+        // profile after the terminal's last on:localhost page closed.
+        if (filesHtmlOpenCheck(allocator, app, rt, sock_path, &wl_z, true)) |why| return failMsg(why);
         teardown();
         return 0;
     }
@@ -1283,7 +1311,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
-    if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_LANG_ONLY") != null) {
+    if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_LANG_ONLY") != null and c.getenv("SKETERM_SMOKE_E2E_EDITOR_ATLAS_ONLY") == null) {
         const app = drive orelse return fail("focused editor language smoke has no display driver");
         if (editorlang_stage.stage(allocator, app, sock_path, rt)) |why| return failMsg(why);
         say("editor languages: Python/Makefile/TypeScript highlighted, Ctrl+/ wrote each language's comment token, string brackets refused (tree and lexical), Makefile Tab wrote a tab, .editorconfig and the palette override set the indentation");
@@ -1320,6 +1348,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             return fail("focused editor atlas focus was refused");
         _ = app.drainLive(1_000);
         if (editorAtlasLifecycleStage(allocator, app, sock_path, rt, pane)) |why| return failMsg(why);
+        if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_LANG_ONLY") != null) {
+            if (editorlang_stage.stage(allocator, app, sock_path, rt)) |why| return failMsg(why);
+        }
 
         const close_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{pane}) catch
             return fail("focused editor atlas close format");
@@ -1854,11 +1885,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (filesMutationSelectStage(allocator, app, rt, sock_path, &wl_z, have_web_action)) |why| return failMsg(why);
             say("files select: created/renamed/pasted entries were selected, a remote Ctrl+C exported the path, a late NUL stayed text, a repeat edit joined the editor window, and an html row opened in a web tab");
 
-            // 6c-10c. The hand-driving bugs: status count, trash strip,
+            // 6c-10c. The hand-driving bugs: status count, trash tooltip,
             // Keep Both naming, location-entry focus, panel after Up,
             // row drag onto a folder row.
             if (filesBrowserBugsStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-            say("files bugs: hidden count, trash strip, Keep Both naming, location-entry focus, panel after Up and row drag all held");
+            say("files bugs: hidden count, trash tooltip, Keep Both naming, location-entry focus, panel after Up and row drag all held");
 
             // 6c-10d. What the selection MEANS: Select All under a
             // filter, a mirror the filter narrowed, a symlink's
@@ -2869,7 +2900,7 @@ fn commandPaletteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pa
     // toplevel an earlier stage left mapped had taken the keyboard.
     // No screenshot on the happy path: the verdict below is behavioural,
     // and the failure branch keeps a frame.
-    if (editorlang_stage.paletteQuery(allocator, app, win_id, win_id, "tab")) |why| return why;
+    if (editorlang_stage.paletteQuery(allocator, app, win_id, win_id, "tab", "New Tab")) |why| return why;
 
     // This check is self-validating, which is why it is the one that
     // matters: with an EMPTY entry the top row is the catalogue's first,
@@ -3813,6 +3844,12 @@ fn assistantChipBox(app: *appdrive.App, win_id: u32) ?ChipBox {
 }
 
 fn waitAssistantChip(app: *appdrive.App, win_id: u32, want: bool, timeout_ms: u32) ?ChipBox {
+    if (want) {
+        // A previous Watch click can leave the pointer over the chip.
+        // Its tooltip is itself a popup, just like the menu we test.
+        _ = app.moveMouse(win_id, 40, @as(f64, @floatFromInt(windowHeight(app, win_id))) / 2) catch return null;
+        if (waitPopup(app, false, 3_000) == null) return null;
+    }
     var waited: u32 = 0;
     while (waited <= timeout_ms) : (waited += 200) {
         const box = assistantChipBox(app, win_id);
@@ -5455,6 +5492,7 @@ const HttpDoc = struct {
     /// its mind before the browser offers the download.
     delay_ms: u32 = 0,
     hits: std.atomic.Value(u32) = .init(0),
+    root_gets: std.atomic.Value(u32) = .init(0),
 
     fn start(self: *HttpDoc) bool {
         return self.lis.start(self, &onConn);
@@ -5463,7 +5501,8 @@ const HttpDoc = struct {
     fn onConn(ctx: ?*anyopaque, afd: c_int) bool {
         const self: *HttpDoc = @ptrCast(@alignCast(ctx.?));
         var buf: [4096]u8 = undefined;
-        _ = tcpserver.readRequest(afd, &buf, 2000);
+        const request = tcpserver.readRequest(afd, &buf, 2000);
+        if (std.mem.startsWith(u8, request, "GET / ")) _ = self.root_gets.fetchAdd(1, .acq_rel);
         _ = self.hits.fetchAdd(1, .acq_rel);
         if (self.delay_ms != 0) _ = c.usleep(self.delay_ms * 1000);
         tcpserver.respondOk(afd, self.ctype, self.body, self.extra);
@@ -5558,7 +5597,8 @@ var tor_stub_up = false;
 
 const e2e_route_page =
     "<html><head><title>e2e-route</title></head><body style=\"margin:0;background:#c020e0\">" ++
-    "<p style=\"color:#c020e0\">route page</p></body></html>";
+    "<p style=\"color:#c020e0\">route page</p>" ++
+    "<script>onkeydown=e=>{if(e.key==='k')document.title='route-page-key'}</script></body></html>";
 
 /// Where a tab's traffic leaves, on the real GUI and end to end:
 /// the toolbar's route button reads "Direct" on a fresh tab whose page
@@ -5592,7 +5632,7 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     if (!waitWebPaneTitled(allocator, sock, app, pane, "e2e-route", 30_000)) return "the route page never loaded in the GUI";
     if (!webPaneTitled(allocator, sock, pane, "\"route\":\"direct\"")) return "a fresh tab did not report route:direct";
     if (tor_stub.tunnels.load(.acquire) != tunnels_at_start) return "a DIRECT tab's page load went through the Tor stub";
-    const direct_hits = doc.hits.load(.acquire);
+    const direct_hits = doc.root_gets.load(.acquire);
     if (direct_hits == 0) return "the direct page load never reached the document server";
 
     // The toplevel showing magenta holds the tab.
@@ -5670,7 +5710,7 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     {
         var waited: u32 = 0;
         while (waited < 60_000) : (waited += 200) {
-            if (tor_stub.tunnels.load(.acquire) > tunnels_at_start and doc.hits.load(.acquire) > direct_hits) break;
+            if (tor_stub.tunnels.load(.acquire) > tunnels_at_start and doc.root_gets.load(.acquire) > direct_hits) break;
             pumpFor(app, 200);
         } else return "the Tor tab's reload never came through the SOCKS5 stub";
     }
@@ -5688,30 +5728,39 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
         if (waitOcrWordCenter(allocator, app, gui_win, "Tor", 15_000) == null) return "the toolbar's route button does not read \"Tor\" after the switch";
     }
     if (routeHostTypingStage(allocator, app, sock, pane)) |why| return why;
-    if (siteInfoAnswersStage(allocator, app, sock, pane)) |why| return why;
+    if (siteInfoAnswersStage(allocator, app, sock, pane, gui_win)) |why| return why;
 
     // Palette actions move it back and forth over IPC.
+    const before_direct = doc.root_gets.load(.acquire);
     if (roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"web_route_direct\"}\n")) |r| allocator.free(r) else return "web_route_direct roundtrip failed";
     {
         var waited: u32 = 0;
         while (waited < 30_000) : (waited += 200) {
-            if (webPaneTitled(allocator, sock, pane, "\"route\":\"direct\"")) break;
+            if (webPaneTitled(allocator, sock, pane, "\"route\":\"direct\"") and
+                doc.root_gets.load(.acquire) > before_direct and
+                webPaneTitled(allocator, sock, pane, "\"title\":\"e2e-route\"")) break;
             pumpFor(app, 200);
         } else return "web_route_direct did not move the tab back to direct";
     }
     const tunnels_before_tor2 = tor_stub.tunnels.load(.acquire);
+    const hits_before_tor2 = doc.root_gets.load(.acquire);
     if (roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"web_route_tor\"}\n")) |r| allocator.free(r) else return "web_route_tor roundtrip failed";
     {
         var waited: u32 = 0;
         while (waited < 60_000) : (waited += 200) {
-            if (webPaneTitled(allocator, sock, pane, "\"route\":\"tor\"") and tor_stub.tunnels.load(.acquire) > tunnels_before_tor2) break;
+            if (webPaneTitled(allocator, sock, pane, "\"route\":\"tor\"") and
+                tor_stub.tunnels.load(.acquire) > tunnels_before_tor2 and
+                doc.root_gets.load(.acquire) > hits_before_tor2) break;
             pumpFor(app, 200);
         } else {
-            _ = c.fprintf(platform.stderr(), "smoke-e2e: tor tunnels %u -> %u, refused %u, doc hits %u\n", tunnels_before_tor2, tor_stub.tunnels.load(.acquire), tor_stub.refused.load(.acquire), doc.hits.load(.acquire));
+            _ = c.fprintf(platform.stderr(), "smoke-e2e: tor tunnels %u -> %u, refused %u, doc hits %u\n", tunnels_before_tor2, tor_stub.tunnels.load(.acquire), tor_stub.refused.load(.acquire), doc.root_gets.load(.acquire));
             dumpWebList(allocator, sock);
             return "web_route_tor did not move the tab back onto the stub";
         }
     }
+    // The existing popover must hand focus back to the replacement view.
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "\"title\":\"e2e-route\"", 30_000)) return "the second Tor page did not show the fixture title";
+    if (siteInfoAnswersStage(allocator, app, sock, pane, gui_win)) |why| return why;
 
     // A tab BORN on Tor: blank, routed from its first view.
     const before = roundtrip(allocator, sock, "{\"cmd\":\"web-list\"}\n") orelse return "web-list before new_tor_web_tab failed";
@@ -5756,12 +5805,8 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     return null;
 }
 
-/// The site-info popover of a ROUTED tab answers from the tab's own
-/// helper instance: its cookie count arrives ("stored" is in both the
-/// none and the some wording) instead of staying at "Counting cookies"
-/// forever, which is what asking the direct instance about a view it
-/// does not have produced. Closed again with Escape.
-fn siteInfoAnswersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, pane: u32) ?[]const u8 {
+/// Only a reply from the routed helper adds the count to the Cookies label.
+fn siteInfoAnswersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, pane: u32, gui_win: u32) ?[]const u8 {
     var focus_buf: [96]u8 = undefined;
     const focus_req = std.fmt.bufPrint(&focus_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{pane}) catch return "focus request";
     if (roundtrip(allocator, sock, focus_req)) |r| allocator.free(r) else return "focusing the routed tab for site info failed";
@@ -5771,7 +5816,9 @@ fn siteInfoAnswersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     _ = app.waitIdle(200, 3_000);
     const ocr = @import("util/ocr.zig");
     if (ocr.available()) {
-        if (!viewerWaitOcr(allocator, app, pop, "stored", 20_000)) {
+        // The fixture sets no cookies. Read the actual count rather than
+        // the low-contrast explanatory text below it.
+        if (!viewerWaitOcr(allocator, app, pop, "Cookies (0)", 20_000)) {
             if (app.screenshotPng(pop, 1024, null, 0)) |shot| {
                 defer allocator.free(shot.png);
                 writePng("/tmp/sketerm-e2e-route-siteinfo-fail.png", shot.png);
@@ -5785,6 +5832,16 @@ fn siteInfoAnswersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     } else |_| {}
     app.pressKey(pop, "Escape") catch return "injecting Escape into the site-info popover failed";
     if (waitPopup(app, false, 10_000) == null) return "the site-info popover did not close on Escape";
+    // The popup surface disappears before GTK finishes restoring focus.
+    // The next palette action dispatches to the focused pane.
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "\"focused\":true", 5_000))
+        return "the routed tab did not regain focus after closing site info";
+    // Toolbar focus also counts as pane focus. Only the document can
+    // acknowledge this key, and neither visit may reuse an old reply.
+    if (!webPaneTitled(allocator, sock, pane, "\"title\":\"e2e-route\"")) return "unexpected title before the page focus probe";
+    app.pressKey(gui_win, "k") catch return "injecting the page focus probe failed";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "\"title\":\"route-page-key\"", 10_000))
+        return "the page did not receive the key after closing site info";
     return null;
 }
 
@@ -6623,7 +6680,7 @@ fn webManagersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         return "command_palette action roundtrip failed";
     allocator.free(opened);
     if (!app.waitChangeSince(win_id, &ref, 15_000, 0.01, null)) return "the command palette did not open";
-    if (editorlang_stage.paletteQuery(allocator, app, win_id, win_id, "filter lists")) |why| return why;
+    if (editorlang_stage.paletteQuery(allocator, app, win_id, win_id, "filter lists", "Filter Lists (Web)")) |why| return why;
 
     // The manager is its own toplevel.
     var mgr_id: ?u32 = null;
@@ -6826,7 +6883,7 @@ fn openMotionTrainer(allocator: std.mem.Allocator, app: *appdrive.App, sock_path
         return "command_palette action roundtrip failed";
     allocator.free(opened);
     if (!app.waitChangeSince(main_id, &ref, 15_000, 0.01, null)) return "the command palette did not open";
-    if (editorlang_stage.paletteQuery(allocator, app, main_id, main_id, "record motion")) |why| return why;
+    if (editorlang_stage.paletteQuery(allocator, app, main_id, main_id, "record motion", "Record Motion Pack")) |why| return why;
     out.* = waitTitled(app, "Record Motion Pack", 15_000) orelse return "the palette's Record Motion Pack row did not open the trainer";
     _ = app.waitIdle(300, 5_000);
     app.focusWindow(out.*) catch return "activating the trainer failed";
@@ -6938,7 +6995,7 @@ fn webScreenStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]co
     while (true) : (waited += 300) {
         const r = webEval(allocator, sock, pane, e2e_screen_probe, 5_000) orelse return "the geometry probe never answered";
         defer allocator.free(r);
-        const at = std.mem.indexOf(u8, r, "GEO:") orelse return "the geometry probe returned no marker";
+        const at = std.mem.indexOf(u8, r, "GEO:") orelse return whyf("the geometry probe returned no marker: {s}", .{r[0..@min(r.len, 400)]});
         const end = std.mem.indexOfPos(u8, r, at, ":END") orelse return "the geometry probe marker is cut";
         var it = std.mem.splitScalar(u8, r[at + 4 .. end], ',');
         for (&g) |*v| v.* = std.fmt.parseInt(i64, it.next() orelse return "the geometry probe is short", 10) catch return "the geometry probe is not numeric";
@@ -6949,6 +7006,7 @@ fn webScreenStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]co
     std.debug.print("smoke-e2e: web screen: screen {d}x{d} avail {d}x{d}+{d}+{d} outer {d}x{d} inner {d}x{d} at {d},{d}\n", .{ g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11] });
     if (old_helper) {
         if (g[0] != g[8] or g[1] != g[9] or g[6] != g[8] or g[7] != g[9]) return "without view-screen the page should still see its view as screen and window (the GUI sent the frame to a helper that never offered it?)";
+        if (!closePaneGone(allocator, sock, pane)) return "the screen probe tab did not close";
         return null;
     }
     if (g[0] != 1920 or g[1] != 1080) return "screen is not the display's 1920x1080 output";
@@ -6962,6 +7020,7 @@ fn webScreenStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]co
         if (size.w == g[6] and size.h == g[7]) matched = true;
     }
     if (!matched) return "outerWidth/outerHeight match no toplevel's window geometry";
+    if (!closePaneGone(allocator, sock, pane)) return "the screen probe tab did not close";
     return null;
 }
 
@@ -7059,6 +7118,7 @@ fn webFedcmStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     if (!waitWebPaneTitled(allocator, sock, app, pane, "fc:err:", 30_000)) return "Cancel did not refuse the page's request";
     if (fx.assert_hits.load(.acquire) != asserted) return "a cancelled request still fetched a token";
     if (fx.bare_hits.load(.acquire) != 0) return "a provider endpoint was fetched outside the engine's own sign-in requests";
+    if (!closePaneGone(allocator, sock, pane)) return "the sign-in tab did not close";
     return null;
 }
 
@@ -7142,7 +7202,17 @@ fn webPopupStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
             if (magenta == null) pumpFor(app, 200);
         }
     }
-    const magenta_pt = magenta orelse return "the opener page never painted its magenta half in any toplevel";
+    const magenta_pt = magenta orelse {
+        for (app.windows.items) |w| {
+            std.debug.print("opener: id={d} {d}x{d} frames={d}\n", .{ w.id, w.w, w.h, w.frames });
+            const shot = app.screenshotPng(w.id, 1400, null, 0) catch continue;
+            defer allocator.free(shot.png);
+            var buf: [128]u8 = undefined;
+            const path = std.fmt.bufPrintSentinel(&buf, "zig-out/smoke-e2e-opener-{d}.png", .{w.id}, 0) catch continue;
+            writePng(path.ptr, shot.png);
+        }
+        return "the opener page never painted its magenta half in any toplevel";
+    };
     app.focusWindow(gui_win) catch return "focusing the opener window failed";
 
     // 1. A popup-shaped open is a second toplevel of the requested size.
@@ -7366,12 +7436,22 @@ fn waitPopup(app: *appdrive.App, want_open: bool, ms: u32) ?u32 {
     }
 }
 
+fn installGtkObserver(rt: [:0]const u8, rename: bool) void {
+    _ = c.setenv("SKETERM_OFFLOAD_PROBE_DIR", rt.ptr, 1);
+    if (rename) _ = c.setenv("SKETERM_SMOKE_RENAME_OBSERVER", "1", 1);
+    const previous = c.getenv("LD_PRELOAD");
+    _ = c.setenv("SKETERM_OFFLOAD_PRIOR_PRELOAD", if (previous != null) previous else "", 1);
+    var preload_buf: [4096:0]u8 = undefined;
+    const preload = std.fmt.bufPrintSentinel(&preload_buf, "{s}/offload-probe.so:{s}", .{ rt, if (previous != null) std.mem.span(previous) else "" }, 0) catch c._exit(126);
+    _ = c.setenv("LD_PRELOAD", preload.ptr, 1);
+}
+
 /// The preload only observes GTK properties on the main loop; it changes no widget state.
 fn prepareOffloadProbe(rt: []const u8, library: [:0]const u8) bool {
     var source_buf: [512:0]u8 = undefined;
     const source = std.fmt.bufPrintSentinel(&source_buf, "{s}/offload-probe.c", .{rt}, 0) catch return false;
     if (!writeFile(source,
-        \\#include <gtk/gtk.h>
+        \\#include <adwaita.h>
         \\#include <stdio.h>
         \\#include <stdlib.h>
         \\#include <unistd.h>
@@ -7388,8 +7468,49 @@ fn prepareOffloadProbe(rt: []const u8, library: [:0]const u8) bool {
         \\    }
         \\    for (GtkWidget *p = gtk_widget_get_first_child(w); p; p = gtk_widget_get_next_sibling(p)) walk(p);
         \\}
+        \\static char palette_request[1024], palette_result[1024];
+        \\static GtkListBox *find_list(GtkWidget *w) {
+        \\    if (GTK_IS_LIST_BOX(w)) return GTK_LIST_BOX(w);
+        \\    for (GtkWidget *p = gtk_widget_get_first_child(w); p; p = gtk_widget_get_next_sibling(p)) {
+        \\        GtkListBox *list = find_list(p);
+        \\        if (list) return list;
+        \\    }
+        \\    return NULL;
+        \\}
+        \\static void palette_state(FILE *out) {
+        \\    GListModel *windows = gtk_window_get_toplevels();
+        \\    for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
+        \\        g_autoptr(GtkWindow) top = g_list_model_get_item(windows, i);
+        \\        GtkWidget *focus = gtk_window_get_focus(top);
+        \\        if (!focus || !gtk_widget_has_focus(focus) || !gtk_widget_get_mapped(focus) || !gtk_widget_is_sensitive(focus)) continue;
+        \\        if (gtk_widget_has_css_class(focus, "sketerm-fb-rename") && GTK_IS_EDITABLE(focus)) {
+        \\            int start, end;
+        \\            gboolean selected = gtk_editable_get_selection_bounds(GTK_EDITABLE(focus), &start, &end);
+        \\            fprintf(out, "%s\n%s\n", gtk_editable_get_text(GTK_EDITABLE(focus)), selected ? "selected" : "typed");
+        \\            return;
+        \\        }
+        \\        GtkWidget *entry = gtk_widget_get_ancestor(focus, GTK_TYPE_SEARCH_ENTRY);
+        \\        if (!entry || !gtk_editable_get_editable(GTK_EDITABLE(entry))) continue;
+        \\        GtkWidget *dialog = gtk_widget_get_ancestor(entry, ADW_TYPE_DIALOG);
+        \\        if (!dialog || g_strcmp0(adw_dialog_get_title(ADW_DIALOG(dialog)), "Command Palette")) continue;
+        \\        GtkListBox *list = find_list(gtk_widget_get_parent(entry));
+        \\        GtkListBoxRow *row = list ? gtk_list_box_get_selected_row(list) : NULL;
+        \\        if (!ADW_IS_PREFERENCES_ROW(row) || !gtk_widget_get_mapped(GTK_WIDGET(row))) continue;
+        \\        fprintf(out, "%s\n%s\n", gtk_editable_get_text(GTK_EDITABLE(entry)), adw_preferences_row_get_title(ADW_PREFERENCES_ROW(row)));
+        \\        return;
+        \\    }
+        \\}
         \\static gboolean sample(gpointer unused) {
         \\    (void)unused;
+        \\    if (!access(palette_request, F_OK)) {
+        \\        FILE *out = fopen(temporary, "w");
+        \\        if (out) {
+        \\            palette_state(out);
+        \\            fclose(out);
+        \\            unlink(palette_request);
+        \\            rename(temporary, palette_result);
+        \\        }
+        \\    }
         \\    if (access(request, F_OK)) return G_SOURCE_CONTINUE;
         \\    mapped = enabled = hidden = bad = 0;
         \\    GListModel *windows = gtk_window_get_toplevels();
@@ -7409,6 +7530,10 @@ fn prepareOffloadProbe(rt: []const u8, library: [:0]const u8) bool {
         \\    snprintf(request, sizeof request, "%s/offload-request", dir);
         \\    snprintf(result, sizeof result, "%s/offload-result", dir);
         \\    snprintf(temporary, sizeof temporary, "%s/offload-result.tmp", dir);
+        \\    const char *kind = getenv("SKETERM_SMOKE_RENAME_OBSERVER") ? "rename" : "palette";
+        \\    snprintf(palette_request, sizeof palette_request, "%s/%s-request", dir, kind);
+        \\    snprintf(palette_result, sizeof palette_result, "%s/%s-result", dir, kind);
+        \\    unsetenv("SKETERM_SMOKE_RENAME_OBSERVER");
         \\    const char *prior = getenv("SKETERM_OFFLOAD_PRIOR_PRELOAD");
         \\    if (prior && *prior) setenv("LD_PRELOAD", prior, 1); else unsetenv("LD_PRELOAD");
         \\    unsetenv("SKETERM_OFFLOAD_PROBE_DIR");
@@ -7417,7 +7542,7 @@ fn prepareOffloadProbe(rt: []const u8, library: [:0]const u8) bool {
         \\
     )) return false;
     var command_buf: [1400:0]u8 = undefined;
-    const command = std.fmt.bufPrintSentinel(&command_buf, "cc -shared -fPIC -O2 '{s}' -o '{s}' $(pkg-config --cflags --libs gtk4)", .{ source, library }, 0) catch return false;
+    const command = std.fmt.bufPrintSentinel(&command_buf, "cc -shared -fPIC -O2 '{s}' -o '{s}' $(pkg-config --cflags --libs libadwaita-1)", .{ source, library }, 0) catch return false;
     return c.system(command.ptr) == 0;
 }
 
@@ -7516,10 +7641,13 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     const stopped = roundtrip(allocator, sock, stop_req) orelse return "offload redraw stop failed";
     defer allocator.free(stopped);
     if (!mcpHas(stopped, "\"ok\":true")) return "offload redraw stop refused";
-    // The loop must actually be gone: a fresh prompt after it. Asserted
-    // here, where it happens, rather than read later as "fresh input
-    // never ran" (which is what a surviving loop looked like).
-    if (!waitPanePrompt(allocator, sock, panes[1], 10_000)) {
+    // Prove the shell is reading again regardless of its prompt (fish,
+    // bash, custom themes). Echoing the command cannot form the marker.
+    const probe = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"printf '%s%s\\\\n' REDRAW STOPPED\\n\"}}\n", .{panes[1]}) catch return "offload stop probe format";
+    const reply_probe = roundtrip(allocator, sock, probe) orelse return "offload stop probe failed";
+    defer allocator.free(reply_probe);
+    if (!mcpHas(reply_probe, "\"ok\":true")) return "offload stop probe refused";
+    if (!waitPaneText(allocator, sock, panes[1], "REDRAWSTOPPED", 10_000)) {
         const dump_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"get-text\",\"pane\":{d}}}\n", .{panes[1]}) catch return "offload redraw loop survived Ctrl+C";
         if (roundtrip(allocator, sock, dump_req)) |t| {
             defer allocator.free(t);
@@ -7737,16 +7865,21 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         app.focusWindow(win) catch return "Kill Session: seat focus failed";
         app.clickEx(win, width * (if (index == 0) @as(f64, 0.75) else 0.5), height * 0.5, 3, 100, 1) catch return "Kill Session: right-click failed";
         const menu = waitPopup(app, true, 10_000) orelse return "Kill Session: right-click opened no menu";
+        if (!app.waitVisualSettle(menu, 250, 5_000, 0.01, null)) return "Kill Session: context menu did not settle";
         const session_row = waitOcrWordCenter(allocator, app, menu, "Session", 10_000) orelse return "Kill Session: menu has no Session row";
         app.clickEx(menu, session_row.x, session_row.y, 1, 100, 1) catch return "Kill Session: Session submenu click failed";
         const submenu = blk: {
             const deadline = clock.nowMs() + 10_000;
             while (clock.nowMs() < deadline) {
                 pumpFor(app, 200);
+                // A paused viewer only learns about the new popup by resync.
+                _ = app.drainLive(500);
                 for (app.windows.items) |w| {
                     if (w.popup and w.id != menu and w.frames > 0) break :blk w.id;
                 }
             }
+            if (app.winById(menu) != null) viewerShot(allocator, app, menu, "kill-session-menu");
+            std.debug.print("smoke-e2e: Session row clicked at ({d},{d})\n", .{ session_row.x, session_row.y });
             return "Kill Session: Session submenu never mapped";
         };
         const kill_row = waitOcrWordCenter(allocator, app, submenu, "Kill", 10_000) orelse return "Kill Session: submenu has no Kill row";
@@ -7809,6 +7942,11 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
 /// menu's CONTENTS, per-row sensitivity and row activation are
 /// asserted in `smoke_atspi.zig`, which has a private a11y bus.
 fn contextMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) ?[]const u8 {
+    // Closing the Kill Session survivor can select a browser tab. This
+    // menu and the shell marker below both belong to the first terminal.
+    focusPane(allocator, sock_path, 1);
+    _ = app.waitIdle(300, 5_000);
+    if (wsFocusedPane(allocator, sock_path) != 1) return "terminal focus failed before the context menu";
     _ = app.drainLive(3_000);
     if (app.windows.items.len == 0) return "the display session lost its window";
     const win_id = mainWin(app).id;
@@ -9504,6 +9642,8 @@ fn launchRenameFiles(
     if (pid == 0) {
         platform.dieWithParent();
         _ = c.setenv("SKETERM_APP_ID", app_id.ptr, 1);
+        if (!platform.is_macos and (verify_scope.len > 0 or std.mem.eql(u8, tag, "normal")))
+            installGtkObserver(std.mem.span(c.getenv("XDG_RUNTIME_DIR") orelse c._exit(126)), true);
         if (verify_scope.len > 0)
             _ = c.setenv("SKETERM_VERIFY_INLINE_RENAME_TEARDOWN", verify_scope.ptr, 1)
         else
@@ -9512,6 +9652,7 @@ fn launchRenameFiles(
         _ = c.setenv("GDK_BACKEND", "wayland", 1);
         _ = unsetEnv("DISPLAY");
         _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        _ = c.setenv("SKETERM_WEB_FRAMES", "cpu", 1);
         _ = c.setenv("GTK_A11Y", "none", 1);
         // A rig must never meet the first-run tour: it covers the
         // listing and eats the clicks meant for it (welcome.zig).
@@ -9553,9 +9694,11 @@ fn armInlineRename(
     app.pressKey(win_id, "Escape") catch return false;
     pumpRenameFor(app, 200);
     app.pressKey(win_id, "F2") catch return false;
-    pumpRenameFor(app, 300);
+    if (!platform.is_macos and !editorlang_stage.waitEntry(app, "rename", null, "selected")) return false;
     app.typeText(win_id, replacement) catch return false;
-    pumpRenameFor(app, 250);
+    var buf: [64]u8 = undefined;
+    const expected = std.fmt.bufPrint(&buf, "{s}.txt", .{replacement}) catch return false;
+    if (!platform.is_macos and !editorlang_stage.waitEntry(app, "rename", expected, "typed")) return false;
     if (cancel) {
         app.pressKey(win_id, "Escape") catch return false;
         // The verification mode turns this cancel idle into a long
@@ -9663,6 +9806,7 @@ fn secondGuiBrowserStage(
         _ = c.setenv("GDK_BACKEND", "wayland", 1);
         _ = unsetEnv("DISPLAY");
         _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        _ = c.setenv("SKETERM_WEB_FRAMES", "cpu", 1);
         _ = c.setenv("GTK_A11Y", "none", 1);
         _ = c.setenv("SKETERM_WELCOME", "0", 1);
         const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "web", url.ptr, null };
@@ -9750,10 +9894,7 @@ fn waitOcrCountIn(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32,
     }
 }
 
-/// `ocrCount` over native scale and, with `max_scale` 2, a 2x upscale
-/// too (the best read wins): the information panel's small dim labels
-/// (its "Permissions" row, its name head) only read upscaled, and a
-/// count that misses them reports an open panel as absent.
+/// Count matches at native scale and optionally 2x, keeping the best read.
 fn ocrCountScaled(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, needle: []const u8, max_scale: u32) ?usize {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) return null;
@@ -9927,7 +10068,7 @@ fn filesReconnectStage(
     var dir_buf: [512:0]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}/reconn", .{rt}, 0) catch return "files reconnect: dir path";
     _ = c.mkdir(dir.ptr, 0o700);
-    for ([_][]const u8{ "ALPHAROW", "BETAROW", "GAMMAROW" }) |name| {
+    for ([_][]const u8{ "ALPHAROW.txt", "BETAROW.txt", "GAMMAROW.txt" }) |name| {
         var p: [560:0]u8 = undefined;
         const z = std.fmt.bufPrintSentinel(&p, "{s}/{s}", .{ dir, name }, 0) catch return "files reconnect: seed path";
         const fd = c.open(z.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
@@ -9940,8 +10081,10 @@ fn filesReconnectStage(
         return "files reconnect: the remote Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
 
-    if (!viewerWaitOcr(allocator, app, child.win, "ALPHAROW", 40_000))
+    if (!viewerWaitOcr(allocator, app, child.win, "ALPHAROW", 40_000)) {
+        viewerShot(allocator, app, child.win, "files-reconnect-start");
         return "files reconnect: the remote listing never rendered";
+    }
 
     // The daemon dies under the tab; the proxy's next dial lands on a
     // fresh one at the same socket.
@@ -9958,9 +10101,9 @@ fn filesReconnectStage(
     var last: [3]usize = .{ 0, 0, 0 };
     while (clock.nowMs() < deadline) {
         pumpFor(app, 500);
-        const a = ocrCount(allocator, app, child.win, "ALPHAROW") orelse return null;
-        const b = ocrCount(allocator, app, child.win, "BETAROW") orelse return null;
-        const g = ocrCount(allocator, app, child.win, "GAMMAROW") orelse return null;
+        const a = ocrCountScaled(allocator, app, child.win, "ALPHAROW", 2) orelse return "files reconnect: OCR unavailable";
+        const b = ocrCountScaled(allocator, app, child.win, "BETAROW", 2) orelse return "files reconnect: OCR unavailable";
+        const g = ocrCountScaled(allocator, app, child.win, "GAMMAROW", 2) orelse return "files reconnect: OCR unavailable";
         last = .{ a, b, g };
         const refused = ocrCount(allocator, app, child.win, "in use") orelse 0;
         if (refused > 0) {
@@ -9985,7 +10128,7 @@ fn filesReconnectStage(
     // Deltas ride the NEW subscription: a file created now must show.
     {
         var p: [560:0]u8 = undefined;
-        const z = std.fmt.bufPrintSentinel(&p, "{s}/DELTAROW", .{dir}, 0) catch return "files reconnect: delta path";
+        const z = std.fmt.bufPrintSentinel(&p, "{s}/DELTAROW.txt", .{dir}, 0) catch return "files reconnect: delta path";
         const fd = c.open(z.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
         if (fd < 0) return "files reconnect: delta create";
         _ = c.close(fd);
@@ -10261,10 +10404,20 @@ fn filesMutationSelectStage(
         app.pressKey(rchild.win, "c") catch return "files select: type-ahead failed";
         pumpRenameFor(app, 400);
         app.pressKey(rchild.win, "ctrl+c") catch return "files select: remote ctrl+c failed";
-        pumpRenameFor(app, 800);
+        // The last offer can still belong to the now-closed local Files
+        // window. Request bytes only after this client's offer arrives.
+        const source_chan = (app.winById(rchild.win) orelse return "files select: remote window vanished").chan;
+        const offer_deadline = clock.nowMs() + 8_000;
+        while (app.clip_offer == null or app.clip_offer.?.chan != source_chan) {
+            if (clock.nowMs() >= offer_deadline) {
+                viewerShot(allocator, app, rchild.win, "files-select-clip");
+                return "files select: remote Ctrl+C produced no clipboard offer";
+            }
+            _ = app.pumpOnce(50);
+        }
         const clip = app.getClipboard(8_000) catch |err| {
-            var m: [160]u8 = undefined;
-            return std.fmt.bufPrint(&m, "files select: no clipboard text after Ctrl+C on a remote row ({s})", .{@errorName(err)}) catch "files select: no clipboard";
+            viewerShot(allocator, app, rchild.win, "files-select-clip");
+            return whyf("files select: no clipboard text after Ctrl+C on a remote row ({s})", .{@errorName(err)});
         };
         defer allocator.free(clip);
         if (std.mem.indexOf(u8, clip, rfile) == null) {
@@ -10421,8 +10574,8 @@ fn ocrRowCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, n
                     const y = (@as(f64, @floatFromInt(w.y)) + @as(f64, @floatFromInt(w.h)) / 2) / s;
                     // Rows only: the places sidebar's Recent entries end
                     // in the same folder names ("…g/DEEPER"), and the
-                    // information panel names the selected one.
-                    if (x < 215 or x > 700 or y < 230) {
+                    // Copy status repeats the path below the listing.
+                    if (x < 215 or x > 700 or y < 230 or y >= @as(f64, @floatFromInt(shot.h)) - 40) {
                         _ = c.fprintf(platform.stderr(), "smoke-e2e: ocrRowCenter: %.*s at (%.0f,%.0f) is outside the listing band\n", @as(c_int, @intCast(w.text.len)), w.text.ptr, x, y);
                         continue;
                     }
@@ -10443,6 +10596,34 @@ fn ocrRowCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, n
         } else |_| {}
     } else |_| {}
     return null;
+}
+
+// Wait for the row highlight before delivering a key to the listing.
+fn selectFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, row: Point) bool {
+    var before = app.frameRef(win, true) orelse return false;
+    defer before.deinit(allocator);
+    const band = appdrive.App.Region{ .x = 220, .y = @as(u32, @intFromFloat(row.y)) -| 6, .w = 400, .h = 12 };
+    app.clickEx(win, row.x, row.y, 1, 60, 1) catch return false;
+    return app.waitChangeSince(win, &before, 8_000, 50, band);
+}
+
+fn copyFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, row: Point, name: []const u8) bool {
+    if (!selectFilesRow(allocator, app, win, row)) return false;
+    app.pressKey(win, "ctrl+c") catch return false;
+    const size = app.windowSize(win) orelse return false;
+    const status = appdrive.App.Region{ .x = 0, .y = @intCast(@max(0, size.h - 44)), .w = @intCast(size.w), .h = 32 };
+    return waitFilesInfo(allocator, app, win, status, "copied", name);
+}
+
+fn openFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, row: Point) bool {
+    // Queue both clicks before pumping: clickEx(count=2) pumps between
+    // them, so processing an OCR backlog can exceed GTK's double-click time.
+    _ = app.drainLive(2_000);
+    var before = app.frameRef(win, true) orelse return false;
+    defer before.deinit(allocator);
+    for (0..2) |_| app.clickEx(win, row.x, row.y, 1, 0, 1) catch return false;
+    const listing = appdrive.App.Region{ .x = 220, .y = 230, .w = 400, .h = 90 };
+    return app.waitChangeSince(win, &before, 15_000, 10, listing);
 }
 
 /// The file manager's own verbs, each through the entry a user
@@ -10499,8 +10680,14 @@ fn filesFeaturesStage(
     const h = @as(f64, @floatFromInt(win.h));
 
     // -- 1. Batch Rename: F2 over the selection, previewed --
+    app.focusWindow(child.win) catch return "files features: activating Files failed";
+    var before_all = app.frameRef(child.win, true) orelse return "files features: missing listing before Select All";
+    defer before_all.deinit(allocator);
     app.pressKey(child.win, "ctrl+a") catch return "files features: ctrl+a failed";
-    pumpRenameFor(app, 400);
+    // F2 chooses between inline and batch rename from the selection.
+    // Require the three-row highlight before sending it over the seat.
+    const rows = appdrive.App.Region{ .x = 220, .y = 232, .w = 400, .h = 80 };
+    if (!app.waitChangeSince(child.win, &before_all, 10_000, 85, rows)) return "files features: Select All did not highlight all three rows";
     app.pressKey(child.win, "F2") catch return "files features: F2 failed";
     const pop = waitPopup(app, true, 10_000) orelse {
         viewerShot(allocator, app, child.win, "files-feat-nobatch");
@@ -10521,7 +10708,10 @@ fn filesFeaturesStage(
         return "files features: Batch Rename did not rename both AA entries";
     }
     if (c.access(keep.ptr, c.F_OK) != 0) return "files features: Batch Rename touched an entry the pattern does not match";
-    if (!viewerWaitOcr(allocator, app, child.win, "2 renamed", 10_000)) {
+    // Both the status line and the four-second toast are at the bottom.
+    // Whole-window OCR can spend the entire toast lifetime on a stale frame.
+    const feedback = appdrive.App.Region{ .x = 0, .y = @as(u32, @intFromFloat(h)) -| 140, .w = @intFromFloat(w), .h = 140 };
+    if (!waitFilesInfo(allocator, app, child.win, feedback, "batchrename", "2renamed")) {
         viewerShot(allocator, app, child.win, "files-feat-count");
         return "files features: the status line did not report the real count";
     }
@@ -11013,13 +11203,12 @@ fn filesCompareSyncStage(
 
     // Copy the source folder, open the target.
     const src_row = ocrRowCenter(allocator, app, child.win, "SRCDIR", 10_000) orelse return "files compare: SRCDIR row not found";
-    app.clickEx(child.win, src_row.x, src_row.y, 1, 60, 1) catch return "files compare: selecting SRCDIR failed";
-    pumpRenameFor(app, 300);
-    app.pressKey(child.win, "ctrl+c") catch return "files compare: ctrl+c failed";
-    pumpRenameFor(app, 300);
+    if (!copyFilesRow(allocator, app, child.win, src_row, "SRCDIR")) return "files compare: Copy did not report SRCDIR";
     const dst_row = ocrRowCenter(allocator, app, child.win, "TGTDIR", 10_000) orelse return "files compare: TGTDIR row not found";
-    app.clickEx(child.win, dst_row.x, dst_row.y, 1, 60, 2) catch return "files compare: opening TGTDIR failed";
-    if (!viewerWaitOcr(allocator, app, child.win, "EXTRA", 20_000)) return "files compare: the target folder never rendered";
+    if (!openFilesRow(allocator, app, child.win, dst_row) or !viewerWaitOcr(allocator, app, child.win, "EXTRA", 20_000)) {
+        viewerShot(allocator, app, child.win, "files-compare-target");
+        return "files compare: the target folder never rendered";
+    }
     pumpRenameFor(app, 800);
 
     // Background menu -> Paste Special -> Compare / Sync with Copied.
@@ -11103,7 +11292,7 @@ fn filesCompareSyncStage(
 
 /// The bugs an afternoon of driving `sketerm files` by hand turned up,
 /// each pinned on the live GUI because only the GUI shows it: the
-/// status count over hidden rows, the transfers strip on a trash, Keep
+/// status count over hidden rows, the transfers tooltip on a trash, Keep
 /// Both's naming, the focus after a typed location, the information
 /// panel after Up, and a row dragged onto a folder row.
 fn filesBrowserBugsStage(
@@ -11175,18 +11364,15 @@ fn filesBrowserBugsStage(
         viewerShot(allocator, app, child.win, "files-bugs-trash");
         return "files bugs: Delete did not trash the type-ahead row";
     }
-    if (!viewerWaitOcr(allocator, app, child.win, "Trashed 1 item", 15_000)) {
-        viewerShot(allocator, app, child.win, "files-bugs-trash-strip");
-        return "files bugs: the transfers strip did not report the trash as a trash";
-    }
-    say("files bugs: the strip read \"Trashed 1 item\" for a trash");
+    // The operation summary lives in the transfers ring's tooltip.
+    if (!transferSummary(allocator, app, child.win, "Trashed 1 item"))
+        return "files bugs: the transfers tooltip did not report the trash as a trash";
+    say("files bugs: the tooltip read \"Trashed 1 item\" for a trash");
     // Undo brings it back; the two finished jobs are different kinds.
     app.pressKey(child.win, "ctrl+z") catch return "files bugs: ctrl+z failed";
     if (!waitPathState(aaa, true, 15_000, app)) return "files bugs: undo did not restore the trashed file";
-    if (!viewerWaitOcr(allocator, app, child.win, "2 operations finished", 15_000)) {
-        viewerShot(allocator, app, child.win, "files-bugs-restore-strip");
+    if (!transferSummary(allocator, app, child.win, "2 operations finished"))
         return "files bugs: trash + restore did not read as two finished operations";
-    }
     pumpRenameFor(app, 1_200);
 
     // -- 3. Keep Both keeps the extension --
@@ -11209,8 +11395,12 @@ fn filesBrowserBugsStage(
         viewerShot(allocator, app, child.win, "files-bugs-norow");
         return "files bugs: DEEPER row not found";
     };
-    app.clickEx(child.win, deeper_row.x, deeper_row.y, 1, 60, 2) catch return "files bugs: opening DEEPER failed";
-    pumpRenameFor(app, 1_500);
+    if (!selectFilesRow(allocator, app, child.win, deeper_row)) return "files bugs: selecting DEEPER did not repaint its row";
+    app.pressKey(child.win, "Enter") catch return "files bugs: opening DEEPER failed";
+    if (!waitOcrCountIn(allocator, app, child.win, "DRAGME", 0, 0, 15_000)) {
+        viewerShot(allocator, app, child.win, "files-bugs-parent");
+        return "files bugs: the parent listing remained after opening DEEPER";
+    }
     app.clickEx(child.win, w * 0.58, h * 0.8, 1, 60, 1) catch return "files bugs: focusing DEEPER failed";
     pumpRenameFor(app, 300);
     app.pressKey(child.win, "ctrl+v") catch return "files bugs: first paste failed";
@@ -11278,49 +11468,105 @@ fn filesBrowserBugsStage(
     pumpRenameFor(app, 1_200);
 
     // -- 5. the information panel follows a navigation --
-    // The toolbar's Information toggle (three buttons left of the
-    // hamburger in the right-hand cluster), select AAAROW, Alt+Up: the
-    // panel must describe the parent, not the entry selected below.
-    app.clickEx(child.win, w - 37 - 120, 138, 1, 80, 1) catch return "files bugs: info toggle click failed";
-    // The panel carries its own "Permissions" row under the column
-    // header of the same name: two reads once it is up.
-    if (!waitOcrCountIn(allocator, app, child.win, "Permissions", 2, std.math.maxInt(usize), 15_000)) {
+    // At the widened fixture size this area below the preview icon holds
+    // the title and metadata. Closed, it is blank below the four rows.
+    const info: appdrive.App.Region = .{ .x = @as(u32, @intFromFloat(w)) - 300, .y = 390, .w = 300, .h = 210 };
+    _ = app.drainLive(2_000);
+    const closed = app.snapshotRgba(child.win, info) catch return "files bugs: missing closed panel baseline";
+    defer allocator.free(closed.px);
+    app.clickEx(child.win, w - 188, 138, 1, 80, 1) catch return "files bugs: info toggle click failed";
+    if (!waitFilesInfo(allocator, app, child.win, info, "DRAGME.txt", "5B")) {
         viewerShot(allocator, app, child.win, "files-bugs-infotoggle");
-        return "files bugs: the Information toggle opened no panel";
+        return "files bugs: Information did not show DRAGME.txt and its 5 B size";
     }
     const aaa_row = ocrRowCenter(allocator, app, child.win, "AAAROW", 10_000) orelse return "files bugs: AAAROW row not found";
     app.clickEx(child.win, aaa_row.x, aaa_row.y, 1, 60, 1) catch return "files bugs: selecting AAAROW failed";
-    // The panel names the selected entry: AAAROW now reads three
-    // times (the two rows + the panel head).
-    if (!waitOcrCountIn(allocator, app, child.win, "AAAROW", 3, std.math.maxInt(usize), 15_000)) {
+    // Either AAAROW row has the same four-byte contents.
+    if (!waitFilesInfo(allocator, app, child.win, info, "AAAROW", "4B")) {
         viewerShot(allocator, app, child.win, "files-bugs-panel");
         return "files bugs: the information panel did not show the selected entry";
     }
     app.pressKey(child.win, "alt+Up") catch return "files bugs: alt+Up failed";
     if (!viewerWaitOcr(allocator, app, child.win, "fbug", 20_000)) return "files bugs: the parent never rendered";
-    if (!waitOcrCountIn(allocator, app, child.win, "AAAROW", 0, 0, 15_000)) {
+    if (!waitFilesInfo(allocator, app, child.win, info, "Folder", "Items") or
+        !waitOcrCountIn(allocator, app, child.win, "AAAROW", 0, 0, 15_000))
+    {
         viewerShot(allocator, app, child.win, "files-bugs-panel-stale");
-        return "files bugs: the information panel kept the entry selected in the folder just left";
+        return "files bugs: Information did not replace AAAROW with folder metadata";
     }
-    say("files bugs: the information panel followed Alt+Up");
     app.pressKey(child.win, "alt+Left") catch return "files bugs: alt+Left failed";
     if (!viewerWaitOcr(allocator, app, child.win, "DRAGME", 20_000)) return "files bugs: back never rendered";
     pumpRenameFor(app, 1_000);
+    // A stale pre-click frame must not count as a successful close.
+    const open = app.snapshotRgba(child.win, info) catch return "files bugs: missing open Information frame";
+    defer allocator.free(open.px);
+    if (wsChangedPixels(closed.px, open.px) == 0) return "files bugs: Information vanished before the close click";
+    app.clickEx(child.win, w - 188, 138, 1, 80, 1) catch return "files bugs: closing Information failed";
+    const close_deadline = clock.nowMs() + 10_000;
+    while (true) {
+        pumpRenameFor(app, 200);
+        _ = app.drainLive(2_000);
+        const back = app.snapshotRgba(child.win, info) catch return "files bugs: missing closed Information frame";
+        defer allocator.free(back.px);
+        if (wsChangedPixels(closed.px, back.px) == 0) break;
+        if (clock.nowMs() >= close_deadline) {
+            viewerShot(allocator, app, child.win, "files-bugs-info-close");
+            return "files bugs: closing Information did not restore the listing";
+        }
+    }
+    say("files bugs: Information showed the selected names and sizes, followed Alt+Up and closed");
 
     // -- 6. a row dragged onto a folder row moves into it --
     var moved_buf: [600:0]u8 = undefined;
     const moved = std.fmt.bufPrintSentinel(&moved_buf, "{s}/DEEPER/DRAGME.txt", .{dir}, 0) catch return "files bugs: path";
     const from = ocrRowCenter(allocator, app, child.win, "DRAGME", 10_000) orelse return "files bugs: DRAGME row not found";
     const onto = ocrRowCenter(allocator, app, child.win, "DEEPER", 10_000) orelse return "files bugs: DEEPER row not found";
+    // Let GTK process the pointer crossing before starting its timed
+    // drag gesture. A backlogged press can lose to rubber-band selection.
+    _ = app.moveMouse(child.win, from.x, from.y) catch return "files bugs: positioning over DRAGME failed";
+    if (!app.waitVisualSettle(child.win, 300, 8_000, 0.01, null)) return "files bugs: drag source did not settle";
     app.dragDnd(child.win, from.x, from.y, onto.x, onto.y, 1) catch return "files bugs: the drag failed";
     if (!waitPathState(moved, true, 20_000, app)) {
         viewerShot(allocator, app, child.win, "files-bugs-dnd");
         return "files bugs: dragging a row onto a folder row did not move it there";
     }
+    if (!waitPathState(dragme, false, 20_000, app) or c.access(moved.ptr, c.F_OK) != 0) {
+        viewerShot(allocator, app, child.win, "files-bugs-dnd-move");
+        return "files bugs: the drop did not leave DRAGME exclusively in DEEPER";
+    }
     say("files bugs: a row dragged onto a folder row moved into it");
 
     if (!closeRenameFiles(app, child)) return "files bugs: the Files window did not close cleanly";
     return null;
+}
+
+/// Match both facts in one panel frame, allowing different OCR passes for the title and small text.
+fn waitFilesInfo(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, region: appdrive.App.Region, first: []const u8, second: []const u8) bool {
+    const deadline = clock.nowMs() + 15_000;
+    while (clock.nowMs() < deadline) {
+        pumpRenameFor(app, 300);
+        _ = app.drainLive(2_000);
+        const shot = app.snapshotRgba(win, region) catch continue;
+        defer allocator.free(shot.px);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var found_first = false;
+        var found_second = false;
+        for ([_]u32{ 2, 3, 1 }) |scale| {
+            const px = if (scale == 1) shot.px else @import("util/png.zig").upscaleRgba(a, shot.px, shot.w, shot.h, scale) catch continue;
+            for ([_]i32{ 6, 11 }) |psm| {
+                const res = @import("util/ocr.zig").recognize(a, px, shot.w * scale, shot.h * scale, .{ .psm = psm }) catch continue;
+                // Tesseract splits "DRAGME. txt" and joins "5B".
+                const text = std.mem.replaceOwned(u8, a, res.text, " ", "") catch continue;
+                found_first = found_first or std.ascii.findIgnoreCase(text, first) != null;
+                found_second = found_second or std.ascii.findIgnoreCase(text, second) != null;
+                if (found_first and found_second) return true;
+                if (clock.nowMs() >= deadline) std.debug.print("smoke-e2e: Files region OCR: {s}\n", .{res.text});
+            }
+        }
+    }
+    return false;
 }
 
 /// What a SELECTION means, driven on the live GUI because only the
@@ -11357,6 +11603,8 @@ fn filesSelectionBugsStage(
     if (!writeFile(zaa, "a\n") or !writeFile(zab, "b\n") or !writeFile(keep, "k\n") or !writeFile(targ, "t\n"))
         return "files selection: seed";
     _ = c.mkdir(sub.ptr, 0o700);
+    const inside = std.fmt.bufPrintSentinel(&p[7], "{s}/INSIDE.txt", .{sub}, 0) catch return "files selection: path";
+    if (!writeFile(inside, "inside\n")) return "files selection: seed nested file";
     if (c.chmod(targ.ptr, 0o600) != 0) return "files selection: seed mode";
     if (c.symlink(targ.ptr, lnk.ptr) != 0) return "files selection: seed link";
 
@@ -11393,7 +11641,7 @@ fn filesSelectionBugsStage(
         viewerShot(allocator, app, child.win, "files-sel-selectall");
         return "files selection: Select All + Delete did not trash the filtered rows";
     }
-    _ = waitPathState(zaa, false, 5_000, app);
+    if (!waitPathState(zaa, false, 5_000, app)) return "files selection: ZAAROW survived Select All + Delete";
     pumpRenameFor(app, 1_500);
     if (c.access(keep.ptr, c.F_OK) != 0 or c.access(sub.ptr, c.F_OK) != 0 or c.access(lnk.ptr, c.F_OK) != 0) {
         viewerShot(allocator, app, child.win, "files-sel-overreach");
@@ -11407,14 +11655,15 @@ fn filesSelectionBugsStage(
     // no selection-changed fires during a render to prune them. The
     // right-click keeps the selection (the clicked row is in it), so
     // Move to Trash acts on whatever the mirror still holds.
-    // Ctrl+I, not Escape: the click above put the keyboard on the
-    // listing, where Escape is the type-ahead reset. Toggling the
-    // filter bar off is what clears the filter.
+    // Both selected rows were removed. Give the filter entry focus
+    // before sending the toggle rather than relying on a recycled row.
+    app.clickEx(child.win, 300, 178, 1, 60, 1) catch return "files selection: focusing the ZA filter failed";
     app.pressKey(child.win, "ctrl+i") catch return "files selection: clearing the filter failed";
-    if (!viewerWaitOcr(allocator, app, child.win, "KEEPME", 15_000))
-        return "files selection: the unfiltered listing never came back";
-    const keep_row = ocrRowCenter(allocator, app, child.win, "KEEPME", 10_000) orelse
-        return "files selection: KEEPME row not found";
+    // Require KEEPME in the listing, not just anywhere in the window.
+    const keep_row = ocrRowCenter(allocator, app, child.win, "KEEPME", 25_000) orelse {
+        viewerShot(allocator, app, child.win, "files-sel-unfiltered");
+        return "files selection: KEEPME did not return to the unfiltered listing";
+    };
     app.clickEx(child.win, keep_row.x, keep_row.y, 1, 60, 1) catch return "files selection: click failed";
     pumpRenameFor(app, 400);
     app.pressKey(child.win, "ctrl+a") catch return "files selection: ctrl+a failed";
@@ -11517,7 +11766,8 @@ fn filesSelectionBugsStage(
     if (c.stat(targ.ptr, &tst) != 0) return "files selection: the link target vanished";
     if (tst.st_mode & 0o7777 != 0o600) return "files selection: the link's target changed mode";
     app.closeWindow(props_win) catch return "files selection: closing Properties failed";
-    _ = waitWindowGone(app, props_win, 10_000);
+    if (!waitWindowGone(app, props_win, 10_000)) return "files selection: Properties stayed open";
+    app.focusWindow(child.win) catch return "files selection: reactivating Files failed";
     pumpRenameFor(app, 800);
     say("files selection: Properties on a link left the target's mode alone");
 
@@ -11531,14 +11781,16 @@ fn filesSelectionBugsStage(
         viewerShot(allocator, app, child.win, "files-sel-nonested");
         return "files selection: DEEPER row not found";
     };
-    app.clickEx(child.win, nested_row.x, nested_row.y, 1, 60, 1) catch return "files selection: selecting DEEPER failed";
-    pumpRenameFor(app, 400);
-    app.pressKey(child.win, "ctrl+c") catch return "files selection: ctrl+c failed";
-    pumpRenameFor(app, 400);
-    app.clickEx(child.win, nested_row.x, nested_row.y, 1, 60, 2) catch return "files selection: opening DEEPER failed";
-    // The empty DEEPER has no TARGET row (Recent cannot be read for
-    // DEEPER itself: it may already list the folder).
-    if (!waitOcrCountIn(allocator, app, child.win, "TARGET", 0, 0, 15_000)) {
+    // Copy repeats the highlighted name in the footer; keep the row coordinates.
+    if (!copyFilesRow(allocator, app, child.win, nested_row, "DEEPER")) return "files selection: Copy did not report DEEPER";
+    if (!openFilesRow(allocator, app, child.win, nested_row)) {
+        viewerShot(allocator, app, child.win, "files-sel-no-navigation");
+        return "files selection: double-click did not repaint the listing";
+    }
+    // Recent may already list DEEPER. Require its child in the listing.
+    if (ocrRowCenter(allocator, app, child.win, "INSIDE", 15_000) == null or
+        !waitOcrCountIn(allocator, app, child.win, "TARGET", 0, 0, 15_000))
+    {
         viewerShot(allocator, app, child.win, "files-sel-nodeeper");
         return "files selection: double-clicking DEEPER did not open it";
     }
@@ -11600,8 +11852,9 @@ fn filesHtmlOpenCheck(
         pumpFor(app, 100);
     } else return "files select: the html Files window's control socket never appeared";
     if (openPopup(app) != null) return "files select: a popup was already open before the row menu";
-    if (!clickOcrWord(allocator, app, hchild.win, row_name, 3, 8_000))
-        return "files select: the html row could not be right-clicked";
+    const row = ocrRowCenter(allocator, app, hchild.win, row_name, 8_000) orelse
+        return "files select: the html row could not be located";
+    app.clickEx(hchild.win, row.x, row.y, 3, 100, 1) catch return "files select: right-clicking the html row failed";
     const row_menu = waitPopup(app, true, 15_000) orelse
         return "files select: right-clicking the html row opened no menu";
     _ = app.waitVisualSettle(row_menu, 300, 5_000, 0.002, null);
@@ -17822,8 +18075,12 @@ fn wsNewTab(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?u32 {
 }
 
 fn capturePicker(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, pane: u32) ?u32 {
+    // Closing a picker does not return the headless seat to its parent.
+    const parent = wsMainWindow(app) orelse return null;
+    app.focusWindow(parent) catch return null;
     if (!wsFocus(allocator, sock, pane)) return null;
-    _ = app.waitIdle(200, 4_000);
+    // Ignore cursor blink but wait for tab switches to paint.
+    if (!app.waitVisualSettle(parent, 300, 8_000, 0.1, null)) return null;
     var known_buf: [16]u32 = undefined;
     const known = known_buf[0..knownToplevels(app, &known_buf)];
     if (!wsAction(allocator, sock, "screenshot_pane", pane)) return null;
@@ -17833,8 +18090,15 @@ fn capturePicker(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
 }
 
 fn capturePickPath(app: *appdrive.App, pick: u32, path: []const u8) bool {
+    // The hub does not activate a newly mapped dialog. Give the picker
+    // the seat and let the parent repaint its inactive terminal before
+    // Enter asks GTK to snapshot it.
+    app.focusWindow(pick) catch return false;
+    if (!app.waitVisualSettle(pick, 300, 5_000, 0.1, null)) return false;
     app.pressKey(pick, "ctrl+a") catch return false;
     app.typeText(pick, path) catch return false;
+    // The screenshot comes from the inactive terminal, not the picker.
+    if (!app.waitVisualSettle(wsMainWindow(app) orelse return false, 400, 8_000, 0.1, null)) return false;
     app.pressKey(pick, "Enter") catch return false;
     return waitToplevelGone(app, pick, 10_000);
 }
@@ -17849,7 +18113,7 @@ fn waitCapturePng(allocator: std.mem.Allocator, app: *appdrive.App, path: [:0]co
         bytes = readFileAlloc(allocator, path);
         if (bytes == null) pumpFor(app, 100);
     }
-    const png = bytes orelse return "capture: PNG never written";
+    const png = bytes orelse return whyf("capture: PNG never written: {s}", .{path});
     defer allocator.free(png);
     if (!std.mem.startsWith(u8, png, "\x89PNG\r\n\x1a\n")) return "capture: output is not a PNG";
     return null;
@@ -17869,6 +18133,7 @@ fn captureSaveStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]
     if (c.geteuid() != 0) {
         const pick = capturePicker(allocator, app, sock, 1) orelse return "capture: open denied picker";
         if (!capturePickPath(app, pick, denied)) return "capture: accept denied destination";
+        app.focusWindow(main_win) catch return "capture: restoring focus after the picker failed";
         if (!viewerWaitOcr(allocator, app, main_win, "Could not save file", 12_000)) {
             if (app.screenshotPng(main_win, 0, null, 0)) |shot| {
                 defer allocator.free(shot.png);
@@ -17984,6 +18249,9 @@ fn placeholderStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]
     // 0: the frame's cells, before any upload.
     frames[0].appendSlice(allocator, "\x1b[?1049h\x1b[2J") catch return "placeholders: frame alloc";
     Cells.put(&frames[0], allocator, 12) catch return "placeholders: frame alloc";
+    // A separate patch after the placeholders proves frame zero reached
+    // the display, even when the new shell takes a while to start.
+    frames[0].appendSlice(allocator, "\x1b[2;2H\x1b[48;2;0;255;170m    \x1b[m\x1b[1;1H") catch return "placeholders: frame alloc";
     // 1: the upload (8x4 solid RGBA) and the virtual placement.
     {
         var rgba: [8 * 4 * 4]u8 = undefined;
@@ -18034,7 +18302,12 @@ fn placeholderStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]
     if (!send(allocator, sock, pane, run, &req_buf)) return "placeholders: start script";
 
     // Frame 0 settles; keep its pixels to compare once the box is known.
-    _ = app.waitIdle(400, 6_000);
+    _ = waitPixelBox(allocator, app, win, .{ 0, 255, 170 }, {}, struct {
+        fn f(_: void, box: PixelBox) bool {
+            return box.n > 64;
+        }
+    }.f) orelse return "placeholders: the pre-upload frame never painted";
+    _ = app.waitVisualSettle(win, 400, 6_000, 0.1, null);
     const before = app.snapshotRgba(win, null) catch return "placeholders: screenshot before upload";
     defer allocator.free(before.px);
     if (pixelBox(before, rgb).n != 0) return "placeholders: image colour visible before the upload";
@@ -18159,7 +18432,7 @@ fn wsFontResize(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock
 
 fn wsCopyPasteKeybinds(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_path: [:0]const u8) ?[]const u8 {
     if (!wsFocus(allocator, sock_path, 1)) return "copy/paste: focus pane 1";
-    if (!wsTypeLine(allocator, app, win, sock_path, 1, "clear; echo ZWcopy$((6*7))", "ZWcopy42", 1))
+    if (!wsTypeLine(allocator, app, win, sock_path, 1, "clear; echo ZWcopy'42'", "ZWcopy42", 1))
         return "copy/paste: the sample output never appeared";
     // keybind.copy = <Control>F7 (the documented alias of copy_selection).
     if (!wsAction(allocator, sock_path, "select_all", 1)) return "copy/paste: select_all action";
@@ -18234,14 +18507,14 @@ fn wsBroadcast(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_
     if (!wsAction(allocator, sock_path, "broadcast_cycle", null)) return "broadcast: broadcast_cycle action";
     if (!wsAction(allocator, sock_path, "broadcast_cycle", null)) return "broadcast: second cycle";
     _ = app.waitIdle(200, 3_000);
-    if (!wsTypeLine(allocator, app, win, sock_path, 1, "echo ZWcast$((5*5))", "ZWcast25", 1))
+    if (!wsTypeLine(allocator, app, win, sock_path, 1, "echo ZWcast'25'", "ZWcast25", 1))
         return "broadcast: the typed line did not run in the focused pane";
     if (!wsWaitMarkerIn(allocator, app, sock_path, extra, "ZWcast25", 1, 8_000))
         return "broadcast: all mode did not copy the keystrokes to the other pane";
     // all -> off.
     if (!wsAction(allocator, sock_path, "broadcast_cycle", null)) return "broadcast: third cycle";
     _ = app.waitIdle(200, 3_000);
-    if (!wsTypeLine(allocator, app, win, sock_path, 1, "echo ZWsolo$((5*6))", "ZWsolo30", 1))
+    if (!wsTypeLine(allocator, app, win, sock_path, 1, "echo ZWsolo'30'", "ZWsolo30", 1))
         return "broadcast: typing after broadcast off did not reach pane 1";
     _ = c.usleep(1_000_000);
     if (wsMarkerIn(allocator, sock_path, extra, "ZWsolo") != 0)
@@ -18308,7 +18581,7 @@ fn wsRestoreClosed(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: 
     const tab_pane = wsNewTab(allocator, sock_path) orelse return "restore: new-tab failed";
     _ = app.waitIdle(300, 5_000);
     var cd_buf: [400]u8 = undefined;
-    const cd = std.fmt.bufPrint(&cd_buf, "cd {s} && echo ZWcd$((3*3))\\n", .{dir}) catch return "restore: cd fmt";
+    const cd = std.fmt.bufPrint(&cd_buf, "cd {s} && echo ZWcd'9'\\n", .{dir}) catch return "restore: cd fmt";
     if (!wsSendText(allocator, sock_path, tab_pane, cd)) return "restore: send cd";
     if (!wsWaitMarkerIn(allocator, app, sock_path, tab_pane, "ZWcd9", 1, 10_000)) return "restore: the cd never ran";
     // Wait for the cwd report (OSC 7) to reach the pane before closing.
@@ -18349,7 +18622,7 @@ fn wsRestoreClosed(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: 
 
 fn wsFindBar(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_path: [:0]const u8) ?[]const u8 {
     if (!wsFocus(allocator, sock_path, 1)) return "find: focus pane 1";
-    if (!wsSendText(allocator, sock_path, 1, "clear; echo ZWfind$((2*21)); seq 1 400\\n")) return "find: send";
+    if (!wsSendText(allocator, sock_path, 1, "clear; echo ZWfind'42'; seq 1 400\\n")) return "find: send";
     if (!wsWaitMarkerIn(allocator, app, sock_path, 1, "\\n400", 1, 15_000)) return "find: the seq never finished";
     _ = app.waitIdle(300, 5_000);
     var ref = app.frameRef(win, true) orelse return "find: no baseline frame";
@@ -18398,7 +18671,7 @@ fn wsCrossSearch(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     const other = wsNewTab(allocator, sock_path) orelse return "xsearch: new-tab failed";
     defer _ = wsClosePane(allocator, sock_path, other);
     _ = app.waitIdle(300, 5_000);
-    if (!wsSendText(allocator, sock_path, other, "echo ZWxs$((7*11))\\n")) return "xsearch: send";
+    if (!wsSendText(allocator, sock_path, other, "echo ZWxs'77'\\n")) return "xsearch: send";
     if (!wsWaitMarkerIn(allocator, app, sock_path, other, "ZWxs77", 1, 10_000)) {
         wsShot(allocator, app, win, "xsearch-marker");
         wsDumpPane(allocator, sock_path, other);
@@ -18407,18 +18680,25 @@ fn wsCrossSearch(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     if (!wsFocus(allocator, sock_path, 1)) return "xsearch: focus pane 1";
     _ = app.waitIdle(300, 5_000);
     if (wsFocusedPane(allocator, sock_path) != 1) return "xsearch: pane 1 did not take focus";
+    app.focusWindow(win) catch return "xsearch: could not activate the window";
     var ref = app.frameRef(win, true) orelse return "xsearch: no baseline frame";
     defer ref.deinit(allocator);
     if (!wsAction(allocator, sock_path, "cross_search", null)) return "xsearch: cross_search action";
     if (!app.waitChangeSince(win, &ref, 8_000, 0.01, null)) return "xsearch: the dialog did not open";
+    // The tab switch itself can satisfy waitChangeSince before the
+    // search entry is presented and ready for the first keystroke.
+    if (!viewerWaitOcr(allocator, app, win, "scrollback", 10_000)) {
+        wsShot(allocator, app, win, "xsearch-entry");
+        return "xsearch: the search entry never appeared";
+    }
     _ = app.waitVisualSettle(win, 300, 5_000, 0.002, null);
     app.typeText(win, "ZWxs77") catch return "xsearch: typing the query failed";
     app.pressKey(win, "return") catch return "xsearch: running the search failed";
     _ = app.waitVisualSettle(win, 400, 8_000, 0.002, null);
     // The hit list follows the entry: Tab moves to its first row.
-    app.pressKey(win, "tab") catch {};
+    app.pressKey(win, "tab") catch return "xsearch: moving to the first result failed";
     _ = app.waitIdle(200, 2_000);
-    app.pressKey(win, "return") catch {};
+    app.pressKey(win, "return") catch return "xsearch: activating the first result failed";
     var waited: u32 = 0;
     while (waited < 10_000) : (waited += 250) {
         pumpFor(app, 250);
@@ -18712,11 +18992,20 @@ fn wsCloseButtons(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, so
         return "close button: restoring the config failed";
     if (!app.waitChangeSince(win, &ref2, 15_000, 0.0001, strip))
         return "close button: turning close_button_on_tab back on changed nothing";
+    // Hiding the button can shrink the strip and expose a blinking
+    // cursor. Its first change is not proof the config reload landed.
+    const changed_off = wsChangedPixels(on.px, off.px);
+    const restore_deadline = clock.nowMs() + 15_000;
+    while (clock.nowMs() < restore_deadline) {
+        const frame = app.snapshotRgba(win, strip) catch return "close button: waiting for restored strip";
+        defer allocator.free(frame.px);
+        if (wsChangedPixels(on.px, frame.px) <= changed_off / 4) break;
+        pumpFor(app, 100);
+    }
     _ = app.waitVisualSettle(win, 400, 8_000, 0.0005, strip);
     const back = app.snapshotRgba(win, strip) catch return "close button: third strip capture";
     defer allocator.free(back.px);
 
-    const changed_off = wsChangedPixels(on.px, off.px);
     const changed_back = wsChangedPixels(on.px, back.px);
     _ = c.fprintf(platform.stderr(), "smoke-e2e: close buttons: strip %u px tall, %zu px changed when hidden, %zu when restored\n", strip.h, changed_off, changed_back);
     if (changed_off < 12) {
@@ -19043,12 +19332,10 @@ fn cursorTrailStage(
     // Jump the cursor across the viewport, over and over, for about
     // two seconds. Every jump is far enough to get the long
     // animation rather than the typing one.
-    const jump =
-        "{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"" ++
-        "for i in 1 2 3 4 5 6 7 8 9 10; do printf '\\\\033[2;4H'; sleep 0.1; printf '\\\\033[12;40H'; sleep 0.1; done; printf 'TRAILDONE\\\\n'\\n" ++
-        "\"}\n";
-    const jr = roundtrip(allocator, sock_path, jump) orelse return "cursor-jump roundtrip";
-    allocator.free(jr);
+    // The login shell can be fish. Run the POSIX loop under sh, and
+    // split the marker so the echoed command cannot satisfy the wait.
+    const jump = "sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do printf \\\"\\\\033[2;4H\\\"; sleep 0.1; printf \\\"\\\\033[12;40H\\\"; sleep 0.1; done; printf \\\"TRAIL%s\\\\n\\\" DONE'\\n";
+    if (!wsSendText(allocator, sock_path, 1, jump)) return "cursor-jump roundtrip";
     _ = c.usleep(300_000);
     const busy = cpuOver(gui, 2_000) orelse return "could not read the GUI's CPU time while animating";
 
@@ -19137,35 +19424,6 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: [:0]const u8) ?[]u8 {
         };
     }
     return out.toOwnedSlice(allocator) catch null;
-}
-
-/// Wait until the pane's last non-blank line is a shell prompt (ends in
-/// `$`): the foreground command is gone and the shell reads again.
-fn waitPanePrompt(allocator: std.mem.Allocator, sock: [:0]const u8, pane: u32, ms: u32) bool {
-    const deadline = clock.nowMs() + ms;
-    while (clock.nowMs() < deadline) {
-        var buf: [128]u8 = undefined;
-        const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"get-text\",\"pane\":{d}}}\n", .{pane}) catch return false;
-        if (roundtrip(allocator, sock, req)) |resp| {
-            defer allocator.free(resp);
-            // The reply is JSON: the text ends before `"}` and its
-            // newlines are the two-character `\n` escape.
-            var s: []const u8 = std.mem.trimEnd(u8, resp, " \r\n}");
-            if (std.mem.endsWith(u8, s, "\"")) s = s[0 .. s.len - 1];
-            while (true) {
-                const t = std.mem.trimEnd(u8, s, " ");
-                if (std.mem.endsWith(u8, t, "\\n")) {
-                    s = t[0 .. t.len - 2];
-                    continue;
-                }
-                s = t;
-                break;
-            }
-            if (std.mem.endsWith(u8, s, "$")) return true;
-        }
-        _ = c.usleep(200_000);
-    }
-    return false;
 }
 
 fn waitPaneText(
@@ -20272,4 +20530,20 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     }
     closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
     return null;
+}
+
+fn transferSummary(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, text: []const u8) bool {
+    _ = app.waitVisualSettle(win, 400, 5_000, 0.002, null);
+    const geo = app.windowGeometry(win) orelse return false;
+    _ = app.moveMouse(win, @as(f64, @floatFromInt(geo.w)) - 74, 137) catch return false;
+    const tip = waitPopup(app, true, 5_000) orelse {
+        viewerShot(allocator, app, win, "files-bugs-no-tooltip");
+        return false;
+    };
+    if (!viewerWaitOcr(allocator, app, tip, text, 5_000)) {
+        viewerShot(allocator, app, tip, "files-bugs-tooltip");
+        return false;
+    }
+    _ = app.moveMouse(win, 600, 500) catch return false;
+    return waitPopup(app, false, 5_000) != null;
 }

@@ -15,8 +15,8 @@
 //! GUI's helper and a real Chrome on the same machine do; the rest is
 //! its `WebglPolicy` (`SKETERM_WEB_WEBGL`, config `web_webgl`).
 //!
-//! The default chain (wayland when GPU, compositor and render node are
-//! all there) is unchanged for every launcher that does not say `cpu`.
+//! A software mux display still needs Wayland, but cannot supply the
+//! dma-buf capture path just because a host render node opens.
 
 const std = @import("std");
 
@@ -110,6 +110,8 @@ pub const Inputs = struct {
     gpu_wanted: bool = true,
     /// `$SKETERM_WEB_FRAMES=cpu`: the launcher reads pixels on the CPU.
     cpu_frames: bool = false,
+    /// Software mux displays and forwarded shells export LIBGL_ALWAYS_SOFTWARE=1.
+    software_gl: bool = false,
     /// `$SKETERM_WEB_WEBGL`; read for CPU-frame helpers only.
     webgl_policy: WebglPolicy = .auto,
     /// A real connect() succeeded.
@@ -121,8 +123,11 @@ pub const Inputs = struct {
 pub fn choose(in: Inputs) Choice {
     var out = pick(in.explicit, in.env_override, in.gpu_wanted, in.wayland_reachable, in.render_node);
     out.scale_lever = ScaleLever.of(out.platform);
+    // Shared capture can fail on the first frame without falling back
+    // to OnPaint. Only veto shared textures: the GUI still uses CEF's
+    // own WebGL and input defaults, unlike a pixel-reading launcher.
+    if (in.software_gl or in.cpu_frames) out.accelerated = false;
     if (in.cpu_frames) {
-        out.accelerated = false;
         const gpu = in.gpu_wanted and in.render_node;
         const webgl: Webgl = switch (in.webgl_policy) {
             .off => .off,
@@ -216,6 +221,22 @@ test "the default probe chain is unchanged" {
     try t.expectEqualStrings("headless", choose(args(null, null, true, true, false)).platform);
     try t.expectEqualStrings("headless", choose(args(null, null, false, true, true)).platform);
     try t.expectEqualStrings("headless", choose(args(null, null, true, false, true)).platform);
+}
+
+test "software mux display with a host render node uses Wayland OnPaint without changing GUI WebGL" {
+    const t = std.testing;
+    var in = args(null, null, true, true, true);
+    in.software_gl = true;
+    const gui = choose(in);
+    try t.expectEqualStrings("wayland", gui.platform);
+    try t.expectEqual(ScaleLever.zoom, gui.scale_lever);
+    try t.expect(!gui.accelerated and !gui.disable_gpu);
+    try t.expect(gui.webgl == null and !gui.disable_webgl and !gui.mouse_pointer);
+
+    in.cpu_frames = true;
+    const reader = choose(in);
+    try t.expect(!reader.accelerated and reader.mouse_pointer);
+    try t.expectEqual(Webgl.hardware, reader.webgl.?);
 }
 
 test "the scale lever follows the platform" {

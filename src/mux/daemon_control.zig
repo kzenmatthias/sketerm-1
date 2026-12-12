@@ -811,7 +811,23 @@ pub fn controlRecv(fd: c_int, buf: []u8, fd_out: *c_int) isize {
     mh.msg_iovlen = 1;
     mh.msg_control = &cbuf;
     mh.msg_controllen = cbuf.len;
-    const n = c.recvmsg(fd, &mh, 0);
+    // Closing a SEQPACKET socket with unread worker metadata can report
+    // ECONNRESET *before* the broker's queued 'K'. Drain that datagram
+    // before treating the reset as a handover. Never wait for a retry.
+    var flags: c_int = 0;
+    const n = while (true) {
+        const got = c.recvmsg(fd, &mh, flags);
+        if (got >= 0) break got;
+        switch (std.posix.errno(got)) {
+            .INTR => continue,
+            .CONNRESET => if (flags == 0) {
+                flags = c.MSG_DONTWAIT;
+                continue;
+            },
+            else => {},
+        }
+        return got;
+    };
     if (n <= 0) return n;
     const hdr_size: usize = @sizeOf(c.struct_cmsghdr);
     if (@as(usize, @intCast(mh.msg_controllen)) >= hdr_size) {
@@ -1071,6 +1087,23 @@ test "an exited session nobody attaches to is held only for the hold, and a view
     s2.viewed = true;
     try t.expect(try testTickUntil(viewed, @divTrunc(viewed.exit_hold_ms, 2), testWorkerRetired));
     try t.expectEqual(@as(usize, 0), viewed.sessions.items.len);
+}
+
+test "explicit shutdown survives a broker close with unread worker metadata" {
+    const t = std.testing;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, 4096));
+    defer _ = c.close(pair[1]);
+    {
+        defer _ = c.close(pair[0]);
+        try t.expect(controlSend(pair[1], "M{}", -1));
+        try t.expect(controlSend(pair[0], "K", -1));
+    }
+    var buf: [16]u8 = undefined;
+    var passed: c_int = -1;
+    try t.expectEqual(@as(isize, 1), controlRecv(pair[1], &buf, &passed));
+    try t.expectEqual(@as(u8, 'K'), buf[0]);
+    try t.expect(controlRecv(pair[1], &buf, &passed) <= 0);
 }
 
 test "control datagrams carry their bytes and at most one passed fd" {

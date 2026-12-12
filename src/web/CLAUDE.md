@@ -175,8 +175,12 @@ helper rather than guessing) crossed with the host:
 - `off`: `--disable-webgl --disable-webgl2` (plus `--disable-gpu` without
   a render node), `webgl-off`. `SKETERM_WEB_GPU=0` vetoes the GPU.
 
-The GUI's own launch (no `FRAMES`) is unchanged and `Choice.webgl` stays
-null there; the untrusted helper ignores the decision entirely and keeps
+The GUI's own launch (no `FRAMES`) leaves `Choice.webgl` null. On software
+mux displays (`LIBGL_ALWAYS_SOFTWARE=1`), `ozone.choose` vetoes shared
+textures only. Measured with the focused popup smoke: a host render node
+and reachable Wayland still gave a blank page and a first-frame allocation
+error, even with the variable cleared inside the helper. Turning off shared
+textures alone restored the pixels. The untrusted helper keeps
 its no-GPU/security policy. The three capabilities are the SELECTED
 launch, not a guarantee that a page can allocate a context; a helper
 without any of them predates them. `screen.colorDepth` is 24

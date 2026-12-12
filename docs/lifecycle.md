@@ -306,9 +306,10 @@ This is the durability guarantee, and it is asymmetric on purpose:
 | GUI crashes (SIGSEGV, SIGKILL, power loss) | No teardown runs at all; every session survives in the daemon for reattach |
 
 Both halves live in `Terminal.retireAttachmentForTeardown`
-(`src/terminal.zig`), reached from `closePanelOrigin` at the top of
-`deinit`: it flushes whatever is queued, then sends `.kill {"name":...}`
-when `remote.ephemeral` is set and `.detach` otherwise. So closing a
+(`src/terminal.zig`), called by `closePanelOrigin` during `clearSinks`
+or, at the latest, `deinit`. On a live connection it tries to flush the
+queue. If empty, it sends a kill for an ephemeral session or a detach
+otherwise; if still blocked, it closes without appending a frame. So closing a
 local tab does not leak a daemon session, and killing -9 the GUI does
 not lose the user's work. Do not "simplify" this into always-detach
 (sessions pile up) or always-kill (durability gone).
@@ -388,8 +389,8 @@ caps at 30 s (`RECONNECT`, a `util/backoff.zig` `Backoff`, unit-tested).
 
 Three fences make that safe, and all three are needed:
 
-- The job's `drain: *DrainHandle` -> `alive` check, so a handback that
-  lands after the pane died no-ops.
+- The worker copies `drain: DrainHandle`. On the GUI thread, `reconnectDone`
+  resolves it and destroys the job even if the terminal is already gone.
 - `reconnect_generation`, bumped on every new attempt, so a stale job
   losing a race cannot install its connection. A transport lost
   mid-upgrade genuinely has two jobs in flight at once.
@@ -428,9 +429,9 @@ cannot touch a widget subtree GTK has already finalized.
 Teardown order for a closing pane:
 
 1. `severFaces()` while the widgets are still alive.
-2. `Terminal.clearSinks()` - null every callback pointer, so anything
-   already queued on the main loop finds a quiesced Terminal and
-   produces no further callbacks.
+2. `Terminal.clearSinks()` calls `closePanelOrigin` to retire the
+   attachment and panel work, then `clearSinksForRewire` to disconnect
+   pane callbacks. The terminal token still resolves at this point.
 3. `schedulePaneTeardown` -> `g_idle_add(deferredPaneTeardown)`, which
    frees Terminal then Pane. The defer is not cosmetic: the widget
    destroy chain must finish firing its controller and signal-closure
@@ -439,10 +440,11 @@ Teardown order for a closing pane:
    lifetime is independent of the app GPA; OOM falls back to a
    synchronous teardown (accepting the crash risk over a guaranteed
    leak).
-4. `Terminal.deinit` sends the kill-or-detach frame, clears
-   `drain.alive` and nulls `drain.terminal`, removes the read/write/idle
-   watches and the reconnect and prediction timers, cancels transfers
-   and channels, and frees the mirror screen, style pool and parser.
+4. `Terminal.deinit` calls `closePanelOrigin` again, fails any pending
+   UDP ticket and ends the file-service lease. It then retires the token,
+   removes remaining watches and timers, cancels reads and transfers,
+   destroys channels and frees the connection state, mirror screen,
+   style pool and terminal.
 5. `Pane.deinit` stops the surface's visual timer sources (the
    frame-clock tick is widget-owned and dies with the GLArea; the
    `g_timeout` ones are not), detaches a11y, calls `severFaces` again,
@@ -457,24 +459,31 @@ dying pane - search bar, hints, copy mode, zoom - because those hold raw
 
 ## Deferred callbacks and liveness
 
-`DrainHandle` (`src/terminal.zig`) is allocated per `Terminal`,
-deliberately outlives it, and is **not freed in `deinit`** - reclaiming
-it would need tracking of every pending glib invocation, which glib does
-not expose, and the leak is under 32 bytes per pane ever created. It
-carries:
+`DrainHandle` (`src/terminal.zig`) is a copyable, nonzero `usize` token.
+Only the GUI thread accesses the registry mapping live tokens to
+`*Terminal`. `initRemote` registers before publishing callbacks. Allocation
+failure leaves no new entry; an `errdefer` retires a successful registration
+if snapshot restoration fails. Removing the last entry frees the table
+without resetting the serial. Exhaustion returns `error.DrainHandleExhausted`
+instead of wrapping, so even a reused terminal address cannot revive a token.
 
-- `alive` - cleared at the start of teardown; every callback that is not
-  widget-attached checks it first.
-- `terminal` - the fenced back-pointer, nulled at teardown, that those
-  callbacks resolve through instead of capturing a `*Terminal`.
-- `panel_assets_live` - cleared only on PERMANENT teardown. Transport
-  loss leaves it set, so already-committed local panel hydration
-  survives a reconnect.
+Detached workers only copy tokens. On the GUI thread, `resolve()` returns
+a borrowed terminal or null in one lookup. A stale handback still releases
+its job and results. For GLib, `userData()` and `resolveUser()` round-trip
+the integer as opaque pointer-sized data. Never align or dereference it.
 
-Users: the attach idle kick, the socket write watch, reconnect and
-prediction timers, reconnect handbacks, the async OSC 52 clipboard read
-(`src/ui/clipboard.zig`), remote-control replies (`src/ui/remotectl.zig`)
-and panel asset jobs (`src/ui/panelhost.zig`).
+The attach idle kick, socket write watch, ranged-read timer and reconnect
+timer use this encoding. The socket **read** watch and prediction expiry
+timer instead receive a raw `*Terminal`; teardown removes any remaining
+sources before freeing it. Other token users include clipboard paste and
+OSC 52 replies, UDP ticket timeouts, file-service leases, download pickers,
+reconnect handbacks and panel jobs.
+
+Terminal liveness is separate from attachment and panel liveness.
+`closePanelOrigin` clears `Terminal.panel_assets_live` before cancelling
+panel work. Neither transport loss nor `clearSinksForRewire` clears it,
+so committed local hydration can survive reconnect or sink rewiring.
+`panel_generation` still rejects work tied to a lost transport.
 
 For widget-attached callbacks `DrainHandle` is the WRONG tool; the three
 mechanisms (widget-owned `GDestroyNotify`, disconnect at teardown,
@@ -687,11 +696,11 @@ auto-loaded when no flag is given. `--no-save` suppresses the exit save;
 | Slave fd closed in the parent before the child runs | `Pty.spawn` parent path |
 | Master has `FD_CLOEXEC` and `O_NONBLOCK` | `Pty.spawn`, plus a second `O_NONBLOCK` in `daemon_sessions.zig` |
 | `waitpid(-1)` is never reachable from a session | `child_pid <= 0` bail in `Pty.reap` and `Pty.closeAndReap` |
-| A closed GUI-owned tab kills its session; a crashed GUI does not | `retireAttachmentForTeardown` (kill on `ephemeral`, detach otherwise), reached only from `deinit` |
+| A closed GUI-owned tab kills its session; a crashed GUI does not | `closePanelOrigin` calls `retireAttachmentForTeardown` (kill on `ephemeral`, detach otherwise) |
 | No socket read ever blocks the main loop | `g_unix_fd_add` + `O_NONBLOCK` on the daemon conn and the web helper conn |
 | Every face is severed while its widgets are alive | `Pane.severFaces` from all five teardown paths |
 | Pane/Terminal are freed after the widget destroy chain | `schedulePaneTeardown` -> `g_idle_add` |
-| A deferred callback cannot resolve a dead Terminal | `DrainHandle.alive` + nulled `terminal`, checked in every non-widget callback |
+| A stale token cannot resolve a dead Terminal | `Terminal.deinit` retires the registry entry; `DrainHandle.resolve()` never sees a reused token |
 | A stale reconnect cannot install its connection | `reconnect_generation` + `origin_id` checks in `reconnectDone` |
 | GL resources are created and destroyed on the main thread | `realize` / `unrealize` on the `GtkGLArea` |
 | `TIOCSWINSZ` follows every grid geometry change | daemon `.resize` handler calls `pty.setSize` unconditionally |

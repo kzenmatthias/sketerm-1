@@ -49,9 +49,8 @@ const PickCtx = struct {
     allocator: std.mem.Allocator,
     win: *Window,
     pane: *Pane,
-    /// The pane session's fence; never freed, so it identifies the
-    /// session even after the pane is gone.
-    session: *DrainHandle,
+    /// Distinguishes sessions even when the pane address is reused.
+    session: DrainHandle,
     window: *picker.PickerWindow = undefined,
 };
 
@@ -101,9 +100,9 @@ fn onPicked(user: ?*anyopaque, result: ?fpicker.Result) void {
     defer ctx.allocator.destroy(ctx);
     const res = result orelse return;
     if (res.specs.len == 0) return;
-    // The pane may have closed while the dialog was up.
+    const term = ctx.session.resolve() orelse return;
     for (ctx.win.panes.items) |p| {
-        if (p != ctx.pane) continue;
+        if (p != ctx.pane or p.terminal != term) continue;
         const remote = p.terminal.remote orelse return;
         const loc = paths.parseSpec(res.specs[0]);
         // The session downloads from ITS host; a file browsed on another
@@ -121,6 +120,7 @@ const Browser = struct {
     allocator: std.mem.Allocator,
     win: *Window,
     pane: *Pane,
+    session: DrainHandle,
     window: *c.GtkWidget,
     listbox: *c.GtkWidget,
     addr: *c.GtkWidget,
@@ -132,8 +132,9 @@ const Browser = struct {
     /// The Terminal IF the pane is still alive — else null (pane closed
     /// while the browser was open).
     fn liveTerminal(self: *Browser) ?*Terminal {
+        const term = self.session.resolve() orelse return null;
         for (self.win.panes.items) |p| {
-            if (p == self.pane) return self.pane.terminal;
+            if (p == self.pane and p.terminal == term) return term;
         }
         return null;
     }
@@ -154,6 +155,7 @@ fn openLegacy(win: *Window, pane: *Pane) void {
         .allocator = allocator,
         .win = win,
         .pane = pane,
+        .session = pane.terminal.drain,
         .window = window,
         .listbox = list,
         .addr = addr,

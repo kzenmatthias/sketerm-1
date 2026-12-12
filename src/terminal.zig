@@ -34,37 +34,63 @@ const HOST_LIST_TIMEOUT_MS: i64 = 15_000;
 /// Redials of a dropped mux session: 1 s doubling to 30 s.
 const RECONNECT = Backoff{ .min_ms = 1000, .max_ms = 30_000 };
 
-/// Stable trampoline target for `g_main_context_invoke` callbacks.
-/// Lives independently of Terminal so a callback that fires AFTER
-/// Terminal.deinit (queued before, dispatched after) can safely
-/// no-op instead of dereferencing a freed Terminal.
-///
-/// The handle is allocated alongside Terminal in init, but is NOT
-/// freed in deinit — it leaks intentionally. Realistic apps create
-/// O(panes) terminals over their lifetime; per-handle leak is < 32
-/// bytes. Reclaiming would require tracking pending invocations,
-/// which glib doesn't expose.
-/// Outlives the Terminal so a deferred glib callback (e.g. the async OSC 52
-/// clipboard-read reply) can detect a pane/terminal teardown between request
-/// and dispatch: it checks `alive` (cleared in deinit) before touching
-/// `terminal` (nulled in deinit).
-pub const DrainHandle = struct {
-    alive: std.atomic.Value(bool) = .{ .raw = true },
-    /// Cleared when permanent pane teardown begins; transport loss leaves it
-    /// set so already-committed local panel hydration can survive reconnect.
-    panel_assets_live: std.atomic.Value(bool) = .{ .raw = true },
-    /// Borrowed; nulled in deinit.
-    terminal: ?*Terminal = null,
+/// GUI-thread weak identity; detached workers may copy it but never resolve it.
+pub const DrainHandle = enum(usize) {
+    _,
+
+    const Registry = std.AutoHashMap(DrainHandle, *Terminal);
+    var live: ?Registry = null;
+    var serial: usize = 0;
+
+    fn register(allocator: std.mem.Allocator, term: *Terminal) !DrainHandle {
+        if (serial == std.math.maxInt(usize)) return error.DrainHandleExhausted;
+        serial += 1;
+        const handle: DrainHandle = @enumFromInt(serial);
+        if (live == null) live = Registry.init(allocator);
+        errdefer freeIfEmpty();
+        try live.?.putNoClobber(handle, term);
+        return handle;
+    }
+
+    fn freeIfEmpty() void {
+        if (live.?.count() != 0) return;
+        live.?.deinit();
+        live = null;
+    }
+
+    pub fn retire(self: DrainHandle) void {
+        if (!live.?.remove(self)) unreachable;
+        freeIfEmpty();
+    }
+
+    pub fn resolve(self: DrainHandle) ?*Terminal {
+        const registry = if (live) |*map| map else return null;
+        return registry.get(self);
+    }
+
+    /// GLib carries the pointer-sized integer verbatim; never dereference or align it.
+    pub fn userData(self: DrainHandle) *anyopaque {
+        return @ptrFromInt(@intFromEnum(self));
+    }
+
+    pub fn resolveUser(user: ?*anyopaque) ?*Terminal {
+        const handle: DrainHandle = @enumFromInt(@intFromPtr(user orelse return null));
+        return handle.resolve();
+    }
+
+    pub fn registerTest(term: *Terminal) !DrainHandle {
+        term.panel_assets_live = true;
+        term.drain = try register(std.testing.allocator, term);
+        return term.drain;
+    }
 };
 
 pub const Terminal = struct {
     pub const ConnectionState = enum { lost, reconnecting, retry_wait, unavailable, connected };
 
-    /// Heap-allocated handle that outlives the Terminal so glib
-    /// callbacks queued before deinit can safely run after deinit.
-    /// (Async sink replies — e.g. OSC 52 clipboard reads — check
-    /// `alive` to detect a teardown between request and callback.)
-    drain: *DrainHandle,
+    drain: DrainHandle,
+    /// Permanent pane teardown retires direct hydration before terminal destruction.
+    panel_assets_live: bool = true,
     allocator: std.mem.Allocator,
 
     /// Style pool + Screen — main-thread state, mutated only in drain.
@@ -351,7 +377,7 @@ pub const Terminal = struct {
         /// the reconnect machinery owns the link. A CLOSED session keeps
         /// its transport until Terminal.deinit — kill/detach ride it.
         connected: bool = true,
-        /// Terminal.deinit fence: no new callbacks or jobs may start.
+        /// Attachment teardown fence, set even when terminal destruction is deferred.
         destroying: bool = false,
         /// In-flight worker jobs. Both can be true at once — a transport
         /// lost mid-upgrade starts a reconnect while the stale upgrade
@@ -466,33 +492,32 @@ pub const Terminal = struct {
         on_frame: *const fn (ctx: *anyopaque, ftype: mux_wire.FrameType, payload: []const u8) void,
         on_lost: *const fn (ctx: *anyopaque) void,
         /// The lender's liveness fence; null once the lease has ended.
-        drain: ?*DrainHandle = null,
+        drain: ?DrainHandle = null,
 
         /// The lent connection while the lease holds.
         pub fn conn(self: *FsLease) ?*mux_client.Conn {
-            const remote = self.lender() orelse return null;
-            return &remote.conn;
+            const term = self.lender() orelse return null;
+            return &term.remote.?.conn;
         }
 
         /// Deliver what the lessee queued on the lent connection.
         pub fn flush(self: *FsLease) void {
-            if (self.lender() == null) return;
-            self.drain.?.terminal.?.armRemoteWriteWatch();
+            const term = self.lender() orelse return;
+            term.armRemoteWriteWatch();
         }
 
         /// End the lease from the lessee's side; `on_lost` does not fire.
         pub fn release(self: *FsLease) void {
-            if (self.lender()) |remote| remote.fs_lease = null;
+            if (self.lender()) |term| term.remote.?.fs_lease = null;
             self.drain = null;
         }
 
-        fn lender(self: *FsLease) ?*Remote {
+        fn lender(self: *FsLease) ?*Terminal {
             const d = self.drain orelse return null;
-            if (!d.alive.load(.acquire)) return null;
-            const t = d.terminal orelse return null;
+            const t = d.resolve() orelse return null;
             const remote = t.remote orelse return null;
             if (remote.fs_lease != self) return null;
-            return remote;
+            return t;
         }
     };
 
@@ -524,12 +549,12 @@ pub const Terminal = struct {
     }
 
     const ReconnectJob = struct {
-        drain: *DrainHandle,
+        drain: DrainHandle,
         generation: u64,
         host: ?[]u8,
         port_range: []u8,
         tor_socks_endpoint: []u8,
-        session: []u8,
+        origin_name: []u8,
         origin_id: []u8,
         pending_rename: ?[]u8,
         read_only: bool,
@@ -549,7 +574,7 @@ pub const Terminal = struct {
             if (self.host) |host| a.free(host);
             if (self.port_range.len > 0) a.free(self.port_range);
             a.free(self.tor_socks_endpoint);
-            a.free(self.session);
+            a.free(self.origin_name);
             if (self.origin_id.len > 0) a.free(self.origin_id);
             if (self.pending_rename) |name| a.free(name);
             a.destroy(self);
@@ -691,10 +716,6 @@ pub const Terminal = struct {
         var pool_is_local = true;
         errdefer if (pool_is_local) pool.deinit();
 
-        const drain = try allocator.create(DrainHandle);
-        drain.* = .{};
-        errdefer allocator.destroy(drain);
-
         // On failure the CALLER still owns `conn` (closes it); we
         // only clean up what we allocated here.
         const remote = try allocator.create(Remote);
@@ -734,7 +755,7 @@ pub const Terminal = struct {
         remote.predictor.force = predictMode(remote, .auto);
 
         self.* = .{
-            .drain = drain,
+            .drain = try DrainHandle.register(allocator, self),
             .allocator = allocator,
             .pool = pool,
             .screen = undefined,
@@ -742,7 +763,7 @@ pub const Terminal = struct {
         };
         pool_is_local = false;
         errdefer self.pool.deinit();
-        drain.terminal = self;
+        errdefer self.drain.retire();
 
         // Restore the snapshot into our pool; wire sinks like init.
         self.screen = try mux_snapshot.restore(allocator, &self.pool, envelope.body);
@@ -768,23 +789,17 @@ pub const Terminal = struct {
         // unprocessed. One idle-time poke drains them after the
         // caller finished wiring (routed through the DrainHandle so
         // a teardown-before-idle can't dangle).
-        remote.idle_kick_id = c.g_idle_add(@ptrCast(&remoteIdleKick), @ptrCast(drain));
+        remote.idle_kick_id = c.g_idle_add(@ptrCast(&remoteIdleKick), self.drain.userData());
         return self;
     }
 
     /// One-shot idle: drain frames recvExpect buffered before the
     /// fd watch existed. G_SOURCE_REMOVE either way.
     fn remoteIdleKick(user: ?*anyopaque) callconv(.c) c.gboolean {
-        const drain: *DrainHandle = @ptrCast(@alignCast(user.?));
-        if (drain.alive.load(.acquire)) {
-            if (drain.terminal) |term| {
-                if (term.remote) |remote| {
-                    remote.idle_kick_id = 0;
-                    if (remote.canSend())
-                        _ = remoteSocketCb(-1, c.G_IO_IN, @ptrCast(term));
-                }
-            }
-        }
+        const term = DrainHandle.resolveUser(user) orelse return 0;
+        const remote = term.remote orelse return 0;
+        remote.idle_kick_id = 0;
+        if (remote.canSend()) _ = remoteSocketCb(-1, c.G_IO_IN, @ptrCast(term));
         return 0;
     }
 
@@ -802,7 +817,7 @@ pub const Terminal = struct {
             @ptrCast(self),
         );
         if (remote.idle_kick_id != 0) _ = c.g_source_remove(remote.idle_kick_id);
-        remote.idle_kick_id = c.g_idle_add(@ptrCast(&remoteIdleKick), @ptrCast(self.drain));
+        remote.idle_kick_id = c.g_idle_add(@ptrCast(&remoteIdleKick), self.drain.userData());
     }
 
     fn armRemoteWriteWatch(self: *Terminal) void {
@@ -812,14 +827,12 @@ pub const Terminal = struct {
             remote.conn.fd,
             c.G_IO_OUT | c.G_IO_HUP | c.G_IO_ERR,
             @ptrCast(&remoteWriteCb),
-            @ptrCast(self.drain),
+            self.drain.userData(),
         );
     }
 
     fn remoteWriteCb(_: c_int, _: c.GIOCondition, user: ?*anyopaque) callconv(.c) c.gboolean {
-        const drain: *DrainHandle = @ptrCast(@alignCast(user.?));
-        if (!drain.alive.load(.acquire)) return 0;
-        const self = drain.terminal orelse return 0;
+        const self = DrainHandle.resolveUser(user) orelse return 0;
         const remote = self.remote orelse return 0;
         remote.conn.flushQueued() catch {
             remote.write_watch_id = 0;
@@ -872,7 +885,7 @@ pub const Terminal = struct {
             remote.fs_read_timer = c.g_timeout_add(
                 100,
                 @ptrCast(&remoteFileReadTick),
-                @ptrCast(self.drain),
+                self.drain.userData(),
             );
         }
         return token;
@@ -912,9 +925,7 @@ pub const Terminal = struct {
     }
 
     fn remoteFileReadTick(user: ?*anyopaque) callconv(.c) c.gboolean {
-        const drain: *DrainHandle = @ptrCast(@alignCast(user.?));
-        if (!drain.alive.load(.acquire)) return 0;
-        const self = drain.terminal orelse return 0;
+        const self = DrainHandle.resolveUser(user) orelse return 0;
         const remote = self.remote orelse return 0;
         const now = clock.nowMs();
         var i: usize = 0;
@@ -1054,25 +1065,27 @@ pub const Terminal = struct {
         if (!@import("mux/daemon.zig").validSessionOriginId(remote.origin_id)) return null;
         const a = std.heap.c_allocator;
         const job = a.create(ReconnectJob) catch return null;
-        const session = a.dupe(u8, remote.session) catch {
+        // Intermediate display names stop routing when another viewer
+        // renames the session. The spawn name and lifetime id stay paired.
+        const origin_name = a.dupe(u8, remote.origin_name) catch {
             a.destroy(job);
             return null;
         };
         const host: ?[]u8 = if (remote.host) |h| a.dupe(u8, h) catch {
-            a.free(session);
+            a.free(origin_name);
             a.destroy(job);
             return null;
         } else null;
         const port_range: []u8 = if (remote.port_range.len > 0) a.dupe(u8, remote.port_range) catch {
             if (host) |h| a.free(h);
-            a.free(session);
+            a.free(origin_name);
             a.destroy(job);
             return null;
         } else &.{};
         const tor_socks_endpoint = a.dupe(u8, remote.tor_socks_endpoint) catch {
             if (port_range.len > 0) a.free(port_range);
             if (host) |h| a.free(h);
-            a.free(session);
+            a.free(origin_name);
             a.destroy(job);
             return null;
         };
@@ -1080,7 +1093,7 @@ pub const Terminal = struct {
             a.free(tor_socks_endpoint);
             if (port_range.len > 0) a.free(port_range);
             if (host) |h| a.free(h);
-            a.free(session);
+            a.free(origin_name);
             a.destroy(job);
             return null;
         } else &.{};
@@ -1089,7 +1102,7 @@ pub const Terminal = struct {
             a.free(tor_socks_endpoint);
             if (port_range.len > 0) a.free(port_range);
             if (host) |h| a.free(h);
-            a.free(session);
+            a.free(origin_name);
             a.destroy(job);
             return null;
         } else null;
@@ -1099,7 +1112,7 @@ pub const Terminal = struct {
             .host = host,
             .port_range = port_range,
             .tor_socks_endpoint = tor_socks_endpoint,
-            .session = session,
+            .origin_name = origin_name,
             .origin_id = origin_id,
             .pending_rename = pending_rename,
             .read_only = remote.read_only,
@@ -1120,21 +1133,9 @@ pub const Terminal = struct {
         var conn_owned = true;
         defer if (conn_owned) conn.deinit();
         const attach_control = job.control and !job.upgrade;
-        const snapshot = reconnectAttach(&conn, job, job.session, attach_control) catch |err| blk: {
-            if (err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "no such session")) {
-                if (job.pending_rename) |name| {
-                    const renamed = reconnectAttach(&conn, job, name, attach_control) catch |rename_err| {
-                        if (rename_err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "no such session"))
-                            job.session_missing = true;
-                        if (rename_err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "session origin identity changed"))
-                            job.identity_mismatch = true;
-                        return reconnectHandback(job);
-                    };
-                    job.rename_applied = true;
-                    break :blk renamed;
-                }
+        const snapshot = reconnectAttach(&conn, job, attach_control) catch |err| {
+            if (err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "no such session"))
                 job.session_missing = true;
-            }
             if (err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "session origin identity changed"))
                 job.identity_mismatch = true;
             return reconnectHandback(job);
@@ -1154,9 +1155,15 @@ pub const Terminal = struct {
         });
     }
 
-    fn reconnectAttach(conn: *mux_client.Conn, job: *const ReconnectJob, session: []const u8, control: bool) !mux_client.Conn.OwnedFrame {
+    fn reconnectAttach(conn: *mux_client.Conn, job: *ReconnectJob, control: bool) !mux_client.Conn.OwnedFrame {
         if (!@import("mux/daemon.zig").validSessionOriginId(job.origin_id)) return error.MissingOriginId;
-        try conn.sendAttach(session, .{
+        // A legacy daemon can ignore origin_id and grant control of a
+        // reused name. Require the GUI identity handshake before sending.
+        if (!conn.caps.attach_identity or conn.panel_rpc == 0) {
+            job.identity_mismatch = true;
+            return error.MissingAttachIdentity;
+        }
+        try conn.sendAttach(job.origin_name, .{
             .origin_id = job.origin_id,
             .kind = "gui",
             .read_only = job.read_only,
@@ -1164,7 +1171,18 @@ pub const Terminal = struct {
             .control = control,
             .panel_rpc = conn.panel_rpc,
         });
-        return (try conn.recvGuiAttachFor(30_000)).snapshot;
+        const result = conn.recvGuiAttachFor(30_000) catch |err| {
+            if (err == error.MalformedAttachIdentity) job.identity_mismatch = true;
+            return err;
+        };
+        // originId() returns an empty slice for a snapshot without identity.
+        if (!std.mem.eql(u8, result.identity.originId(), job.origin_id)) {
+            result.snapshot.deinit(conn.allocator);
+            job.identity_mismatch = true;
+            return error.SessionIdentityChanged;
+        }
+        if (job.pending_rename) |name| job.rename_applied = std.mem.eql(u8, name, result.identity.name());
+        return result.snapshot;
     }
 
     fn reconnectHandback(job: *ReconnectJob) void {
@@ -1174,8 +1192,7 @@ pub const Terminal = struct {
     fn reconnectDone(user: ?*anyopaque) callconv(.c) c.gboolean {
         const job: *ReconnectJob = @ptrCast(@alignCast(user.?));
         defer job.destroy();
-        if (!job.drain.alive.load(.acquire)) return 0;
-        const self = job.drain.terminal orelse return 0;
+        const self = job.drain.resolve() orelse return 0;
         const remote = self.remote orelse return 0;
         if (remote.reconnect_generation != job.generation) {
             if (job.upgrade) remote.upgrade_job_active = false;
@@ -1188,7 +1205,7 @@ pub const Terminal = struct {
             self.notifyConnectionState(.unavailable, 0);
             diag.print("sketerm: mux session '{s}': {s}\n", .{
                 remote.session,
-                if (job.identity_mismatch) "lifetime identity changed; refusing same-name replacement" else "no longer available",
+                if (job.identity_mismatch) "cannot verify the same session lifetime; refusing reattach" else "no longer available",
             });
             return 0;
         }
@@ -1212,8 +1229,7 @@ pub const Terminal = struct {
         return 0;
     }
 
-    /// Commit a rename the reconnect attach already proved applied
-    /// daemon-side (the OLD name was gone, the pending one attached).
+    /// The attach identity confirmed a rename whose reply was lost.
     fn commitReattachRename(self: *Terminal, remote: *Remote) void {
         const renamed = remote.pending_rename orelse return;
         remote.pending_rename = null;
@@ -1293,13 +1309,11 @@ pub const Terminal = struct {
         if (!remote.awaitingReconnect() or remote.reconnect_timer != 0) return;
         const delay: u32 = @intCast(remote.reconnect_backoff.fail(clock.nowMs()));
         self.notifyConnectionState(.retry_wait, @max(1, delay / 1000));
-        remote.reconnect_timer = c.g_timeout_add(delay, @ptrCast(&reconnectTimer), @ptrCast(self.drain));
+        remote.reconnect_timer = c.g_timeout_add(delay, @ptrCast(&reconnectTimer), self.drain.userData());
     }
 
     fn reconnectTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
-        const drain: *DrainHandle = @ptrCast(@alignCast(user.?));
-        if (!drain.alive.load(.acquire)) return 0;
-        const self = drain.terminal orelse return 0;
+        const self = DrainHandle.resolveUser(user) orelse return 0;
         const remote = self.remote orelse return 0;
         remote.reconnect_timer = 0;
         self.startReconnectAttempt();
@@ -3350,7 +3364,7 @@ pub const Terminal = struct {
     /// Permanently retire this Terminal's relay origin exactly once.
     pub fn closePanelOrigin(self: *Terminal) void {
         self.retireAttachmentForTeardown();
-        self.drain.panel_assets_live.store(false, .release);
+        self.panel_assets_live = false;
         if (self.on_panel_work_cancel) |cancel| cancel(self);
         self.on_panel_work_cancel = null;
         self.on_panel_origin_renamed = null;
@@ -3461,12 +3475,10 @@ pub const Terminal = struct {
     pub fn deinit(self: *Terminal) void {
         self.closePanelOrigin();
         if (self.remote) |remote| {
-            // Detach, don't kill: the session keeps running in the
-            // daemon — that's the entire point.
+            // End outstanding requests and leases while the token still resolves.
             self.failPendingTicket();
             self.endFsLease();
-            self.drain.terminal = null;
-            self.drain.alive.store(false, .release);
+            self.drain.retire();
             if (remote.watch_id != 0) _ = c.g_source_remove(remote.watch_id);
             if (remote.write_watch_id != 0) _ = c.g_source_remove(remote.write_watch_id);
             if (remote.idle_kick_id != 0) _ = c.g_source_remove(remote.idle_kick_id);
@@ -3503,6 +3515,33 @@ pub const Terminal = struct {
         unreachable;
     }
 };
+
+test "retired drain tokens cannot reach a reused terminal address across registry lifetimes" {
+    var term: Terminal = undefined;
+    var other: Terminal = undefined;
+    var failing = std.testing.FailingAllocator.init(@import("util/testalloc.zig").no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, DrainHandle.register(failing.allocator(), &term));
+    try std.testing.expect(DrainHandle.live == null);
+
+    const stale = try DrainHandle.registerTest(&term);
+    const user = stale.userData();
+    try std.testing.expect(DrainHandle.resolveUser(user) == &term);
+    stale.retire();
+    try std.testing.expect(DrainHandle.live == null);
+    const anchor = try DrainHandle.registerTest(&other);
+    const capacity = DrainHandle.live.?.capacity();
+    for (0..1024) |_| {
+        const fresh = try DrainHandle.registerTest(&term);
+        defer fresh.retire();
+        try std.testing.expect(DrainHandle.resolveUser(user) == null);
+        try std.testing.expect(fresh.resolve() == &term);
+        try std.testing.expectEqual(2, DrainHandle.live.?.count());
+        try std.testing.expectEqual(capacity, DrainHandle.live.?.capacity());
+    }
+    try std.testing.expect(anchor.resolve() == &other);
+    anchor.retire();
+    try std.testing.expect(DrainHandle.live == null);
+}
 
 test "reconnect backoff doubles and caps at thirty seconds" {
     var b = RECONNECT;
@@ -3650,9 +3689,9 @@ test "clearSinks fences on_app_view (fenced-pane teardown crash regression)" {
     remote.pending_ticket_cb = null;
     remote.pending_ticket_ctx = null;
 
-    var drain = DrainHandle{};
     var term: Terminal = undefined;
-    term.drain = &drain;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
     term.allocator = alloc;
     term.remote = &remote;
     term.peer_drivers = 0;
@@ -3716,18 +3755,17 @@ test "clearSinks retires the mux presenter before closing its GUI origin" {
         }
     };
     var captured = Captured{ .peer = &peer };
-    var drain = DrainHandle{};
     var term: Terminal = undefined;
     term.allocator = a;
     term.remote = &remote;
-    term.drain = &drain;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
     term.panel_scope_ctx = null;
     term.user_ctx = &captured;
     term.on_panel_origin_close = Captured.close;
     term.on_panel_work_cancel = null;
     term.on_panel_origin_renamed = null;
     term.on_panel_request = null;
-    drain.terminal = &term;
 
     term.clearSinks();
     try std.testing.expect(captured.transport_retired);
@@ -3808,9 +3846,9 @@ test "clearSinks nulls every on_* callback (reflection drift guard)" {
     // listed there, so a late session_meta frame dispatched it with a nulled
     // user_ctx and cast.userData crashed. Reflection covers any future sink
     // automatically -- never hand-maintain a second list of field names.
-    var drain = DrainHandle{};
     var term: Terminal = undefined;
-    term.drain = &drain;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
     term.remote = null; // failPendingTicket + the napp loop bail out
 
     const fields = reflect.fields(Terminal);
@@ -4004,6 +4042,93 @@ test "session metadata separates immutable origin from mutable display rename" {
     try std.testing.expectEqual(@as(u32, 2), Capture.renamed);
 }
 
+test "reconnect routes by immutable origin and verifies the returned lifetime after rename" {
+    const t = std.testing;
+    const id = "00000000000000000000000000000001";
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+    var conn = mux_client.Conn{ .allocator = t.allocator, .fd = pair[0], .panel_rpc = 1, .caps = .{ .attach_identity = true } };
+    defer conn.deinit();
+    var peer = mux_client.Conn{ .allocator = t.allocator, .fd = pair[1] };
+    defer peer.deinit();
+    var remote = Terminal.Remote{
+        .conn = .{ .allocator = t.allocator, .fd = -1 },
+        .session = @constCast("intermediate"),
+        .origin_name = @constCast("spawn"),
+        .origin_id = @constCast(id),
+        .pending_rename = @constCast("latest"),
+        .predictor = undefined,
+    };
+    var term: Terminal = undefined;
+    term.remote = &remote;
+    term.has_control = false;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
+    const job = term.makeReconnectJob(false) orelse return error.NoJob;
+    defer job.destroy();
+    try peer.sendJson(.session_meta, .{ .name = "latest", .origin_name = "spawn", .origin_id = id });
+    try peer.sendFrame(.snapshot, "screen");
+    const snap = try Terminal.reconnectAttach(&conn, job, false);
+    defer snap.deinit(t.allocator);
+    const req = try peer.recvExpectFor(&.{.attach}, 1000);
+    defer req.deinit(t.allocator);
+    const parsed = try std.json.parseFromSlice(struct { name: []const u8, origin_id: []const u8 }, t.allocator, req.payload, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try t.expectEqualStrings("spawn", parsed.value.name);
+    try t.expectEqualStrings(id, parsed.value.origin_id);
+    try t.expect(job.rename_applied);
+
+    // Even a peer that ignored the requested id must not replace the screen.
+    try peer.sendJson(.session_meta, .{ .name = "latest", .origin_name = "spawn", .origin_id = "00000000000000000000000000000002" });
+    try peer.sendFrame(.snapshot, "replacement");
+    try t.expectError(error.SessionIdentityChanged, Terminal.reconnectAttach(&conn, job, false));
+    try t.expect(job.identity_mismatch);
+
+    job.identity_mismatch = false;
+    try peer.sendJson(.session_meta, .{ .name = "spawn", .origin_name = "spawn" });
+    try peer.sendFrame(.snapshot, "unverified");
+    try t.expectError(error.MalformedAttachIdentity, Terminal.reconnectAttach(&conn, job, false));
+    try t.expect(job.identity_mismatch);
+}
+
+test "known lifetime reconnect refuses reused A after A became B without identity negotiation" {
+    const t = std.testing;
+    var remote = Terminal.Remote{
+        .conn = .{ .allocator = t.allocator, .fd = -1 },
+        .session = @constCast("B"),
+        .origin_name = @constCast("A"),
+        .origin_id = @constCast("00000000000000000000000000000001"),
+        .predictor = undefined,
+    };
+    var term: Terminal = undefined;
+    term.remote = &remote;
+    term.has_control = true;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
+    for ([_]bool{ false, false, true }, [_]u8{ 0, 1, 0 }) |advertised, rpc| {
+        var pair: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+        var conn = mux_client.Conn{ .allocator = t.allocator, .fd = pair[0], .panel_rpc = rpc, .caps = .{ .attach_identity = advertised } };
+        defer conn.deinit();
+        var peer = mux_client.Conn{ .allocator = t.allocator, .fd = pair[1] };
+        defer peer.deinit();
+        const job = term.makeReconnectJob(false) orelse return error.NoJob;
+        defer job.destroy();
+        try peer.sendFrame(.snapshot, "unrelated A");
+        try t.expectError(error.MissingAttachIdentity, Terminal.reconnectAttach(&conn, job, job.control));
+        try t.expect(job.identity_mismatch);
+        // No takeover reached the legacy daemon. An explicit initial attach
+        // can still consume its snapshot-first response.
+        try t.expect(peer.fillAvailable());
+        try t.expectEqual(@as(usize, 0), peer.unread().len);
+        try conn.sendAttach("A", .{ .kind = "gui", .panel_rpc = rpc });
+        const initial = try conn.recvGuiAttachFor(1000);
+        defer initial.snapshot.deinit(t.allocator);
+        try t.expect(!initial.identity.valid);
+        try t.expectEqualStrings("unrelated A", initial.snapshot.payload);
+    }
+}
+
 test "reconnect rename commits terminal and panel metadata exactly once" {
     const a = std.testing.allocator;
     var remote = Terminal.Remote{
@@ -4062,17 +4187,21 @@ test "clearSinks retires a panel origin exactly once" {
         }
     };
     Capture.calls = 0;
-    var drain = DrainHandle{};
     var term: Terminal = undefined;
-    term.drain = &drain;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
     term.remote = null;
     term.on_panel_origin_close = Capture.close;
     term.on_panel_work_cancel = null;
+    term.clearSinksForRewire();
+    try std.testing.expect(term.panel_assets_live);
+    try std.testing.expectEqual(@as(u32, 0), Capture.calls);
     term.clearSinks();
     term.clearSinks();
     try std.testing.expectEqual(@as(u32, 1), Capture.calls);
     try std.testing.expectEqual(@as(?*const fn (*Terminal) void, null), term.on_panel_origin_close);
-    try std.testing.expect(!drain.panel_assets_live.load(.acquire));
+    try std.testing.expect(!term.panel_assets_live);
+    try std.testing.expect(drain.resolve() == &term);
 }
 
 test "canceling an asynchronous remote file read ignores late frames" {
@@ -4112,12 +4241,11 @@ test "canceling an asynchronous remote file read ignores late frames" {
         }
     };
     var capture = Capture{};
-    var drain = DrainHandle{};
     var term: Terminal = undefined;
     term.allocator = allocator;
     term.remote = &remote;
-    term.drain = &drain;
-    drain.terminal = &term;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
 
     const token = try term.beginRemoteFileRead("/remote/image.png", 1024, 5_000, &capture, Capture.done);
     const request = try peer.recvExpectFor(&.{.fs_op}, 1_000);
@@ -4158,12 +4286,11 @@ test "a lent file-service lane gets the fs frames the Terminal does not claim, a
     remote.conn.setNonBlocking();
     var peer = mux_client.Conn{ .allocator = allocator, .fd = pair[1], .proto = mux_wire.PROTO_VERSION };
     defer peer.deinit();
-    var drain = DrainHandle{};
     var term: Terminal = undefined;
     term.allocator = allocator;
     term.remote = &remote;
-    term.drain = &drain;
-    drain.terminal = &term;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
 
     const Lessee = struct {
         frames: [4]usize = .{ 0, 0, 0, 0 },
@@ -4245,12 +4372,11 @@ test "a host list rides the session connection, one at a time, and keeps only a 
     remote.conn.setNonBlocking();
     var peer = mux_client.Conn{ .allocator = allocator, .fd = pair[1], .proto = mux_wire.PROTO_VERSION };
     defer peer.deinit();
-    var drain = DrainHandle{};
     var term: Terminal = undefined;
     term.allocator = allocator;
     term.remote = &remote;
-    term.drain = &drain;
-    drain.terminal = &term;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
 
     // A welcome nobody asked for (a handshake echo) is not a reply.
     term.handleRemoteFrame(.{ .ftype = .welcome, .payload = "{\"stray\":1}" });

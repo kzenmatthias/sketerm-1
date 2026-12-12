@@ -69,8 +69,8 @@
 //!     with `journal.read`, built with `Document.initVerbatim` (never
 //!     `initFromBytes`, which re-sniffs the style and would strip the
 //!     CRs out of an LF buffer holding pasted CRLF lines), marked dirty,
-//!     and `journal.remove`d ONLY once they opened. The recorded
-//!     baseline is compared by the ordinary disk probe, which raises the
+//!     and the original record re-locked until save or discard. The
+//!     recorded baseline is compared by the ordinary disk probe, which raises the
 //!     ordinary banner rather than saving anything automatically.
 //!
 //! GTK-free and allocator-explicit: this file is part of the core test
@@ -397,6 +397,17 @@ pub fn open(alloc: Allocator, spec: []const u8) !Handle {
     const key = try std.fmt.allocPrint(alloc, "{x:0>16}-{x:0>16}", .{
         identityHash(spec), randomToken(),
     });
+    return lockRecord(alloc, dir, key);
+}
+
+/// Keep the last durable snapshot through recovery, even if the editor crashes again immediately.
+pub fn reclaim(alloc: Allocator, key: []const u8) !Handle {
+    const dir = try dirPath(alloc);
+    defer alloc.free(dir);
+    return lockRecord(alloc, dir, try alloc.dupe(u8, key));
+}
+
+fn lockRecord(alloc: Allocator, dir: []const u8, key: []u8) !Handle {
     errdefer alloc.free(key);
     const rec_path = try std.fmt.allocPrint(alloc, "{s}/{s}.rec", .{ dir, key });
     errdefer alloc.free(rec_path);
@@ -672,15 +683,10 @@ pub fn read(alloc: Allocator, key: []const u8) !Recovered {
     return .{ .header = entry.header, .content = content, .parsed = entry.parsed };
 }
 
-/// Drop a record the user declined (or already recovered).
+/// Recheck ownership because another process may have recovered the record since listing.
 pub fn remove(alloc: Allocator, key: []const u8) !void {
-    const dir = try dirPath(alloc);
-    defer alloc.free(dir);
-    const rec_path = try std.fmt.allocPrint(alloc, "{s}/{s}.rec", .{ dir, key });
-    defer alloc.free(rec_path);
-    const lock_path = try std.fmt.allocPrint(alloc, "{s}/{s}.lock", .{ dir, key });
-    defer alloc.free(lock_path);
-    removePaths(rec_path, lock_path);
+    var handle = try reclaim(alloc, key);
+    handle.discard();
 }
 
 /// Delete unowned records older than `max_age_ms`. Recovery that is
@@ -800,6 +806,32 @@ test "journal: a crashed editor's buffer is recoverable, a live one's is not" {
     const after = try list(alloc);
     defer freeEntries(alloc, after);
     try testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "journal: recovery survives a second crash before the first autosave" {
+    const a = testing.allocator;
+    var scope = try ScopedDir.init(a, "reclaim");
+    defer scope.deinit();
+    var first = try open(a, "/file");
+    const key = try a.dupe(u8, first.key);
+    defer a.free(key);
+    try first.write(.{ .spec = "/file", .revision = 1 }, "only copy");
+    first.release();
+    {
+        var recovered = try reclaim(a, key);
+        defer recovered.release();
+        const hidden = try list(a);
+        defer freeEntries(a, hidden);
+        try testing.expectEqual(@as(usize, 0), hidden.len);
+        try testing.expectError(Error.WriteFailed, remove(a, key));
+    }
+    const offered = try list(a);
+    defer freeEntries(a, offered);
+    try testing.expectEqual(@as(usize, 1), offered.len);
+    var again = try read(a, key);
+    defer again.deinit(a);
+    try testing.expectEqualStrings("only copy", again.content);
+    try remove(a, key);
 }
 
 test "journal: a snapshot is detached from the live document" {

@@ -116,7 +116,7 @@ pub const Entry = struct {
     closing: bool = false,
     /// Direct local-image workers use the originating terminal only as a
     /// lifetime fence; relay entries carry their process/session scope.
-    asset_origin: ?*DrainHandle = null,
+    asset_origin: ?DrainHandle = null,
 
     fn destroy(self: *Entry) void {
         const a = self.allocator;
@@ -128,12 +128,12 @@ pub const Entry = struct {
 };
 
 const RelayViewer = struct {
-    drain: *DrainHandle,
+    drain: DrainHandle,
     pane: ?*Pane,
 };
 
 const OpenSessionWaiter = struct {
-    drain: *DrainHandle,
+    drain: DrainHandle,
     generation: u64,
     request_id: u64,
 };
@@ -203,7 +203,7 @@ const Hydration = struct {
     id: u64,
     /// Relay operations serialize by session-origin scope; direct work leaves null.
     relay_scope: ?*RelayScope = null,
-    origin: *DrainHandle,
+    origin: DrainHandle,
     window: *Window,
     pane: ?*Pane,
     request_id: u64,
@@ -238,7 +238,7 @@ const Hydration = struct {
 const QueuedPanelOperation = struct {
     allocator: std.mem.Allocator,
     scope: *RelayScope,
-    origin: *DrainHandle,
+    origin: DrainHandle,
     window: *Window,
     pane: ?*Pane,
     request_id: u64,
@@ -252,7 +252,7 @@ const QueuedPanelOperation = struct {
 };
 
 const CacheJob = struct {
-    drain: *DrainHandle,
+    drain: DrainHandle,
     pending_id: u64,
     asset_index: usize,
     root: []u8,
@@ -283,7 +283,7 @@ const CacheJob = struct {
 };
 
 const LocalReadJob = struct {
-    drain: *DrainHandle,
+    drain: DrainHandle,
     pending_id: u64,
     asset_index: usize,
     path: []u8,
@@ -302,7 +302,7 @@ const LocalReadJob = struct {
 };
 
 const CacheInitJob = struct {
-    drain: *DrainHandle,
+    drain: DrainHandle,
     cache: ?*assets.Cache = null,
     failure: ?[]const u8 = null,
     ready: std.atomic.Value(bool) = .init(false),
@@ -323,7 +323,7 @@ const PanelTabJob = struct {
     window: *Window,
     pane: ?*Pane,
     scope: *RelayScope,
-    origin: *DrainHandle,
+    origin: DrainHandle,
     generation: u64,
     request_id: u64,
     deadline_ms: i64,
@@ -380,7 +380,7 @@ const PanelOpenSessionJob = struct {
     pane: ?*Pane,
     scope: *RelayScope,
     token: *OpenSessionToken,
-    origin: *DrainHandle,
+    origin: DrainHandle,
     generation: u64,
     deadline_ms: i64,
     target_session: []u8,
@@ -447,10 +447,19 @@ fn register(allocator: std.mem.Allocator, entry: *Entry) !void {
     try panels.append(allocator, entry);
 }
 
+fn takeEntry(index: usize) *Entry {
+    const entry = panels.orderedRemove(index);
+    if (panels.items.len == 0) {
+        panels.deinit(entry.allocator);
+        panels = .empty;
+    }
+    return entry;
+}
+
 fn unregister(entry: *Entry) void {
     for (panels.items, 0..) |e, i| {
         if (e == entry) {
-            _ = panels.orderedRemove(i);
+            _ = takeEntry(i);
             return;
         }
     }
@@ -634,10 +643,10 @@ fn wireSession(session: ?[]const u8) []const u8 {
     return session orelse NO_SESSION_WIRE;
 }
 
-fn assetOriginUsable(origin: ?*DrainHandle) bool {
+fn assetOriginUsable(origin: ?DrainHandle) bool {
     const drain = origin orelse return false;
-    if (!drain.alive.load(.acquire) or !drain.panel_assets_live.load(.acquire)) return false;
-    return drain.terminal != null;
+    const term = drain.resolve() orelse return false;
+    return term.panel_assets_live;
 }
 
 // ─── dispatch ───────────────────────────────────────────────────
@@ -976,7 +985,7 @@ fn planHydrationFlags(
 /// then frees an empty resolver.
 fn startHydrationOperation(
     window: *Window,
-    origin: *DrainHandle,
+    origin: DrainHandle,
     pane: ?*Pane,
     relay_scope: ?*RelayScope,
     direct_panel_id: u32,
@@ -1039,7 +1048,7 @@ fn startHydrationOperation(
 /// placeholder, so it is logged like a failed asset.
 fn hydrateDirectLocalImages(
     self: *Window,
-    origin: *DrainHandle,
+    origin: DrainHandle,
     entry: *Entry,
     document: []const u8,
     changed_paths: ?*const assets.Paths,
@@ -1050,7 +1059,7 @@ fn hydrateDirectLocalImages(
 
 fn prepareDirectLocalImages(
     self: *Window,
-    origin: *DrainHandle,
+    origin: DrainHandle,
     entry: *Entry,
     document: []const u8,
     changed_paths: ?*const assets.Paths,
@@ -1154,8 +1163,7 @@ fn startNextQueuedPanelOperation(scope: *RelayScope) void {
         const i = index orelse return;
         const queued = queued_panel_operations.orderedRemove(i);
         const origin = queued.origin;
-        const terminal = if (origin.alive.load(.acquire)) origin.terminal else null;
-        const term = terminal orelse {
+        const term = origin.resolve() orelse {
             queued.deinit();
             continue;
         };
@@ -1251,8 +1259,7 @@ fn pumpHydrations() void {
             pending_index += 1;
             continue;
         }
-        const terminal = if (pending.origin.alive.load(.acquire)) pending.origin.terminal else null;
-        const term = terminal orelse {
+        const term = pending.origin.resolve() orelse {
             pending_index += 1;
             continue;
         };
@@ -1313,7 +1320,7 @@ fn onHydrationRead(
     result: Terminal.RemoteFileResult,
 ) void {
     const asset: *HydrationAsset = @ptrCast(@alignCast(ctx.?));
-    if (asset.state != .reading or asset.read_token != token or asset.pending.origin.terminal != terminal) {
+    if (asset.state != .reading or asset.read_token != token or asset.pending.origin.resolve() != terminal) {
         if (result == .success) terminal.allocator.free(result.success.bytes);
         return;
     }
@@ -1446,7 +1453,7 @@ fn localReadJobDone(user: ?*anyopaque) callconv(.c) c.gboolean {
             const asset = &pending.assets[job.asset_index];
             if (asset.state == .reading and pending.read_source == .local) {
                 asset.read_limit = 0;
-                if (!job.drain.alive.load(.acquire) or job.drain.terminal == null) {
+                if (job.drain.resolve() == null) {
                     failHydrationAsset(asset, "panel origin closed during local asset hydration");
                 } else if (job.bytes) |bytes| {
                     if (pending.total_bytes +| bytes.len > assets.MAX_OPERATION_BYTES) {
@@ -1475,7 +1482,7 @@ fn startWaitingCacheJobs() void {
     const cache = panel_asset_cache orelse {
         if (cache_init_active) return;
         for (hydrations.items) |pending| {
-            if (!pending.origin.alive.load(.acquire) or pending.origin.terminal == null) continue;
+            if (pending.origin.resolve() == null) continue;
             for (pending.assets) |asset| if (asset.state == .cache_wait) {
                 startCacheInit(pending.origin) catch {
                     failCacheWaitingAssets("could not start the panel asset cache worker");
@@ -1536,7 +1543,7 @@ fn startWaitingCacheJobs() void {
     }
 }
 
-fn startCacheInit(drain: *DrainHandle) !void {
+fn startCacheInit(drain: DrainHandle) !void {
     const allocator = std.heap.c_allocator;
     const job = try allocator.create(CacheInitJob);
     job.* = .{
@@ -1587,7 +1594,7 @@ fn cacheInitJobDone(user: ?*anyopaque) callconv(.c) c.gboolean {
     const job = cast.userData(CacheInitJob, user);
     if (!job.ready.load(.acquire)) return 1;
     cache_init_active = false;
-    const origin_live = job.drain.alive.load(.acquire) and job.drain.terminal != null;
+    const origin_live = job.drain.resolve() != null;
     if (origin_live and panel_asset_cache == null) {
         if (job.cache) |cache| {
             panel_asset_cache = cache;
@@ -1684,7 +1691,7 @@ fn cacheJobDone(user: ?*anyopaque) callconv(.c) c.gboolean {
         if (job.asset_index < operation.assets.len) {
             const asset = &operation.assets[job.asset_index];
             if (asset.state == .caching) {
-                if (!job.drain.alive.load(.acquire) or job.drain.terminal == null) {
+                if (job.drain.resolve() == null) {
                     failHydrationAsset(asset, "panel origin closed during asset hydration");
                 } else if (job.stored) |*stored| {
                     if (job.prepared == null) {
@@ -1796,8 +1803,7 @@ fn completeHydration(pending: *Hydration) void {
         }
     }
 
-    const terminal = if (pending.origin.alive.load(.acquire)) pending.origin.terminal else null;
-    const term = terminal orelse return;
+    const term = pending.origin.resolve() orelse return;
     if (pending.resolver.cache == null) pending.resolver.cache = panel_asset_cache;
     for (pending.assets) |asset| {
         if (asset.state == .success and asset.cache_path != null and asset.hash != null) {
@@ -1890,7 +1896,7 @@ fn unlinkHydration(pending: *Hydration) bool {
 }
 
 fn cancelHydration(pending: *Hydration) void {
-    if (pending.origin.terminal) |terminal| {
+    if (pending.origin.resolve()) |terminal| {
         for (pending.assets) |asset| if (asset.state == .reading and asset.read_token != 0)
             terminal.cancelRemoteFileRead(asset.read_token);
     }
@@ -1908,17 +1914,18 @@ fn hydrationTick(_: ?*anyopaque) callconv(.c) c.gboolean {
     var i: usize = 0;
     while (i < hydrations.items.len) {
         const pending = hydrations.items[i];
-        const terminal_live = pending.origin.alive.load(.acquire) and pending.origin.terminal != null;
-        const work_live = terminal_live and (pending.direct_panel_id != 0 or
-            (pending.origin.terminal.?.remote != null and pending.origin.terminal.?.remote.?.canSend()));
-        if (!work_live) {
+        const terminal = pending.origin.resolve() orelse {
+            cancelHydration(pending);
+            continue;
+        };
+        if (pending.direct_panel_id == 0 and (terminal.remote == null or !terminal.remote.?.canSend())) {
             cancelHydration(pending);
             continue;
         }
         if (now >= pending.deadline_ms) {
             for (pending.assets) |*asset| {
                 if (asset.state == .reading and asset.read_token != 0)
-                    pending.origin.terminal.?.cancelRemoteFileRead(asset.read_token);
+                    terminal.cancelRemoteFileRead(asset.read_token);
                 if (!isTerminalAssetState(asset.state))
                     failHydrationAsset(asset, "panel asset hydration deadline exceeded");
             }
@@ -2119,8 +2126,7 @@ fn pruneOpenSessionReplies(scope: *RelayScope) void {
 }
 
 fn openSessionWaiterTerminal(scope: *RelayScope, waiter: OpenSessionWaiter) ?*Terminal {
-    if (!waiter.drain.alive.load(.acquire)) return null;
-    const terminal = waiter.drain.terminal orelse return null;
+    const terminal = waiter.drain.resolve() orelse return null;
     const remote = terminal.remote orelse return null;
     if (!remote.canSend() or remote.panel_generation != waiter.generation) return null;
     const scope_ctx = terminal.panel_scope_ctx orelse return null;
@@ -2341,8 +2347,7 @@ const PanelOpenSessionSource = struct {
 fn panelOpenSessionCommitSource(job: *const PanelOpenSessionJob) ?PanelOpenSessionSource {
     if (job.cancel.isStopped()) return null;
     for (job.scope.viewers.items) |viewer| {
-        if (!viewer.drain.alive.load(.acquire)) continue;
-        const terminal = viewer.drain.terminal orelse continue;
+        const terminal = viewer.drain.resolve() orelse continue;
         const remote = terminal.remote orelse continue;
         if (!remote.canSend()) continue;
         const scope_ctx = terminal.panel_scope_ctx orelse continue;
@@ -2630,8 +2635,8 @@ fn panelTabDone(user: ?*anyopaque) callconv(.c) c.gboolean {
 }
 
 fn panelTabCommitTerminal(job: *const PanelTabJob) ?*Terminal {
-    if (job.cancel.isStopped() or !job.origin.alive.load(.acquire)) return null;
-    const terminal = job.origin.terminal orelse return null;
+    if (job.cancel.isStopped()) return null;
+    const terminal = job.origin.resolve() orelse return null;
     const remote = terminal.remote orelse return null;
     if (!remote.canSend() or remote.panel_generation != job.generation) return null;
     return terminal;
@@ -2980,7 +2985,7 @@ fn panelPatch(
     var diag = Doc.Diag{};
     var direct_changed_paths: ?assets.Paths = null;
     var direct_resolver: ?assets.Resolver = null;
-    var direct_origin: ?*DrainHandle = null;
+    var direct_origin: ?DrainHandle = null;
     var direct_origin_live = false;
     defer if (direct_changed_paths) |*paths| paths.deinit();
     defer if (direct_resolver) |*prepared| prepared.deinit();
@@ -3285,7 +3290,7 @@ fn cancelEntryWork(entry: *Entry) void {
 }
 
 const DeferredPanelTabClose = struct {
-    drain: *DrainHandle,
+    drain: DrainHandle,
     pane: *Pane,
 };
 
@@ -3300,8 +3305,7 @@ fn detachPanelAndScheduleTabClose(pane: *Pane) void {
 fn closeDetachedPanelTab(user: ?*anyopaque) callconv(.c) c.gboolean {
     const pending = cast.userData(DeferredPanelTabClose, user);
     defer std.heap.c_allocator.destroy(pending);
-    if (!pending.drain.alive.load(.acquire)) return 0;
-    const terminal = pending.drain.terminal orelse return 0;
+    const terminal = pending.drain.resolve() orelse return 0;
     const pane = pending.pane;
     if (pane.terminal != terminal) return 0;
     const owner_ctx = pane.sinks.ctx orelse return 0;
@@ -3395,7 +3399,7 @@ pub fn closeOrigin(terminal: *Terminal) void {
 
 fn takeOriginEntry(scope: *RelayScope) ?*Entry {
     for (panels.items, 0..) |entry, i| {
-        if (relayScope(entry.scope) == scope) return panels.orderedRemove(i);
+        if (relayScope(entry.scope) == scope) return takeEntry(i);
     }
     return null;
 }
@@ -3506,9 +3510,9 @@ fn survivingScopePane(entry: *const Entry, closing: *const Pane) ?*Pane {
     const scope = relayScope(entry.scope) orelse return null;
     for (scope.viewers.items) |viewer| {
         const pane = viewer.pane orelse continue;
-        if (pane == closing or !pane.canAdoptPanelFace()) continue;
-        if (!viewer.drain.alive.load(.acquire) or viewer.drain.terminal == null) continue;
-        const scope_ctx = pane.terminal.panel_scope_ctx orelse continue;
+        const terminal = viewer.drain.resolve() orelse continue;
+        if (pane == closing or pane.terminal != terminal or !pane.canAdoptPanelFace()) continue;
+        const scope_ctx = terminal.panel_scope_ctx orelse continue;
         const pane_scope: *RelayScope = @ptrCast(@alignCast(scope_ctx));
         if (pane_scope == scope) return pane;
     }
@@ -3770,20 +3774,18 @@ test "same-process duplicate attachments share panels through reconnect until la
         .origin_id = @constCast(origin_id),
         .predictor = undefined,
     };
-    var drain_a = DrainHandle{};
-    var drain_b = DrainHandle{};
     var term_a: Terminal = undefined;
     term_a.allocator = a;
     term_a.remote = &remote_a;
-    term_a.drain = &drain_a;
+    const drain_a = try DrainHandle.registerTest(&term_a);
+    defer drain_a.retire();
     term_a.panel_scope_ctx = null;
     var term_b: Terminal = undefined;
     term_b.allocator = a;
     term_b.remote = &remote_b;
-    term_b.drain = &drain_b;
+    const drain_b = try DrainHandle.registerTest(&term_b);
+    defer drain_b.retire();
     term_b.panel_scope_ctx = null;
-    drain_a.terminal = &term_a;
-    drain_b.terminal = &term_b;
 
     var pane_a: Pane = undefined;
     var pane_b: Pane = undefined;
@@ -3853,23 +3855,22 @@ test "AppSession adoption rebinds hydration queue and panel-tab ownership" {
     var destination: Window = undefined;
     var pane: Pane = undefined;
     pane.sinks.ctx = @ptrCast(&destination);
-    var drain = DrainHandle{};
     var terminal: Terminal = undefined;
-    terminal.drain = &drain;
-    drain.terminal = &terminal;
+    const drain = try DrainHandle.registerTest(&terminal);
+    defer drain.retire();
 
     var hydration: Hydration = undefined;
-    hydration.origin = &drain;
+    hydration.origin = drain;
     hydration.window = &source;
     hydration.pane = null;
     var scope: RelayScope = undefined;
     var queued: QueuedPanelOperation = undefined;
-    queued.origin = &drain;
+    queued.origin = drain;
     queued.scope = &scope;
     queued.window = &source;
     queued.pane = null;
     var tab_job: PanelTabJob = undefined;
-    tab_job.origin = &drain;
+    tab_job.origin = drain;
     tab_job.scope = &scope;
     tab_job.window = &source;
     tab_job.pane = null;
@@ -3925,16 +3926,15 @@ test "closing a direct panel removes hydration before late worker handback" {
         hydrations.deinit(a);
         hydrations = .empty;
     }
-    var drain = DrainHandle{};
     var terminal: Terminal = undefined;
-    terminal.drain = &drain;
+    const drain = try DrainHandle.registerTest(&terminal);
+    defer drain.retire();
     terminal.remote = null;
-    drain.terminal = &terminal;
     const pending = try a.create(Hydration);
     pending.* = .{
         .allocator = a,
         .id = 0x55aa,
-        .origin = &drain,
+        .origin = drain,
         .window = undefined,
         .pane = null,
         .request_id = 0,
@@ -3962,7 +3962,7 @@ test "closing a direct panel removes hydration before late worker handback" {
     const ca = std.heap.c_allocator;
     const late = try ca.create(CacheJob);
     late.* = .{
-        .drain = &drain,
+        .drain = drain,
         .pending_id = 0x55aa,
         .asset_index = 0,
         .root = try ca.dupe(u8, "/tmp/sketerm-panel-late-direct"),
@@ -3984,7 +3984,6 @@ test "scope extraction cannot spin while tab closure is deferred" {
         panels.deinit(a);
         panels = .empty;
     }
-    var drain = DrainHandle{};
     var scope = RelayScope{
         .origin_id = "11000000000000000000000000000001".*,
     };
@@ -4018,9 +4017,11 @@ test "scope extraction cannot spin while tab closure is deferred" {
 
     // A queued tab close whose terminal died before the idle handback must not
     // dereference the stale Pane pointer.
-    drain.alive.store(false, .release);
+    var terminal: Terminal = undefined;
+    const drain = try DrainHandle.registerTest(&terminal);
+    drain.retire();
     const pending = try std.heap.c_allocator.create(DeferredPanelTabClose);
-    pending.* = .{ .drain = &drain, .pane = undefined };
+    pending.* = .{ .drain = drain, .pane = undefined };
     try std.testing.expectEqual(@as(c.gboolean, 0), closeDetachedPanelTab(@ptrCast(pending)));
 }
 
@@ -4070,10 +4071,11 @@ test "panel cache decode runs off-caller and teardown discards its prepared resu
 
     const rgba = std.mem.asBytes(&@as([8 * 8][4]u8, @splat(.{ 0x20, 0x80, 0xff, 0xff })));
     const encoded = try @import("../util/png.zig").encodeRgba(a, rgba, 8, 8);
-    var drain = DrainHandle{};
+    var terminal: Terminal = undefined;
+    const drain = try DrainHandle.registerTest(&terminal);
     const job = try a.create(CacheJob);
     job.* = .{
-        .drain = &drain,
+        .drain = drain,
         .pending_id = std.math.maxInt(u64),
         .asset_index = 0,
         .root = try a.dupe(u8, root),
@@ -4095,7 +4097,7 @@ test "panel cache decode runs off-caller and teardown discards its prepared resu
     // The worker is deliberately inside decode preparation, yet the caller is
     // free to retire the DrainHandle rather than blocking like the old GTK path.
     try std.testing.expect(!done.load(.acquire));
-    drain.alive.store(false, .release);
+    drain.retire();
     thread.join();
     try std.testing.expect(job.ready.load(.acquire));
     try std.testing.expect(job.prepared != null);
@@ -4154,14 +4156,14 @@ test "hydration completion unlinks before reentrant reply backpressure cancellat
     defer pool.deinit();
     const screen = try Screen.init(a, &pool, 2, 2);
     defer screen.deinit();
-    var drain = DrainHandle{};
     var scope = RelayScope{
         .origin_id = "10000000000000000000000000000001".*,
     };
     var term: Terminal = undefined;
     term.allocator = a;
     term.remote = &remote;
-    term.drain = &drain;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
     term.screen = screen;
     term.on_render_request = null;
     term.on_connection_state = null;
@@ -4175,8 +4177,6 @@ test "hydration completion unlinks before reentrant reply backpressure cancellat
     };
     Cancel.calls = 0;
     term.on_panel_work_cancel = Cancel.run;
-    drain.alive.store(true, .release);
-    drain.terminal = &term;
 
     var window: Window = undefined;
     const pending = try a.create(Hydration);
@@ -4185,7 +4185,7 @@ test "hydration completion unlinks before reentrant reply backpressure cancellat
         .allocator = a,
         .id = 991,
         .relay_scope = &scope,
-        .origin = &drain,
+        .origin = drain,
         .window = &window,
         .pane = null,
         .request_id = 77,
@@ -4233,20 +4233,18 @@ test "transport loss preserves direct local hydration and cancels relay work" {
         .panel_generation = 9,
         .predictor = undefined,
     };
-    var drain = DrainHandle{};
     var scope = RelayScope{
         .origin_id = "11000000000000000000000000000001".*,
     };
     var term: Terminal = undefined;
     term.remote = &remote;
-    term.drain = &drain;
+    const drain = try DrainHandle.registerTest(&term);
+    defer drain.retire();
     term.panel_scope_ctx = @ptrCast(&scope);
-    drain.alive.store(true, .release);
-    drain.terminal = &term;
 
     var job: PanelTabJob = undefined;
     job.scope = &scope;
-    job.origin = &drain;
+    job.origin = drain;
     job.generation = remote.panel_generation;
     job.cancel = .{};
     try panel_tab_jobs.append(a, &job);
@@ -4254,7 +4252,7 @@ test "transport loss preserves direct local hydration and cancels relay work" {
     queued.* = .{
         .allocator = a,
         .scope = &scope,
-        .origin = &drain,
+        .origin = drain,
         .window = undefined,
         .pane = null,
         .request_id = 2,
@@ -4266,7 +4264,7 @@ test "transport loss preserves direct local hydration and cancels relay work" {
     direct.* = .{
         .allocator = a,
         .id = 44,
-        .origin = &drain,
+        .origin = drain,
         .window = undefined,
         .pane = null,
         .request_id = 0,
@@ -4284,7 +4282,7 @@ test "transport loss preserves direct local hydration and cancels relay work" {
     remote.panel_generation += 1;
     remote.connected = false;
     cancelPanelWork(&term);
-    try std.testing.expect(assetOriginUsable(&drain));
+    try std.testing.expect(assetOriginUsable(drain));
     remote.connected = true;
     try std.testing.expect(job.cancel.isStopped());
     try std.testing.expectEqual(@as(usize, 0), queued_panel_operations.items.len);
@@ -4293,8 +4291,8 @@ test "transport loss preserves direct local hydration and cancels relay work" {
     removePanelTabJob(&job);
     cancelTerminalPanelWork(&term, true);
     try std.testing.expectEqual(@as(usize, 0), hydrations.items.len);
-    drain.panel_assets_live.store(false, .release);
-    try std.testing.expect(!assetOriginUsable(&drain));
+    term.panel_assets_live = false;
+    try std.testing.expect(!assetOriginUsable(drain));
 }
 
 test "teardown fences and interrupts asynchronous panel tab setup" {
@@ -4623,13 +4621,11 @@ test "local panel reads enforce deadline byte and dimension bounds off GTK" {
 
 test "cache initialization worker handback discards results after origin teardown" {
     const allocator = std.heap.c_allocator;
-    var drain = DrainHandle{};
-    drain.alive.store(true, .release);
     var terminal: Terminal = undefined;
-    drain.terminal = &terminal;
+    const drain = try DrainHandle.registerTest(&terminal);
     const job = try allocator.create(CacheInitJob);
     job.* = .{
-        .drain = &drain,
+        .drain = drain,
         .test_delay_ms = 120,
     };
     const Init = struct {
@@ -4647,8 +4643,7 @@ test "cache initialization worker handback discards results after origin teardow
     const thread = try std.Thread.spawn(.{}, Runner.run, .{ job, &done });
     _ = c.usleep(20_000);
     try std.testing.expect(!done.load(.acquire));
-    drain.alive.store(false, .release);
-    drain.terminal = null;
+    drain.retire();
     thread.join();
     try std.testing.expect(job.cache != null);
 

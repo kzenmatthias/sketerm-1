@@ -56,6 +56,8 @@ pub const Slot = struct {
     discard_pending: bool = false,
     /// The buffer went clean mid-write.
     clear_pending: bool = false,
+    /// The save changed the disk baseline while this snapshot was out.
+    outdated: bool = false,
     /// Read by the worker after its rename: the snapshot it wrote is no
     /// longer wanted, so it unlinks it itself.
     abandon: std.atomic.Value(bool) = .init(false),
@@ -103,7 +105,8 @@ fn writeIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
         slot.handle.clear();
         return 0;
     }
-    if (job.ok) slot.handle.noteWritten(job.state);
+    if (job.ok and !slot.outdated) slot.handle.noteWritten(job.state);
+    slot.outdated = false;
     return 0;
 }
 
@@ -184,6 +187,7 @@ pub fn tick(view: *EditorView, tab: *ETab) bool {
         return true;
     };
     job.* = .{ .slot = slot, .snap = snap, .state = state };
+    slot.outdated = false;
     slot.in_flight = true;
     const thread = std.Thread.spawn(.{}, writeThread, .{job}) catch {
         slot.in_flight = false;
@@ -192,6 +196,16 @@ pub fn tick(view: *EditorView, tab: *ETab) bool {
     };
     thread.detach();
     return true;
+}
+
+/// A racing edit may already be journaled against the previous path or disk baseline.
+pub fn onSaved(view: *EditorView, tab: *ETab) void {
+    if (!tab.isDirty()) return onClean(view, tab);
+    if (tab.journal) |slot| {
+        slot.handle.written_state = null;
+        slot.outdated = slot.in_flight;
+    }
+    arm(view);
 }
 
 /// The buffer is clean (saved, reloaded, undone back to the saved text):
@@ -368,8 +382,6 @@ pub fn recoverAll(view: *EditorView) void {
     for (entries) |e| {
         if (recoverOne(view, e)) {
             opened += 1;
-            // Its content now lives in a tab with its own fresh slot.
-            journal.remove(view.allocator, e.key) catch {};
         }
         // A record we FAILED to open stays on disk: the failure may be a
         // transient one (fd exhaustion, a permission blip) and deleting
@@ -391,28 +403,21 @@ pub fn recoverAll(view: *EditorView) void {
 /// line-ending style, still DIRTY, and the disk identity it was taken
 /// against as the buffer's baseline.
 fn recoverOne(view: *EditorView, entry: journal.Entry) bool {
+    const slot = std.heap.c_allocator.create(Slot) catch return false;
+    var adopted = false;
+    defer if (!adopted) slot.destroy();
+    slot.* = .{ .handle = journal.reclaim(view.allocator, entry.key) catch return false };
+    defer if (!adopted) slot.handle.release();
     var rec = journal.read(view.allocator, entry.key) catch return false;
     defer rec.deinit(view.allocator);
 
-    // Restore-vs-recover: the layout decides WHICH files are open, the
-    // journal decides their CONTENT. A tab already holding this spec is
-    // ADOPTED (its in-flight load orphaned) rather than duplicated, so
-    // the two can never produce two tabs for one file whichever order
-    // they run in — and the unsaved bytes win over the on-disk copy.
-    const existing = if (rec.header.spec.len > 0) view.tabForSpec(rec.header.spec) else null;
-    const tab = existing orelse view.newTab(null) orelse return false;
-    if (existing != null and tab.io_gen != 0) {
-        // The load it was waiting for will never be delivered to it now.
-        tab.io_gen = 0;
-        tab.loading = false;
-        view.failDeferredEdits(tab.id, "the document was replaced by a recovered buffer");
-    }
-    if (existing == null and rec.header.spec.len > 0) {
-        if (view.allocator.dupe(u8, rec.header.spec)) |s| {
-            if (tab.spec) |old| view.allocator.free(old);
-            tab.spec = s;
-        } else |_| {}
-    }
+    // A layout placeholder can be adopted. A live edit, a save or a second
+    // snapshot for the same path must survive separately as well.
+    const spec = rec.header.spec;
+    const existing = if (spec.len > 0) view.tabForSpec(spec) else null;
+    const separate = if (existing) |t| needsSeparateBuffer(t.isDirty(), t.loading, t.io_gen) else false;
+    const owned = if (existing == null and spec.len > 0) view.allocator.dupe(u8, spec) catch return false else null;
+    defer if (!adopted) if (owned) |s| view.allocator.free(s);
     // The snapshot is in-memory text and the header already carries its
     // style: sniffing it again would classify an LF buffer that holds
     // pasted CRLF lines as CRLF and strip every one of those CRs out of
@@ -424,22 +429,39 @@ fn recoverOne(view: *EditorView, entry: journal.Entry) bool {
     ) catch return false;
     new_doc.encoding = rec.header.textEncoding();
     new_doc.markUnsaved();
+    const target = if (separate) null else existing;
+    const tab = target orelse view.newTab(null) orelse {
+        new_doc.deinit();
+        return false;
+    };
+    if (owned) |s| tab.spec = s;
+    if (tab.loading) {
+        tab.io_gen = 0;
+        tab.loading = false;
+        tab.keep_active = false;
+        view.failDeferredEdits(tab.id, "the document was replaced by a recovered buffer");
+    }
+    release(tab);
+    tab.journal = slot;
+    tab.journal_off = false;
+    adopted = true;
     view.replaceDocument(tab, new_doc);
     if (view.lsp) |m| m.onDocumentReplaced(tab) else view.attachLsp(tab);
     tab.layout.invalidateAll();
     tab.rows_lines = 0;
     tab.anchor = .{};
     view.applyWrapWidth(tab);
-    tab.disk = rec.header.baseline();
+    tab.disk_epoch += 1;
+    tab.disk = if (separate) .{} else rec.header.baseline();
     tab.seen = tab.disk;
     const caret = @min(@as(usize, @intCast(rec.header.cursor)), tab.doc.rope.len());
     tab.sels.keepPrimaryOnly();
     tab.sels.sels.items[0] = Selection.caret(caret);
     view.refresh(tab);
     view.ensureCaretVisible(tab);
-    // Immediately re-journal: a recovered buffer that is never touched
-    // must survive a SECOND crash.
-    _ = tick(view, tab);
+    // The existing snapshot is already durable. A detached copy needs
+    // a new header so its next recovery also opens as Untitled.
+    if (!separate) slot.handle.noteWritten(tab.doc.state());
     arm(view);
     return true;
 }
@@ -491,6 +513,17 @@ fn onDiscardResponse(user: ?*anyopaque, resp: []const u8) void {
 // ======================================================================
 // Tests
 // ======================================================================
+
+fn needsSeparateBuffer(dirty: bool, loading: bool, io_gen: u64) bool {
+    return dirty or (!loading and io_gen != 0);
+}
+
+test "editorjournal: layout loads yield to recovery but unsaved and saving tabs survive" {
+    try std.testing.expect(!needsSeparateBuffer(false, true, 1));
+    try std.testing.expect(needsSeparateBuffer(true, false, 0));
+    try std.testing.expect(needsSeparateBuffer(true, true, 2));
+    try std.testing.expect(needsSeparateBuffer(false, false, 3));
+}
 
 test "editorjournal: the offer names buffers and says roughly when" {
     const t = std.testing;

@@ -2147,6 +2147,7 @@ pub fn startHistoryJob(self: *BrowserView, hc: *HostConn, op_name: []const u8, p
         self.setStatusFmt("history operation retained: {s} lacks safe no-replace support", .{hc.label()});
         return self.restoreHistory(op, direction);
     }
+    self.pending_jobs.ensureUnusedCapacity(self.allocator, 1) catch return self.restoreHistory(op, direction);
     const req = self.nextReq();
     const pj = self.allocator.create(PendingJob) catch return self.restoreHistory(op, direction);
     pj.* = .{
@@ -2161,12 +2162,12 @@ pub fn startHistoryJob(self: *BrowserView, hc: *HostConn, op_name: []const u8, p
         .history_direction = direction,
     };
     pj.paths.set(path, to);
-    self.pending_jobs.append(self.allocator, pj) catch {
+    if (!self.sendOpOk(hc, .{ .req = req, .op = op_name, .path = path, .to = to, .pattern = pattern, .no_replace = no_replace })) {
         self.allocator.free(pj.label);
         self.allocator.destroy(pj);
         return self.restoreHistory(op, direction);
-    };
-    self.sendOp(hc, .{ .req = req, .op = op_name, .path = path, .to = to, .pattern = pattern, .no_replace = no_replace });
+    }
+    self.pending_jobs.appendAssumeCapacity(pj);
 }
 
 /// Job start with path+to+pattern (trash_restore shape).

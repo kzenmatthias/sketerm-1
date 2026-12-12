@@ -83,7 +83,7 @@ fn Reader(comptime cb: fn (ctx: ?*anyopaque, text: ?[]const u8) void) type {
 }
 
 fn readClipboard(clipboard_opt: ?*c.GdkClipboard, terminal: *Terminal) void {
-    _ = readFrom(terminal.allocator, clipboard_opt, onPasteRead, @ptrCast(terminal.drain));
+    _ = readFrom(terminal.allocator, clipboard_opt, onPasteRead, terminal.drain.userData());
 }
 
 pub fn pasteFromClipboard(widget: *c.GtkWidget, terminal: *Terminal) void {
@@ -94,14 +94,10 @@ pub fn pastePrimaryFromClipboard(widget: *c.GtkWidget, terminal: *Terminal) void
     readClipboard(clipboardFor(widget, .primary), terminal);
 }
 
-/// The terminal paste path's liveness fence: the DrainHandle outlives
-/// its Terminal, so a pane teardown between request and reply is
-/// detected here instead of dereferenced.
+/// Ignore replies delivered after the requesting terminal closed.
 fn onPasteRead(ctx: ?*anyopaque, text: ?[]const u8) void {
-    const drain: *DrainHandle = @ptrCast(@alignCast(ctx.?));
     const pasted = text orelse return;
-    if (!drain.alive.load(.acquire)) return;
-    const term = drain.terminal orelse return;
+    const term = DrainHandle.resolveUser(ctx) orelse return;
     pasteText(term, pasted);
 }
 

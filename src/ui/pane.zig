@@ -1703,7 +1703,7 @@ fn onClipboardEvent(ctx: ?*anyopaque, text: []const u8) void {
 /// instead of dereferenced.
 const ClipReadCtx = struct {
     allocator: std.mem.Allocator,
-    drain: *DrainHandle,
+    drain: DrainHandle,
     selection: u8,
 };
 
@@ -1729,8 +1729,7 @@ fn onClipboardGetEvent(ctx: ?*anyopaque, selection: u8) void {
 fn onClipReadDone(user: ?*anyopaque, text_opt: ?[]const u8) void {
     const rctx: *ClipReadCtx = @ptrCast(@alignCast(user.?));
     defer rctx.allocator.destroy(rctx);
-    if (!rctx.drain.alive.load(.acquire)) return;
-    const term = rctx.drain.terminal orelse return;
+    const term = rctx.drain.resolve() orelse return;
 
     var text: []const u8 = text_opt orelse "";
     // Bound the reply: the response flows through the PTY input

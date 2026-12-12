@@ -57,12 +57,52 @@ pub const RemoteLink = struct {
     /// lsp_open requests in flight.
     pending: std.ArrayList(Pending) = .empty,
     /// Tabs parked here until the connect worker hands the socket back.
-    waiting: std.ArrayList(u64) = .empty,
+    waiting: std.ArrayList(Pending) = .empty,
     /// When a dead link may be redialed, and the wait the NEXT failure
     /// will impose.
     backoff: Backoff = .{ .min_ms = BACKOFF_MIN_MS, .max_ms = BACKOFF_MAX_MS },
 
-    const Pending = struct { req: u32, tab_id: u64 };
+    const Pending = struct {
+        req: u32,
+        tab_id: u64,
+        epoch: u64,
+
+        fn matches(self: Pending, tab: *const ETab) bool {
+            return self.tab_id == tab.id and self.epoch == tab.lsp_epoch;
+        }
+
+        pub fn resolve(self: Pending) ?*ETab {
+            const mgr = registry.managerForTab(self.tab_id) orelse return null;
+            const tab = mgr.view.findTabById(self.tab_id) orelse return null;
+            return if (self.matches(tab)) tab else null;
+        }
+
+        pub fn dropUnboundSave(self: Pending) void {
+            const tab = self.resolve() orelse return;
+            const st = tab.lsp orelse return;
+            if (st.conn == null) st.clearPendingSave();
+        }
+    };
+
+    fn ownsHost(self: *const RemoteLink, tab: *const ETab) bool {
+        const loc = paths.parseSpec(tab.spec orelse return false);
+        return std.mem.eql(u8, self.host, loc.host orelse return false);
+    }
+
+    pub fn hasOpen(self: *const RemoteLink, tab: *const ETab) bool {
+        const entries = if (self.state == .connecting) self.waiting.items else self.pending.items;
+        for (entries) |p| if (p.matches(tab)) return true;
+        return false;
+    }
+
+    fn beginOpen(self: *RemoteLink, tab: *const ETab) ?u32 {
+        if (!self.ownsHost(tab)) return null;
+        if (self.hasOpen(tab)) return null;
+        const req = self.next_req;
+        self.next_req += 1;
+        self.pending.append(registry.alloc, .{ .req = req, .tab_id = tab.id, .epoch = tab.lsp_epoch }) catch return null;
+        return req;
+    }
 
     pub fn destroyLink(self: *RemoteLink) void {
         if (self.state != .dead) self.lessee.release();
@@ -151,6 +191,9 @@ pub const RemoteLink = struct {
     fn failed(self: *RemoteLink) void {
         self.state = .dead;
         _ = self.backoff.fail(clock.nowMs());
+        for (self.waiting.items) |p| p.dropUnboundSave();
+        for (self.pending.items) |p| p.dropUnboundSave();
+        self.pending.clearRetainingCapacity();
         self.waiting.clearRetainingCapacity();
     }
 
@@ -164,7 +207,6 @@ pub const RemoteLink = struct {
         // every lessee first); otherwise the shared connection stays up
         // for its other users.
         if (was_up or self.state == .connecting) self.lessee.release();
-        self.pending.clearRetainingCapacity();
         self.failed();
         for (registry.conns.items) |cn| {
             if (cn.remote) |*rm| {
@@ -224,10 +266,7 @@ pub const RemoteLink = struct {
     /// is the CLIENT's config; which of them is installed, and where the
     /// root markers resolve, only the remote host can say.
     pub fn sendOpen(self: *RemoteLink, conf: *const Config, tab: *ETab) void {
-        if (self.state != .up) return;
-        for (self.pending.items) |p| {
-            if (p.tab_id == tab.id) return;
-        }
+        if (self.state != .up or !self.ownsHost(tab)) return;
         const a = registry.alloc;
         const spec = tab.spec orelse return;
         const loc = paths.parseSpec(spec);
@@ -236,9 +275,7 @@ pub const RemoteLink = struct {
         const candidates = conf.lspServerCandidates(lang, a) catch return;
         defer a.free(candidates);
         if (candidates.len == 0) return;
-        const req = self.next_req;
-        self.next_req += 1;
-        self.pending.append(a, .{ .req = req, .tab_id = tab.id }) catch return;
+        const req = self.beginOpen(tab) orelse return;
         dbg("link {s}: lsp_open req={d} dir={s} ({d} candidates)", .{ self.host, req, servers.dirnameOf(loc.path), candidates.len });
         self.io().queueJson(.lsp_open, .{
             .req = req,
@@ -252,18 +289,16 @@ pub const RemoteLink = struct {
     }
 
     /// Park `tab` until the dial lands, once.
-    pub fn park(self: *RemoteLink, tab_id: u64) void {
-        for (self.waiting.items) |id| {
-            if (id == tab_id) return;
-        }
-        self.waiting.append(registry.alloc, tab_id) catch {};
+    pub fn park(self: *RemoteLink, tab: *const ETab) void {
+        if (self.hasOpen(tab)) return;
+        self.waiting.append(registry.alloc, .{ .req = 0, .tab_id = tab.id, .epoch = tab.lsp_epoch }) catch {};
     }
 
-    fn takePending(self: *RemoteLink, req: u32) ?u64 {
+    fn takePending(self: *RemoteLink, req: u32) ?Pending {
         for (self.pending.items, 0..) |p, i| {
             if (p.req == req) {
                 _ = self.pending.swapRemove(i);
-                return p.tab_id;
+                return p;
             }
         }
         return null;
@@ -298,24 +333,29 @@ pub const RemoteLink = struct {
         }) catch return;
         defer parsed.deinit();
         const rep = parsed.value;
-        const tab_id = self.takePending(rep.req) orelse {
+        const pending = self.takePending(rep.req) orelse {
             if (rep.ok) self.discardChannel(rep.chan);
             return;
         };
+        defer pending.dropUnboundSave();
         if (!rep.ok) {
             dbg("link {s}: no server for req {d} (remote host has none installed)", .{ self.host, rep.req });
             return;
         }
-        const mgr = registry.managerForTab(tab_id) orelse {
+        const mgr = registry.managerForTab(pending.tab_id) orelse {
             // Closed while the request was in flight; the channel's
             // server was spawned for nothing — take it down.
             self.discardChannel(rep.chan);
             return;
         };
-        const tab = mgr.view.findTabById(tab_id) orelse {
+        const tab = pending.resolve() orelse {
             self.discardChannel(rep.chan);
             return;
         };
+        if (!self.ownsHost(tab)) {
+            self.discardChannel(rep.chan);
+            return;
+        }
         dbg("link {s}: {s} root={s} chan={d}", .{ self.host, rep.name, rep.root, rep.chan });
         if (registry.findRemoteConn(self, rep.name, rep.root)) |existing| {
             // Two documents of one project raced their lsp_opens: keep
@@ -339,6 +379,62 @@ pub const RemoteLink = struct {
 // ======================================================================
 // Tests
 // ======================================================================
+
+test "editorlsp link: Save As admits the new open before the old reply and rejects obsolete channels" {
+    const t = std.testing;
+    const a = t.allocator;
+    const saved = registry.*;
+    defer registry.* = saved;
+    registry.* = .{ .alloc = a };
+    defer registry.managers.deinit(a);
+    defer registry.links.deinit(a);
+    defer registry.conns.deinit(a);
+    var view = @import("editorview.zig").EditorView{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    defer view.tabs.deinit(a);
+    var mgr = Manager{ .view = &view, .alloc = a };
+    registry.register(&mgr);
+    var tab: ETab = undefined;
+    tab.id = 12;
+    tab.lsp = null;
+    tab.lsp_epoch = 0;
+    tab.spec = @constCast("box:/old/a.zig");
+    tab.language = .init(a);
+    defer tab.language.deinit();
+    tab.language.lang = .zig;
+    tab.doc = @import("../editor/document.zig").Document.initEmpty(a);
+    defer tab.doc.deinit();
+    defer if (tab.lsp) |st| st.destroy();
+    try view.tabs.append(a, &tab);
+    // A dead link suppresses transport writes; the reply dispatcher and
+    // binding still run against the actual registry.
+    var link = RemoteLink{ .host = @constCast("box"), .state = .dead };
+    defer link.pending.deinit(a);
+    try registry.links.append(a, &link);
+    var dest = Conn{
+        .name = @constCast("test"),
+        .root = @constCast("/new"),
+        .root_uri = @constCast("file:///new"),
+        .remote = .{ .link = &link, .chan = 13 },
+        .sess = @import("../lsp/session.zig").Session.init(a, undefined),
+    };
+    defer dest.sess.deinit();
+    try registry.conns.append(a, &dest);
+    try t.expectEqual(@as(?u32, 1), link.beginOpen(&tab));
+    mgr.detachTab(&tab);
+    tab.spec = @constCast("box:/new/b.zig");
+    try t.expectEqual(@as(?u32, 2), link.beginOpen(&tab));
+    try t.expect(link.beginOpen(&tab) == null);
+    mgr.onSaved(&tab, "saved");
+    link.onLspReply("{\"req\":1,\"ok\":true,\"chan\":71,\"name\":\"test\",\"root\":\"/new\"}");
+    try t.expect(tab.lsp.?.conn == null);
+    try t.expectEqualStrings("saved", tab.lsp.?.pending_save.?);
+    link.onLspReply("{\"req\":2,\"ok\":true,\"chan\":72,\"name\":\"test\",\"root\":\"/new\"}");
+    try t.expectEqual(&dest, tab.lsp.?.conn.?);
+    try t.expectEqualStrings("file:///new/b.zig", tab.lsp.?.sync.uri);
+    try t.expect(!link.hasOpen(&tab));
+    tab.spec = @constCast("elsewhere:/new/b.zig");
+    try t.expect(link.beginOpen(&tab) == null);
+}
 
 test "editorlsp link: the redial wait doubles up to its ceiling" {
     const t = std.testing;
@@ -385,6 +481,7 @@ test "editorlsp link: a reply whose tab cannot bind retires the unreferenced rem
         registry.register(&mgr);
         var tab: ETab = undefined;
         tab.id = 37;
+        tab.lsp_epoch = 0;
         tab.spec = @constCast("box:/new.zig");
         tab.language = .init(t.allocator);
         defer tab.language.deinit();
@@ -408,7 +505,7 @@ test "editorlsp link: a reply whose tab cannot bind retires the unreferenced rem
         // a dead test link suppresses channel I/O during construction/removal.
         var link = RemoteLink{ .host = @constCast("box"), .state = .dead };
         defer link.pending.deinit(t.allocator);
-        try link.pending.append(t.allocator, .{ .req = 1, .tab_id = tab.id });
+        try t.expectEqual(@as(?u32, 1), link.beginOpen(&tab));
         var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
         if (fail_owned_uri) st.sync.alloc = failing.allocator() else mgr.alloc = failing.allocator();
         defer st.sync.alloc = t.allocator;

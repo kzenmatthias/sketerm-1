@@ -1486,6 +1486,10 @@ pub const Config = struct {
     /// always done; set it to make the window follow its focused pane.
     window_title_template: []const u8 = "",
 
+    // Clones carry the exact input revision, including comments and whitespace.
+    disk: DiskRevision = .untracked,
+    save_failed: bool = false,
+
     // Owned strings allocated from the parser arena. Not freed
     // individually — `arena.deinit()` reaps everything.
     arena: ?std.heap.ArenaAllocator = null,
@@ -1587,6 +1591,37 @@ pub const Config = struct {
         return loadWithOverride(allocator, null);
     }
 
+    pub const DiskRevision = union(enum) {
+        untracked,
+        failed,
+        missing,
+        content: u64,
+
+        pub fn of(bytes: []const u8) DiskRevision {
+            return .{ .content = std.hash.Wyhash.hash(0, bytes) };
+        }
+
+        fn check(self: DiskRevision, allocator: std.mem.Allocator, path: []const u8) !void {
+            switch (self) {
+                .untracked => return,
+                .failed => return error.ConfigNotLoaded,
+                .missing, .content => {},
+            }
+            const bytes = readfile.cappedAlloc(allocator, path, MAX_FILE_BYTES) catch |err| switch (err) {
+                error.OpenFailed => {
+                    if (!missingConfig(path)) return error.ConfigUnreadable;
+                    if (self != .missing) return error.ConfigChanged;
+                    return;
+                },
+                error.StreamTooLong => return error.ConfigChanged,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ConfigUnreadable,
+            };
+            defer allocator.free(bytes);
+            if (!std.meta.eql(self, of(bytes))) return error.ConfigChanged;
+        }
+    };
+
     /// Load with an optional explicit path that overrides the default
     /// XDG / ~/.config search. Used by --config <path>.
     pub fn loadWithOverride(allocator: std.mem.Allocator, override_path: ?[]const u8) Config {
@@ -1594,36 +1629,40 @@ pub const Config = struct {
             allocator.dupe(u8, p) catch null
         else
             resolveConfigPath(allocator) catch null;
+        var fallback = Config{ .disk = .failed };
         if (resolved) |path| {
             defer allocator.free(path);
             if (loadFromPath(allocator, path)) |cfg| {
                 return cfg;
             } else |err| switch (err) {
                 error.PathTooLong => warnConfig("config path too long: {s}", .{path}),
-                error.NotReadable => if (override_path != null) {
-                    warnConfig("--config path {s} not readable, using defaults", .{path});
+                error.NotReadable => {
+                    // Only a genuinely absent file permits first-run saves.
+                    if (missingConfig(path)) fallback.disk = .missing;
+                    if (override_path != null) warnConfig("--config path {s} not readable, using defaults", .{path});
                 },
                 // Already warned by loadFromPath, naming the file.
                 error.TooLarge => {},
                 error.OutOfMemory => warnConfig("out of memory reading {s}, using defaults", .{path}),
             }
         }
-        var cfg = Config{};
-        applyEnvOverrides(&cfg, allocator);
-        return cfg;
+        applyEnvOverrides(&fallback, allocator);
+        return fallback;
+    }
+
+    fn missingConfig(path: []const u8) bool {
+        const c = @import("c.zig").c;
+        var buf: [4096]u8 = undefined;
+        const z = @import("util/pathz.zig").pathZ(&buf, path) catch return false;
+        var st: c.struct_stat = undefined;
+        return c.lstat(z, &st) != 0 and std.c._errno().* == c.ENOENT;
     }
 
     pub const LoadError = error{ PathTooLong, NotReadable, TooLarge, OutOfMemory };
 
     /// Read and parse one config file, env overrides included.
     ///
-    /// Unlike `loadWithOverride` an unreadable file is an ERROR, not
-    /// "use defaults": a LIVE reload (the `reload_config` action, the
-    /// file watcher) that raced an editor's rename would otherwise
-    /// silently reset every setting the user has. A file over
-    /// `MAX_FILE_BYTES` is refused the same way rather than parsed in
-    /// part: a truncated file changes meaning silently, and `save`
-    /// could never have written one.
+    /// The watcher must ignore a temporary deletion during an editor save.
     pub fn loadFromPath(allocator: std.mem.Allocator, path: []const u8) LoadError!Config {
         const bytes = readfile.cappedAlloc(allocator, path, MAX_FILE_BYTES) catch |err| switch (err) {
             error.PathTooLong => return error.PathTooLong,
@@ -1636,6 +1675,7 @@ pub const Config = struct {
         };
         defer allocator.free(bytes);
         var cfg = try loadFromBytes(allocator, bytes);
+        cfg.disk = .of(bytes);
         applyEnvOverrides(&cfg, allocator);
         return cfg;
     }
@@ -1695,7 +1735,8 @@ pub const Config = struct {
         return self.platform_sections.items.len > 0;
     }
 
-    pub fn save(self: *const Config, allocator: std.mem.Allocator, path: []const u8) !void {
+    pub fn save(self: *Config, allocator: std.mem.Allocator, path: []const u8) !void {
+        if (self.disk == .failed) return error.ConfigNotLoaded;
         try makeParentDirs(path);
         if (self.hasPlatformSections()) {
             warnConfig(
@@ -1704,19 +1745,32 @@ pub const Config = struct {
             );
         }
 
+        var pending = PendingSave{ .cfg = self, .allocator = allocator, .path = path };
         try atomicwrite.writeSerialized(
             allocator,
             path,
             MAX_FILE_BYTES,
             0o600,
-            self,
-            serialiseForSave,
+            &pending,
+            PendingSave.serialise,
         );
+        // Never re-read after rename: another writer could already have won.
+        self.disk = pending.revision;
+        self.save_failed = false;
     }
 
-    fn serialiseForSave(self: *const Config, w: *std.Io.Writer) !void {
-        try self.serialise(w);
-    }
+    const PendingSave = struct {
+        cfg: *const Config,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        revision: DiskRevision = .untracked,
+
+        fn serialise(self: *PendingSave, w: *std.Io.Writer) !void {
+            try self.cfg.serialise(w);
+            self.revision = .of(w.buffered());
+            try self.cfg.disk.check(self.allocator, self.path);
+        }
+    };
 
     /// Emit every pane-level key of `s` that differs from `base`.
     /// Top-level (Default) settings diff against the schema defaults;
@@ -2187,10 +2241,7 @@ fn parseInto(cfg: *Config, body: []const u8) !void {
                 // they are correct.
                 if (std.meta.stringToEnum(Platform, name) == null)
                     warnConfigAt(lineno, "unknown platform '{s}' (keys checked, never applied)", .{name});
-                current_platform = findOrCreatePlatformSection(cfg, arena, name) catch {
-                    warnConfigAt(lineno, "out of memory creating platform section", .{});
-                    continue;
-                };
+                current_platform = try findOrCreatePlatformSection(cfg, arena, name);
                 current_platform_applies = Platform.matchesCurrent(name);
                 continue;
             }
@@ -2205,10 +2256,7 @@ fn parseInto(cfg: *Config, body: []const u8) !void {
                     current_profile_name = "default";
                     continue;
                 }
-                const prof = findOrCreateProfile(cfg, arena, name) catch {
-                    warnConfigAt(lineno, "out of memory creating profile", .{});
-                    continue;
-                };
+                const prof = try findOrCreateProfile(cfg, arena, name);
                 current_settings = &prof.settings;
                 current_profile_name = prof.name;
                 continue;
@@ -2219,10 +2267,7 @@ fn parseInto(cfg: *Config, body: []const u8) !void {
                     warnConfigAt(lineno, "empty lsp server name", .{});
                     continue;
                 }
-                current_lsp = findOrCreateLspServer(cfg, arena, name) catch {
-                    warnConfigAt(lineno, "out of memory creating lsp server", .{});
-                    continue;
-                };
+                current_lsp = try findOrCreateLspServer(cfg, arena, name);
                 continue;
             }
             if (std.mem.eql(u8, inside, "mcp")) {
@@ -2235,10 +2280,7 @@ fn parseInto(cfg: *Config, body: []const u8) !void {
                     warnConfigAt(lineno, "empty mcp profile name", .{});
                     continue;
                 }
-                current_mcp = findOrCreateMcpProfile(cfg, arena, name) catch {
-                    warnConfigAt(lineno, "out of memory creating mcp profile", .{});
-                    continue;
-                };
+                current_mcp = try findOrCreateMcpProfile(cfg, arena, name);
                 continue;
             }
             if (std.mem.startsWith(u8, inside, "domain.")) {
@@ -2247,10 +2289,7 @@ fn parseInto(cfg: *Config, body: []const u8) !void {
                     warnConfigAt(lineno, "empty domain name", .{});
                     continue;
                 }
-                current_domain = findOrCreateDomain(cfg, arena, name) catch {
-                    warnConfigAt(lineno, "out of memory creating domain", .{});
-                    continue;
-                };
+                current_domain = try findOrCreateDomain(cfg, arena, name);
                 continue;
             }
             warnConfigAt(lineno, "unknown section '{s}'", .{inside});
@@ -2265,48 +2304,46 @@ fn parseInto(cfg: *Config, body: []const u8) !void {
             },
         };
         if (current_platform) |sec| {
-            const stored: ?RawKv = blk: {
-                const k = arena.dupe(u8, key) catch break :blk null;
-                const v = arena.dupe(u8, value) catch break :blk null;
-                sec.lines.append(arena, .{ .key = k, .value = v }) catch break :blk null;
-                break :blk .{ .key = k, .value = v };
-            };
-            if (stored == null) {
-                warnConfigAt(lineno, "out of memory storing platform key '{s}'", .{key});
-                continue;
-            }
+            try sec.lines.append(arena, .{
+                .key = try arena.dupe(u8, key),
+                .value = try arena.dupe(u8, value),
+            });
             if (current_platform_applies) {
                 // Applied inline, in file order, into the top-level
                 // scope — a platform section is a conditional splice
                 // of the global scope, nothing more.
-                applyKvReporting(cfg, arena, key, value, lineno);
+                try applyKvReporting(cfg, arena, key, value, lineno);
             } else {
                 if (scratch == null) scratch = Config{ .arena = std.heap.ArenaAllocator.init(cfg.arena.?.child_allocator) };
-                applyKvReporting(&scratch.?, scratch.?.arena.?.allocator(), key, value, lineno);
+                try applyKvReporting(&scratch.?, scratch.?.arena.?.allocator(), key, value, lineno);
             }
             continue;
         }
         if (current_lsp) |srv| {
             applyLspKv(srv, arena, key, value) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 warnConfigAt(lineno, "lsp '{s}': bad value for '{s}' ({s})", .{ srv.name, key, @errorName(err) });
             };
         } else if (current_mcp) |prof| {
             applyMcpKv(prof, arena, key, value) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 warnConfigAt(lineno, "mcp '{s}': bad value for '{s}' ({s})", .{ prof.name, key, @errorName(err) });
             };
         } else if (current_domain) |dom| {
             applyDomainKv(dom, arena, key, value) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 warnConfigAt(lineno, "domain '{s}': bad value for '{s}' ({s})", .{ dom.name, key, @errorName(err) });
             };
         } else if (current_settings) |s| {
             const handled = applySettingsKv(s, arena, key, value) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 warnConfigAt(lineno, "profile '{s}': bad value for '{s}' ({s})", .{ current_profile_name, key, @errorName(err) });
                 continue;
             };
             if (!handled)
                 warnConfig("unknown profile key '{s}' (ignoring)", .{key});
         } else {
-            applyKvReporting(cfg, arena, key, value, lineno);
+            try applyKvReporting(cfg, arena, key, value, lineno);
         }
     }
 }
@@ -2317,8 +2354,9 @@ fn parseInto(cfg: *Config, body: []const u8) !void {
 /// top-level scope and by `[platform.<name>]` sections, so a line
 /// inside a platform section is reported exactly as it would be at
 /// top level.
-fn applyKvReporting(cfg: *Config, arena: std.mem.Allocator, key: []const u8, value: []const u8, lineno: usize) void {
+fn applyKvReporting(cfg: *Config, arena: std.mem.Allocator, key: []const u8, value: []const u8, lineno: usize) error{OutOfMemory}!void {
     applyKv(cfg, arena, key, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
         error.UnknownKey => warnConfig("unknown key '{s}' (ignoring)", .{key}),
         else => warnConfigAt(lineno, "bad value for '{s}' ({s})", .{ key, @errorName(err) }),
     };
@@ -2965,6 +3003,8 @@ const profile_defaults = ProfileSettings{};
 const config_non_keys = [_][]const u8{
     "settings",
     "arena",
+    "disk",
+    "save_failed",
     "profiles",
     "domains",
     "lsp_servers",
@@ -5576,6 +5616,118 @@ test "config: the prefs save path keeps platform sections and flattens this plat
     try std.testing.expect(std.mem.indexOf(u8, text, "font_size = 10") == null);
     const hdr_at = std.mem.indexOf(u8, text, "[platform.") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, text[0..hdr_at], "font_size = 20") != null);
+}
+
+test "config: allocation failure cannot turn a section into global settings" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var cfg = try Config.loadFromBytes(allocator,
+                \\font_size = 12
+                \\[profile.work]
+                \\font_size = 24
+                \\font_family = Work Mono
+                \\[domain.remote]
+                \\host = example.org
+                \\[lsp.foo]
+                \\command = foo
+                \\[mcp.local]
+                \\tools = all
+                \\[platform.linux]
+                \\word_chars = abc
+            );
+            defer cfg.deinit();
+            try std.testing.expectEqual(@as(u16, 12), cfg.settings.font_size);
+            try std.testing.expectEqual(@as(u16, 24), cfg.profileSettings("work").font_size);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("util/testalloc.zig").no_resize, Case.run, .{});
+}
+
+test "config: stale Preferences preserve same-size external edits and retain local changes" {
+    const t = std.testing;
+    var td = @import("util/pathz.zig").TempDir.make("prefs-conflict") orelse return error.SkipZigTest;
+    defer td.remove();
+    const path = try std.fmt.allocPrint(t.allocator, "{s}/config.conf", .{td.path()});
+    defer t.allocator.free(path);
+    try atomicwrite.writeFile(path, "font_size = 12\n# original\n", 0o600);
+    var window = try Config.loadFromPath(t.allocator, path);
+    defer window.deinit();
+    var dialog = try window.clone(t.allocator);
+    defer dialog.deinit();
+    const external = "font_size = 22\n# external\n";
+    try atomicwrite.writeFile(path, external, 0o600);
+    dialog.settings.font_size = 18;
+    var applied = try dialog.clone(t.allocator);
+    defer applied.deinit();
+    const result = applied.save(t.allocator, path);
+    const bytes = try readfile.cappedAlloc(t.allocator, path, MAX_FILE_BYTES);
+    defer t.allocator.free(bytes);
+    try t.expectEqualStrings(external, bytes);
+    try t.expectError(error.ConfigChanged, result);
+    try t.expectEqual(@as(u16, 18), applied.settings.font_size);
+    try t.expectError(error.ConfigChanged, applied.save(t.allocator, path));
+
+    var reloaded = try Config.loadFromPath(t.allocator, path);
+    defer reloaded.deinit();
+    reloaded.settings.font_size = 19;
+    try reloaded.save(t.allocator, path);
+    reloaded.settings.font_size = 20;
+    try reloaded.save(t.allocator, path);
+    try t.expectError(error.ConfigChanged, window.save(t.allocator, path));
+    var saved = try Config.loadFromPath(t.allocator, path);
+    defer saved.deinit();
+    try t.expectEqual(@as(u16, 20), saved.settings.font_size);
+}
+
+test "config: first save distinguishes missing, newly created, removed and unreadable destinations" {
+    const t = std.testing;
+    const c = @import("c.zig").c;
+    var td = @import("util/pathz.zig").TempDir.make("prefs-first") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/config.conf", .{td.path()}, 0);
+    var first = Config.loadWithOverride(t.allocator, path);
+    defer first.deinit();
+    var second = try first.clone(t.allocator);
+    defer second.deinit();
+    try first.save(t.allocator, path);
+    second.settings.font_size = 19;
+    try t.expectError(error.ConfigChanged, second.save(t.allocator, path));
+    try t.expect(c.unlink(path.ptr) == 0);
+    try t.expectError(error.ConfigChanged, first.save(t.allocator, path));
+    try t.expect(c.mkdir(path.ptr, 0o700) == 0);
+    try t.expectError(error.ConfigUnreadable, second.save(t.allocator, path));
+    try t.expect(c.rmdir(path.ptr) == 0);
+    try second.save(t.allocator, path);
+}
+
+test "config: fallback preferences cannot replace a file that failed to load" {
+    const t = std.testing;
+    const c = @import("c.zig").c;
+    var tmpl = "/tmp/sketerm-config-fallback-XXXXXX".*;
+    const dir = c.mkdtemp(&tmpl) orelse return error.SkipZigTest;
+    defer _ = c.rmdir(dir);
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/config.conf", .{std.mem.span(@as([*:0]u8, @ptrCast(dir)))}, 0);
+    defer _ = c.unlink(path.ptr);
+
+    var first = Config.loadWithOverride(t.allocator, path);
+    defer first.deinit();
+    first.settings.font_size = 23;
+    try first.save(t.allocator, path);
+
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    var fallback = Config.loadWithOverride(failing.allocator(), path);
+    defer fallback.deinit();
+    try t.expect(failing.has_induced_failure);
+    var prefs = try fallback.clone(t.allocator);
+    defer prefs.deinit();
+    prefs.settings.font_size = 15;
+    const result = prefs.save(t.allocator, path);
+    var disk = try Config.loadFromPath(t.allocator, path);
+    defer disk.deinit();
+    try t.expectEqual(@as(u16, 23), disk.settings.font_size);
+    try t.expectError(error.ConfigNotLoaded, result);
 }
 
 test "config: save accepts the load limit and preserves the old file on rejection" {

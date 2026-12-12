@@ -1862,6 +1862,9 @@ pub fn attachClientToSession(self: *Daemon, cl: *Client, s: *Session, spec: Atta
         s.name, @tagName(spec.kind), cl.proto, cl.video_codecs.len, cl.panel_only, cl.panel_rpc, cl.view_only, how,
     });
     if (!cl.panel_only) s.viewed = true;
+    // A held exit owes the same handshake before its final snapshot.
+    if (spec.identity_first and cl.panel_rpc > 0 and cl.kind == .gui and !cl.panel_only)
+        self.queueAttachIdentity(cl, s);
     if (s.exited) {
         // Its child exited before this attach landed (the spawner's attach
         // racing a short-lived command): the final screen, then the exit.
@@ -1881,8 +1884,6 @@ pub fn attachClientToSession(self: *Daemon, cl: *Client, s: *Session, spec: Atta
         self.broadcastPeerInfo(s);
         return;
     }
-    if (spec.identity_first and spec.panel_rpc > 0 and cl.kind == .gui)
-        self.queueAttachIdentity(cl, s);
     // A (re)attaching client has no prior video reference frames, so
     // force the next video tile on every live surface to be a
     // keyframe. No-op unless video is active (vstate is otherwise

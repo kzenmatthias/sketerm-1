@@ -17,6 +17,8 @@ const c = @import("../c.zig").c;
 const appdrive = @import("../ipc/appdrive.zig");
 const ctlsock = @import("ctlsock.zig");
 const rigwin = @import("rigwin.zig");
+const clock = @import("../util/clock.zig");
+const platform = @import("../util/platform.zig");
 
 const Info = struct {
     language: []const u8 = "",
@@ -346,15 +348,44 @@ fn paletteRun(ctx: *Ctx, label: []const u8) ?[]const u8 {
     // The chord a user presses, from the focused editor canvas.
     app.pressKey(null, "ctrl+shift+p") catch return "injecting ctrl+shift+p failed";
     if (!app.waitChangeSince(win_id, &ref, 15_000, 0.01, null)) return "ctrl+shift+p did not open the command palette";
-    return paletteQuery(ctx.allocator, app, null, win_id, label);
+    return paletteQuery(ctx.allocator, app, win_id, win_id, label, label);
+}
+
+/// A focus grab can precede mapping, when GTK still drops keystrokes.
+pub fn waitEntry(app: *appdrive.App, kind: []const u8, query: ?[]const u8, title: []const u8) bool {
+    const dir = c.getenv("XDG_RUNTIME_DIR") orelse return false;
+    var req_buf: [512]u8 = undefined;
+    var res_buf: [512]u8 = undefined;
+    const req = std.fmt.bufPrintSentinel(&req_buf, "{s}/{s}-request", .{ std.mem.span(dir), kind }, 0) catch return false;
+    const res = std.fmt.bufPrintSentinel(&res_buf, "{s}/{s}-result", .{ std.mem.span(dir), kind }, 0) catch return false;
+    const deadline = clock.nowMs() + 10_000;
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    while (clock.nowMs() < deadline) {
+        _ = c.unlink(res.ptr);
+        const request = c.fopen(req.ptr, "w") orelse return false;
+        _ = c.fclose(request);
+        while (c.access(res.ptr, c.F_OK) != 0 and clock.nowMs() < deadline) _ = app.pumpOnce(20);
+        const result = c.fopen(res.ptr, "r") orelse break;
+        n = c.fread(&buf, 1, buf.len, result);
+        _ = c.fclose(result);
+        var lines = std.mem.splitScalar(u8, buf[0..n], '\n');
+        const text = lines.next() orelse continue;
+        const selected = lines.next() orelse continue;
+        const command = std.mem.trimEnd(u8, selected, "\xe2\x80\xa6");
+        if (query) |expected| if (!std.mem.eql(u8, text, expected)) continue;
+        if (title.len == 0 or std.mem.eql(u8, command, title)) return true;
+    }
+    std.debug.print("smoke-e2e: expected {s} text '{s}', selection '{s}', last GTK state: {s}\n", .{ kind, query orelse "*", title, buf[0..n] });
+    return false;
 }
 
 /// Type `label` into the command palette open in `win_id`, wait until
 /// the list is FILTERED to it, and press Return. `kbd` is the keyboard
 /// target (null = the seat's current one). Shared by every stage that
 /// drives the palette, so the waits below exist once.
-pub fn paletteQuery(allocator: std.mem.Allocator, app: *appdrive.App, kbd: ?u32, win_id: u32, label: []const u8) ?[]const u8 {
-    // Let the present fade finish first, or it passes for typed text.
+pub fn paletteQuery(allocator: std.mem.Allocator, app: *appdrive.App, kbd: ?u32, win_id: u32, label: []const u8, title: []const u8) ?[]const u8 {
+    if (!platform.is_macos and !waitEntry(app, "palette", "", "")) return "palette entry was not ready for keyboard input";
     _ = app.waitVisualSettle(win_id, 600, 8_000, 0.0005, null);
     var ref2 = app.frameRef(win_id, true) orelse return "no pre-typing palette frame";
     defer ref2.deinit(allocator);
@@ -364,20 +395,13 @@ pub fn paletteQuery(allocator: std.mem.Allocator, app: *appdrive.App, kbd: ?u32,
     // repaints several percent of the window; the echoed query alone is
     // a fraction of one.
     const FILTERED: f64 = 1.0;
-    app.typeText(kbd, label) catch {};
-    var filtered = app.waitChangeSince(win_id, &ref2, 8_000, FILTERED, null);
-    if (!filtered) {
-        // GTK's wayland IM module can leave a GtkText waiting for an
-        // IME that this harness does not play; a paste bypasses it.
-        app.pasteText(kbd, label) catch return "pasting the palette query failed";
-        filtered = app.waitChangeSince(win_id, &ref2, 8_000, FILTERED, null);
-    }
-    if (!filtered) return "the palette never filtered down to the typed query";
-    // The first partial query already filters; give the search delay
-    // and the final ranking time to land (a quiet second, then one more
-    // committed frame) so Return takes the row the whole query ranks.
-    _ = app.waitVisualSettle(win_id, 1_000, 8_000, 0.002, null);
-    _ = app.waitFrameAfter(win_id, app.frameCount(win_id), 3_000);
+    app.typeText(kbd, label) catch return "typing the palette query failed";
+    if (!app.waitChangeSince(win_id, &ref2, 8_000, FILTERED, null)) return "the palette never filtered down to the typed query";
+    if (platform.is_macos) {
+        // The GTK preload is Linux-only.
+        _ = app.waitVisualSettle(win_id, 1_000, 8_000, 0.002, null);
+        _ = app.waitFrameAfter(win_id, app.frameCount(win_id), 3_000);
+    } else if (!waitEntry(app, "palette", label, title)) return "palette did not select the requested command";
     app.pressKey(kbd, "return") catch return "injecting return into the palette failed";
     _ = app.waitIdle(300, 5_000);
     return null;

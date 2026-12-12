@@ -104,8 +104,7 @@ pub const GroupSend = enum { off, group, all };
 /// `rect` = Ctrl+v / r.
 pub const CopyModeSel = enum { none, cell, line, rect };
 
-/// Snapshot of a closed tab's restorable state. Owned strings live
-/// in `Window.closed.arena`. Recent ring grows up to 16 entries.
+/// Each recently closed tab's ring entry owns the arena for its copied strings.
 pub const ClosedTab = struct {
     title: []const u8,
     cwd: ?[]const u8 = null,
@@ -415,12 +414,11 @@ pub const Window = struct {
     /// The first-run tour is considered at most once per window;
     /// `present()` runs again on a quake reveal and a layout restore.
     welcome_checked: bool = false,
-    /// `page-detached` decisions hold a raw Window until their idle runs.
-    /// Secondary finalization waits for this count rather than freeing under
-    /// one of those callbacks.
-    pending_page_detaches: usize = 0,
-    /// Secondary finalize handed off to the last page-detach idle (see
-    /// `deferredWindowFree`); never set while `pending_page_detaches` is 0.
+    /// Keep the page refs and source IDs reachable even if quit stops GLib.
+    pending_page_detaches: ?*PendingPageDetach = null,
+    /// Destroyed secondaries leave GTK's window list before their finalizer runs.
+    next_retired: ?*Window = null,
+    free_idle: c.guint = 0,
     free_after_detaches: bool = false,
     config: Config = .{},
     /// GFileMonitor on config.conf (`config_auto_reload`). Null when
@@ -430,9 +428,8 @@ pub const Window = struct {
     /// (`assistants.zig`). Null when the registry directory cannot be
     /// watched; the Session Overview then lists no assistant daemons.
     assistants: ?*@import("assistants.zig").Watcher = null,
-    /// Live watches on assistants' browsers (`webwatch.zig`), one per
-    /// assistant browser; each frees itself with its last page.
-    web_watches: std.ArrayList(*@import("webwatch.zig").Watch) = .empty,
+    /// Intrusive registry: adopting a viewer cannot fail after disownPane.
+    web_watches: ?*@import("webwatch.zig").Watch = null,
     /// Interactive overlay modes (src/ui/modes.zig). Each holds a raw
     /// pane pointer that `dropPaneRefs` clears on pane close.
     search: modes_mod.Search = .{},
@@ -1086,6 +1083,11 @@ pub const Window = struct {
     pub fn deinit(self: *Window) void {
         self.beginDestroy();
         self.detachGlobalSignals();
+        while (self.pending_page_detaches) |pending| {
+            _ = c.g_source_remove(pending.source);
+            resolvePageDetach(pending);
+            releasePageDetach(pending);
+        }
         // Teardown order matters. Steps:
         //
         // 0. Pane.severFaces on every pane while its Terminal is alive:
@@ -1151,6 +1153,7 @@ pub const Window = struct {
             // pane.terminal) after the terminals below were freed.
             p.severFaces();
         }
+        @import("webwatch.zig").deinitWindow(self);
         for (self.terminals.items) |t| t.clearSinks();
         for (self.terminals.items) |t| t.deinit();
         for (self.panes.items) |p| p.deinit();
@@ -1975,6 +1978,18 @@ pub const Window = struct {
         schedulePaneTeardown(pane, term);
     }
 
+    /// Quit can strand both retired secondary windows and the panes their teardown queues.
+    pub fn flushTeardowns() void {
+        while (retired_windows) |win| {
+            if (win.free_idle != 0) _ = c.g_source_remove(win.free_idle);
+            freeRetiredWindow(win);
+        }
+        while (pane_teardown_idle != 0) {
+            _ = c.g_source_remove(pane_teardown_idle);
+            _ = deferredPaneTeardown(null);
+        }
+    }
+
     /// Spawn an empty secondary Window sharing this one's config.
     /// Used by tab drag-out (AdwTabView "create-window") and the
     /// detach_tab action.
@@ -2137,6 +2152,7 @@ pub const Window = struct {
         pane.clearGraphicsOffloadSuspension();
         self.panes.appendAssumeCapacity(pane);
         self.terminals.appendAssumeCapacity(pane.terminal);
+        @import("webwatch.zig").adoptPane(src, self, pane);
         self.wirePaneSinks(pane);
         if (pane.input_ctx) |ictx| {
             ictx.shortcut_sink = onShortcut;
@@ -2289,11 +2305,11 @@ pub const Window = struct {
         self.zoom.pane = null;
         termsinks_mod.titleFactChanged(self, pane, .zoom);
         for (self.zoom.hidden.items) |w| {
-            c.gtk_widget_set_visible(w, 1);
+            if (!self.destroying) c.gtk_widget_set_visible(w, 1);
             c.g_object_unref(w);
         }
         self.zoom.hidden.clearRetainingCapacity();
-        _ = c.gtk_widget_grab_focus(@ptrCast(pane.surface.area));
+        if (!self.destroying) _ = c.gtk_widget_grab_focus(@ptrCast(pane.surface.area));
     }
 
     /// Split whatever currently has keyboard focus. A no-op when focus
@@ -4028,24 +4044,24 @@ fn onCloseTabResponse(user: ?*anyopaque, resp: []const u8) void {
 fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gboolean {
     const self = cast.userData(Window, user);
 
-    // Capture the layout NOW: the default close destroys every tab
-    // before the GApplication shutdown hook runs, which used to save
-    // an EMPTY last.json after any X-button close.
-    //
-    // PRIMARY only: last.json holds ONE window's tabs, so a secondary
-    // window closing used to overwrite the whole session with its own
-    // handful of tabs.
-    if (self.save_on_close and self.is_primary) {
+    if (deferWindowClose(self)) return 1;
+    saveAcceptedClose(self);
+    self.beginDestroy();
+    return 0;
+}
+
+/// Snapshot before GTK disposes the tabs, but only after every veto has cleared.
+fn saveAcceptedClose(self: *Window) void {
+    if (self.save_on_close and self.is_primary and !self.layout_saved_final) {
         self.saveLayoutQuietly();
         self.layout_saved_final = true;
     }
+}
 
+fn deferWindowClose(self: *Window) bool {
     // A web popup window holds one engine-opened page and no shell
     // worth a prompt: it closes like the browser popup it is.
-    if (self.popup_window) {
-        self.beginDestroy();
-        return 0;
-    }
+    if (self.popup_window) return false;
 
     // Unsaved editor buffers veto the close regardless of the
     // confirm_close policy — silent loss of edits is never OK.
@@ -4058,10 +4074,7 @@ fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gbool
                 dirty,
                 if (dirty == 1) @as([]const u8, "") else @as([]const u8, "s"),
             }, 0) catch "There are editor files with unsaved changes.";
-            const pending = self.allocator.create(PendingCloseWin) catch {
-                self.beginDestroy();
-                return 0;
-            };
+            const pending = self.allocator.create(PendingCloseWin) catch return true;
             pending.* = .{ .win = self };
             if (confirm.present(self.app_window, .{
                 .heading = "Discard unsaved changes?",
@@ -4073,23 +4086,14 @@ fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gbool
                 .kick_root = self.app_window,
             }, .{ .allocator = self.allocator, .cb = &onCloseWinResponse, .ctx = @ptrCast(pending) }) == null) {
                 self.allocator.destroy(pending);
-                self.beginDestroy();
-                return 0;
             }
-            return 1;
+            return true;
         }
     }
 
-    if (self.config.confirm_close == .never) {
-        self.beginDestroy();
-        return 0;
-    }
-
+    if (self.config.confirm_close == .never) return false;
     const npanes = self.panes.items.len;
-    if (self.config.confirm_close == .multiple and npanes <= 1) {
-        self.beginDestroy();
-        return 0;
-    }
+    if (self.config.confirm_close == .multiple and npanes <= 1) return false;
 
     const body_buf = std.fmt.allocPrintSentinel(
         self.allocator,
@@ -4100,17 +4104,10 @@ fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gbool
             if (npanes == 1) @as([]const u8, "shell") else @as([]const u8, "shells"),
         },
         0,
-    ) catch {
-        // Fall back to a generic body — never block close on OOM.
-        self.beginDestroy();
-        return 0;
-    };
+    ) catch return false;
     defer self.allocator.free(body_buf);
 
-    const pending = self.allocator.create(PendingCloseWin) catch {
-        self.beginDestroy();
-        return 0;
-    };
+    const pending = self.allocator.create(PendingCloseWin) catch return false;
     pending.* = .{ .win = self };
 
     if (confirm.present(self.app_window, .{
@@ -4123,21 +4120,16 @@ fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gbool
         .kick_root = self.app_window,
     }, .{ .allocator = self.allocator, .cb = &onCloseWinResponse, .ctx = @ptrCast(pending) }) == null) {
         self.allocator.destroy(pending);
-        self.beginDestroy();
-        return 0;
+        return false;
     }
-    return 1; // block while dialog is up
+    return true;
 }
 
 fn onCloseWinResponse(user: ?*anyopaque, resp: []const u8) void {
     const pending = cast.userData(PendingCloseWin, user);
     defer pending.win.allocator.destroy(pending);
     if (std.mem.eql(u8, resp, "close")) {
-        // Primary only; see onWindowCloseRequest.
-        if (pending.win.save_on_close and pending.win.is_primary) {
-            pending.win.saveLayoutQuietly();
-            pending.win.layout_saved_final = true;
-        }
+        saveAcceptedClose(pending.win);
         // Enter the same pre-destroy choke point as unprompted closes.
         pending.win.destroyToplevel();
     }
@@ -4187,31 +4179,49 @@ fn onPageDetached(_: *c.AdwTabView, page: *c.AdwTabPage, _: c_int, user: ?*anyop
         return;
     };
     _ = c.g_object_ref(@ptrCast(@alignCast(page)));
-    pending.* = .{ .win = self, .page = page };
-    self.pending_page_detaches += 1;
-    _ = c.g_idle_add(@ptrCast(&onPageDetachedIdle), @ptrCast(pending));
+    pending.* = .{
+        .win = self,
+        .page = page,
+        .next = self.pending_page_detaches,
+        .source = c.g_idle_add(&onPageDetachedIdle, pending),
+    };
+    self.pending_page_detaches = pending;
 }
 
 const PendingPageDetach = struct {
     win: *Window,
     page: *c.AdwTabPage,
+    next: ?*PendingPageDetach,
+    source: c.guint,
+    reattached: bool = false,
 };
 
 fn onPageDetachedIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     const pending = cast.userData(PendingPageDetach, user);
     const self = pending.win;
-    const page = pending.page;
     defer {
-        self.pending_page_detaches -|= 1;
-        c.g_object_unref(@ptrCast(@alignCast(page)));
-        std.heap.c_allocator.destroy(pending);
-        // The destroyed toplevel's deferred free bowed out while this
-        // detach was pending; the last one runs it.
-        if (self.free_after_detaches and self.pending_page_detaches == 0) self.deinit();
+        releasePageDetach(pending);
+        if (self.free_after_detaches and self.pending_page_detaches == null) freeRetiredWindow(self);
     }
+    resolvePageDetach(pending);
+    if (self.destroying) return 0;
+    return afterPageDetached(self);
+}
 
-    const child = c.adw_tab_page_get_child(page);
-    if (child != null) {
+fn releasePageDetach(pending: *PendingPageDetach) void {
+    // Keep the finalization fence up through widget destruction callbacks.
+    c.g_object_unref(@ptrCast(@alignCast(pending.page)));
+    var link = &pending.win.pending_page_detaches;
+    while (link.* != pending) link = &link.*.?.next;
+    link.* = pending.next;
+    std.heap.c_allocator.destroy(pending);
+}
+
+fn resolvePageDetach(pending: *PendingPageDetach) void {
+    const self = pending.win;
+    const page = pending.page;
+    if (pending.reattached) return;
+    if (c.adw_tab_page_get_child(page)) |child| {
         // Closed (not transferred) ⟺ some pane under this page is
         // still in OUR lists — a cross-window adoption would have
         // disowned them all by now.
@@ -4226,17 +4236,14 @@ fn onPageDetachedIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
             // Capture the tab's basic state into the recently-closed
             // ring BEFORE we tear the panes down. We keep title +
             // first-pane's cwd + profile; split trees aren't preserved.
-            self.captureClosedTab(page, @ptrCast(child));
+            if (!self.destroying) self.captureClosedTab(page, @ptrCast(child));
             collectAndFreePanes(self, @ptrCast(child));
             self.freeTabTree(page);
         }
     }
+}
 
-    // The toplevel can be destroyed after page-detached queued this idle but
-    // before it runs. Its GtkWidget pointer is no longer a valid object then;
-    // the finalizer below is already waiting on our pending count.
-    if (self.destroying) return 0;
-
+fn afterPageDetached(self: *Window) c.gboolean {
     // Window-alive bookkeeping. Bail if the window died or the
     // tab_view has been finalised in the meantime (visible as
     // `ADW_IS_TAB_VIEW` assertion warnings during quit).
@@ -4268,6 +4275,11 @@ fn onPageDetachedIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
 /// already ours — adoptPane no-ops on them.
 fn onPageAttached(_: *c.AdwTabView, page: *c.AdwTabPage, _: c_int, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Window, user);
+    // A round trip before the idle restores ownership to the source too.
+    var cursor = self.pending_page_detaches;
+    while (cursor) |pending| : (cursor = pending.next) {
+        if (pending.page == page) pending.reattached = true;
+    }
     // Tree-style tabs: every page entering this view gets a forest
     // node — a child of its opener when one is pending (the popup /
     // open-in-new-tab path), a root otherwise (plain new tab, tab
@@ -4359,29 +4371,35 @@ fn onWindowDestroyed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
         if (app != null) c.g_application_quit(@ptrCast(@alignCast(app)));
         return;
     }
-    // Sever the process-global handlers NOW, not in the deferred deinit:
-    // the free can be gated behind pending page-detach idles, and a theme
-    // flip in that window would walk this window's already-destroyed pane
-    // widgets. Idempotent with deinit's own call.
+    // A theme flip before the idle must not walk destroyed pane widgets.
     self.detachGlobalSignals();
-    _ = c.g_idle_add(@ptrCast(&deferredWindowFree), @ptrCast(self));
+    self.next_retired = retired_windows;
+    retired_windows = self;
+    self.free_idle = c.g_idle_add(&deferredWindowFree, self);
 }
+
+var retired_windows: ?*Window = null;
 
 fn deferredWindowFree(user: ?*anyopaque) callconv(.c) c.gboolean {
     const self = cast.userData(Window, user);
-    if (self.pending_page_detaches != 0) {
-        // Hand the free to the last page-detach idle instead of spinning
-        // this source until the count drains.
+    self.free_idle = 0;
+    if (self.pending_page_detaches != null) {
+        // The last idle takes over, unless quit drains the retired list first.
         self.free_after_detaches = true;
-        return 0; // G_SOURCE_REMOVE
-    }
-    self.deinit();
-    return 0; // G_SOURCE_REMOVE
+    } else freeRetiredWindow(self);
+    return 0;
 }
 
-/// Holder for `g_idle_add` deferred Pane/Terminal teardown. Heap-
-/// allocated via `c_allocator` so its lifetime is independent of any
-/// of our arena/GPA state. See `deferredPaneTeardown`.
+fn freeRetiredWindow(self: *Window) void {
+    var link = &retired_windows;
+    while (link.* != self) link = &link.*.?.next_retired;
+    link.* = self.next_retired;
+    self.deinit();
+}
+
+// Main-thread only. A retired pane may outlive its Window.
+var pending_panes: std.ArrayList(PendingPaneFree) = .empty;
+var pane_teardown_idle: c.guint = 0;
 const PendingPaneFree = struct {
     pane: *Pane,
     term: *Terminal,
@@ -4392,16 +4410,20 @@ const PendingPaneFree = struct {
 /// controller / signal-closure cleanups before we tear our own
 /// per-Pane state down. Without this defer, callbacks from the same
 /// widget subtree can still observe partially torn-down Pane state.
-fn deferredPaneTeardown(user: ?*anyopaque) callconv(.c) c.gboolean {
-    const holder = cast.userData(PendingPaneFree, user);
-    holder.term.deinit();
-    holder.pane.deinit();
-    std.heap.c_allocator.destroy(holder);
+fn deferredPaneTeardown(_: ?*anyopaque) callconv(.c) c.gboolean {
+    pane_teardown_idle = 0;
+    var batch = pending_panes;
+    pending_panes = .empty;
+    defer batch.deinit(std.heap.c_allocator);
+    for (batch.items) |holder| {
+        holder.term.deinit();
+        holder.pane.deinit();
+    }
     return 0; // G_SOURCE_REMOVE
 }
 
 fn schedulePaneTeardown(pane: *Pane, term: *Terminal) void {
-    const holder = std.heap.c_allocator.create(PendingPaneFree) catch {
+    pending_panes.append(std.heap.c_allocator, .{ .pane = pane, .term = term }) catch {
         // OOM — fall back to synchronous teardown. Risks the same
         // crash this defer was added to dodge, but at least we're
         // not silently leaking the Pane + Terminal.
@@ -4409,8 +4431,7 @@ fn schedulePaneTeardown(pane: *Pane, term: *Terminal) void {
         pane.deinit();
         return;
     };
-    holder.* = .{ .pane = pane, .term = term };
-    _ = c.g_idle_add(@ptrCast(&deferredPaneTeardown), @ptrCast(holder));
+    if (pane_teardown_idle == 0) pane_teardown_idle = c.g_idle_add(&deferredPaneTeardown, null);
 }
 
 fn collectAndFreePanes(self: *Window, root: *c.GtkWidget) void {

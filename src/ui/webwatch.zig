@@ -4,7 +4,8 @@
 //! assistant's own `sketerm-webengine` and OBSERVES its views
 //! (capability "observe", `src/web/protocol.zig` CAP_OBSERVE).
 //!
-//! One `Watch` per (window, assistant browser). It owns an observer
+//! One `Watch` per viewer, including viewers moved into a window
+//! already watching the same assistant. It owns an observer
 //! `webface.Client` connected to the helper socket beside the
 //! assistant's mux socket (`<instance dir>/web.sock`, or the routed
 //! `web-<slug>.sock` whose presence file names the session), or, for a
@@ -50,6 +51,8 @@ const MAX_KEY = 384;
 pub const Watch = struct {
     allocator: std.mem.Allocator,
     win: *Window,
+    next: ?*Watch = null,
+    lost_idle: c.guint = 0,
     cl: *webface.Client,
     /// Assistant display name, owned.
     label: []u8,
@@ -72,6 +75,27 @@ pub const Watch = struct {
         view: u32,
         face: *webface.WebFace,
     };
+
+    // Keep an existing destination viewer first for ordinary Watch actions.
+    fn register(self: *Watch, win: *Window) void {
+        self.win = win;
+        var link = &win.web_watches;
+        while (link.*) |w| link = &w.next;
+        link.* = self;
+    }
+
+    fn unregister(self: *Watch) void {
+        var link = &self.win.web_watches;
+        while (link.*) |w| {
+            if (w == self) {
+                link.* = self.next;
+                self.next = null;
+                return;
+            }
+            link = &w.next;
+        }
+        unreachable;
+    }
 
     fn pageByView(self: *Watch, view: u32) ?*Page {
         for (self.pages.items) |*p| if (p.view == view) return p;
@@ -101,15 +125,16 @@ pub const Watch = struct {
     /// give it a face in this watch's browser tab (creating the tab for
     /// the first page).
     fn addPage(self: *Watch, ev: proto.EvObserveView) void {
-        if (self.closing) return;
+        if (self.closing or self.win.destroying) return;
         if (self.pageByTarget(ev.target) != null) return;
+        self.pages.ensureUnusedCapacity(self.allocator, 1) catch return;
         const waiting = if (self.pages.items.len == 1 and self.pages.items[0].target == 0) self.pages.items[0].face else null;
         const view = webface.mintViewId();
-        self.cl.post(proto.ObserveSubscribe{
+        if (!self.cl.postChecked(proto.ObserveSubscribe{
             .view = view,
             .target = ev.target,
             .control = if (self.lease == .control) 1 else 0,
-        });
+        })) return;
         const face: *webface.WebFace = blk: {
             if (self.pane) |pane| {
                 const g = webgroup.Group.fromPane(pane) orelse break :blk null;
@@ -126,10 +151,7 @@ pub const Watch = struct {
             return;
         };
         face.seedObserved(ev.w, ev.h, ev.scale_x1000, ev.url, ev.title);
-        self.pages.append(self.allocator, .{ .target = ev.target, .view = view, .face = face }) catch {
-            face.closeSelf();
-            return;
-        };
+        self.pages.appendAssumeCapacity(.{ .target = ev.target, .view = view, .face = face });
         // Attach the replacement first, so dropping the placeholder cannot
         // tear down the group, its placement, or the follow subscription.
         if (waiting) |old| old.closeSelf();
@@ -190,7 +212,7 @@ pub const Watch = struct {
         // alive with its shell showing again (the assistant closed its
         // last page): resolve it by id on an idle turn and close it if
         // it is still there, never from inside a face's deinit.
-        const ctx = self.allocator.create(CloseCtx) catch null;
+        const ctx = if (self.win.destroying) null else self.allocator.create(CloseCtx) catch null;
         if (ctx) |cx| {
             cx.* = .{ .allocator = self.allocator, .win = self.win, .pane_id = self.pane_id };
             _ = c.g_idle_add(@ptrCast(&closeIdle), @ptrCast(cx));
@@ -215,33 +237,34 @@ pub const Watch = struct {
         return 0;
     }
 
-    /// The observer connection is gone (the assistant exited, or its
-    /// helper died): every page ends.
-    fn onLost(self: *Watch) void {
-        if (self.closing) return;
+    // Client.post can synchronously lose the connection even inside
+    // WebFace.deinit. Never close that face again on the same stack.
+    fn lostIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
+        const cl = cast.userData(webface.Client, user);
+        const self = watchOf(cl) orelse return 0;
+        self.lost_idle = 0;
+        if (self.win.destroying) return 0;
         var msg: [MAX_LABEL + 320]u8 = undefined;
         const why = if (self.cl.reason.len != 0) self.cl.reason else "browser closed";
         winmod.showToast(self.win, std.fmt.bufPrint(&msg, "{s}: {s}", .{ self.label, why }) catch "Assistant browser closed");
-        // closeSelf frees the face, which calls onFaceGone, which
-        // removes the page; closing the LAST page frees the group and
-        // with it every remaining face, and then THIS watch. So: one
-        // page per turn, from the back, never past the last.
-        while (self.pages.items.len != 0) {
+        // A close can drop an entire subtree, including the watch.
+        while (watchOf(cl) == self) {
             const before = self.pages.items.len;
-            const face = self.pages.items[before - 1].face;
-            face.closeSelf();
-            if (before == 1) return; // self is gone
-            if (self.pages.items.len == before) break; // a group mid-teardown; it frees them
+            if (before == 0) {
+                self.teardown();
+                break;
+            }
+            self.pages.items[before - 1].face.closeSelf();
+            if (watchOf(cl) != self or self.pages.items.len == before) break;
         }
-        if (!self.closing) {
-            self.closing = true;
-            self.teardown();
-        }
+        return 0;
     }
 
     fn teardown(self: *Watch) void {
+        self.closing = true;
+        self.unregister();
+        if (self.lost_idle != 0) _ = c.g_source_remove(self.lost_idle);
         self.cl.watch = null;
-        self.cl.stopObserving();
         // The group may outlive the watch (the assistant closed its
         // last page and the pane shows its shell until the idle above
         // closes it): its chip must not resolve a freed watch.
@@ -250,12 +273,7 @@ pub const Watch = struct {
                 if (g.watch == @as(?*anyopaque, @ptrCast(self))) g.watch = null;
             }
         }
-        for (self.win.web_watches.items, 0..) |w, i| {
-            if (w == self) {
-                _ = self.win.web_watches.orderedRemove(i);
-                break;
-            }
-        }
+        self.cl.stopObserving();
         self.pages.deinit(self.allocator);
         self.allocator.free(self.label);
         self.allocator.free(self.key);
@@ -263,13 +281,33 @@ pub const Watch = struct {
     }
 };
 
+/// Called after severFaces, while panes still exist; an empty helper never created a face.
+pub fn deinitWindow(win: *Window) void {
+    while (win.web_watches) |w| {
+        std.debug.assert(w.pages.items.len == 0);
+        w.teardown();
+    }
+}
+
+/// Move the viewer by pane identity, never by helper key.
+pub fn adoptPane(src: *Window, dest: *Window, pane: *Pane) void {
+    var it = src.web_watches;
+    while (it) |w| : (it = w.next) {
+        if (w.pane != pane) continue;
+        w.unregister();
+        w.register(dest);
+        return;
+    }
+}
+
 /// What a window already shows for an assistant's browser, for the
 /// chip and Overview buttons: nothing, or a watch under `lease`.
 pub const Placement = union(enum) { none, watching: muxtabs.Lease };
 
 /// The watch this window holds on `key`, if any.
 fn find(win: *Window, key: []const u8) ?*Watch {
-    for (win.web_watches.items) |w| {
+    var it = win.web_watches;
+    while (it) |w| : (it = w.next) {
         if (std.mem.eql(u8, w.key, key)) return w;
     }
     return null;
@@ -335,7 +373,7 @@ pub fn open(win: *Window, label: []const u8, target: Target, lease: muxtabs.Leas
     const key = spec.key(&key_buf) orelse return false;
     if (find(win, key)) |w| return reuse(w, lease);
     const cl = webface.observerClient(win.allocator, spec) orelse return false;
-    return start(win, cl, label, key, lease);
+    return start(win, cl, label, key, lease, 0);
 }
 
 /// Open or relocate the viewer of `target` beside the active pane. Only
@@ -346,7 +384,8 @@ pub fn openBeside(win: *Window, label: []const u8, target: Target) bool {
     const source_id = source.id;
     var path_buf: [webpresence.MAX_PATH]u8 = undefined;
     var key_buf: [MAX_KEY]u8 = undefined;
-    const key = (target.spec(&path_buf) orelse return false).key(&key_buf) orelse return false;
+    const spec = target.spec(&path_buf) orelse return false;
+    const key = spec.key(&key_buf) orelse return false;
     var lease: muxtabs.Lease = .read_only;
     if (find(win, key)) |w| {
         if (w.pane == source) {
@@ -357,14 +396,12 @@ pub fn openBeside(win: *Window, label: []const u8, target: Target) bool {
         // Tab closing is asynchronous. Detach the observation now so the
         // fresh open cannot accidentally find/reuse the retiring watch.
         // onFaceGone schedules removal of its now-empty pane.
-        if (w.pane) |pane| pane.detachWeb() else {
-            w.closing = true;
-            w.teardown();
-        }
+        if (w.pane) |pane| pane.detachWeb() else w.teardown();
     }
-    if (!open(win, label, target, lease)) return false;
-    if (find(win, key)) |w| w.split_source_id = source_id;
-    return true;
+    // Another viewer of this key may have arrived by drag. Do not
+    // repurpose it or change its lease when relocating the first.
+    const cl = webface.observerClient(win.allocator, spec) orelse return false;
+    return start(win, cl, label, key, lease, source_id);
 }
 
 /// Watch (or take control of) the browser of the NAMED MCP instance
@@ -411,7 +448,65 @@ test "reusing a waiting watch honours both control and read-only requests" {
     try std.testing.expectEqual(muxtabs.Lease.read_only, w.lease);
 }
 
-fn start(win: *Window, cl: *webface.Client, label: []const u8, key: []const u8, lease: muxtabs.Lease) bool {
+fn testObserver() webface.Client {
+    return .{ .observer = true, .state = .connecting, .out = proto.Outbox.init(std.testing.allocator) };
+}
+
+test "window shutdown cancels every unannounced watch and pending disconnect" {
+    var win: Window = undefined;
+    win.allocator = std.testing.allocator;
+    win.destroying = false;
+    win.web_watches = null;
+    var a = testObserver();
+    var b = testObserver();
+    try std.testing.expect(start(&win, &a, "a", "one", .control, 0));
+    try std.testing.expect(start(&win, &b, "b", "two", .read_only, 7));
+    onClientLost(&a);
+    const pending = watchOf(&a).?.lost_idle;
+    onClientLost(&a);
+    try std.testing.expect(pending != 0 and watchOf(&a).?.lost_idle == pending);
+    win.destroying = true;
+    deinitWindow(&win);
+    try std.testing.expect(win.web_watches == null and a.watch == null and b.watch == null);
+    try std.testing.expect(a.state == .idle and b.state == .idle);
+    onClientLost(&a);
+    onObserveView(&b, undefined);
+}
+
+test "adoption moves only the matching viewer and preserves a same-key destination watch" {
+    var src: Window = undefined;
+    var dest: Window = undefined;
+    for ([_]*Window{ &src, &dest }) |win| {
+        win.allocator = std.testing.allocator;
+        win.destroying = false;
+        win.web_watches = null;
+    }
+    var a = testObserver();
+    var b = testObserver();
+    var other = testObserver();
+    try std.testing.expect(start(&src, &other, "other", "other", .read_only, 0));
+    try std.testing.expect(start(&src, &a, "a", "same", .control, 0));
+    try std.testing.expect(start(&dest, &b, "b", "same", .read_only, 0));
+    var pane: Pane = undefined;
+    pane.faces = .{};
+    const moved = watchOf(&a).?;
+    moved.pane = &pane;
+    onClientLost(&a);
+    adoptPane(&src, &dest, &pane);
+    try std.testing.expect(find(&src, "same") == null and find(&dest, "same") == watchOf(&b));
+    deinitWindow(&src);
+    try std.testing.expect(other.watch == null and watchOf(&a) == moved and moved.win == &dest);
+    watchOf(&b).?.teardown();
+    try std.testing.expect(find(&dest, "same") == moved and moved.lease == .control);
+    dest.destroying = true;
+    var face: webface.WebFace = undefined;
+    try moved.pages.append(moved.allocator, .{ .target = 1, .view = 2, .face = &face });
+    moved.onFaceGone(&face);
+    try std.testing.expect(dest.web_watches == null and a.watch == null);
+}
+
+fn start(win: *Window, cl: *webface.Client, label: []const u8, key: []const u8, lease: muxtabs.Lease, split_source_id: u32) bool {
+    if (win.destroying) return false;
     const allocator = win.allocator;
     const w = allocator.create(Watch) catch return false;
     var label_buf: [MAX_LABEL + 1]u8 = undefined;
@@ -432,13 +527,9 @@ fn start(win: *Window, cl: *webface.Client, label: []const u8, key: []const u8, 
         .label = label_owned,
         .key = key_owned,
         .lease = if (lease == .default) .read_only else lease,
+        .split_source_id = split_source_id,
     };
-    win.web_watches.append(allocator, w) catch {
-        allocator.free(label_owned);
-        allocator.free(key_owned);
-        allocator.destroy(w);
-        return false;
-    };
+    w.register(win);
     // Connect BEFORE the watch is reachable from the client: a
     // synchronous failure (no socket, no helper) must not call back
     // into a watch that `start` is still holding.
@@ -446,7 +537,6 @@ fn start(win: *Window, cl: *webface.Client, label: []const u8, key: []const u8, 
     if (cl.state == .unavailable) {
         var msg: [320]u8 = undefined;
         winmod.showToast(win, std.fmt.bufPrint(&msg, "{s}: {s}", .{ w.label, cl.reason }) catch cl.reason);
-        w.closing = true;
         w.teardown();
         return false;
     }
@@ -477,7 +567,7 @@ pub fn onObserveState(cl: *webface.Client, ev: proto.EvObserveState) void {
 
 pub fn onClientLost(cl: *webface.Client) void {
     const w = watchOf(cl) orelse return;
-    w.onLost();
+    if (w.lost_idle == 0) w.lost_idle = c.g_idle_add(&Watch.lostIdle, cl);
 }
 
 /// The lease chip's text for a pane whose browser is a watch, and

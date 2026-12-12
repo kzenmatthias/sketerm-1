@@ -239,7 +239,7 @@ pub const PickerWindow = struct {
         allocator: std.mem.Allocator,
         parent: ?*c.GtkWindow,
         req: fpicker.Request,
-        lender: *DrainHandle,
+        lender: DrainHandle,
         cb: ResultCb,
         cb_ctx: ?*anyopaque,
     ) !*PickerWindow {
@@ -250,7 +250,7 @@ pub const PickerWindow = struct {
         allocator: std.mem.Allocator,
         parent: ?*c.GtkWindow,
         req: fpicker.Request,
-        lender: ?*DrainHandle,
+        lender: ?DrainHandle,
         cb: ResultCb,
         cb_ctx: ?*anyopaque,
     ) !*PickerWindow {

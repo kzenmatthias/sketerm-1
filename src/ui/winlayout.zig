@@ -82,6 +82,36 @@ pub const SplitGeometry = struct {
     /// pointer on that surface reports), for driving a drag.
     handle_x: f64,
     handle_y: f64,
+    /// Label and menu centres in surface coordinates for each visible leaf titlebar.
+    titles: [2]?TitleGeometry,
+
+    const TitleGeometry = struct { id: u32, x: f64, y: f64, menu_x: f64, menu_y: f64 };
+
+    fn title(node: PaneTree.Node) ?TitleGeometry {
+        const pane = switch (node) {
+            .leaf => |p| p,
+            .split => return null,
+        };
+        const bar = pane.titlebar.box orelse return null;
+        if (c.gtk_widget_get_mapped(bar) == 0) return null;
+        const label = center(@ptrCast(@alignCast(pane.titlebar.label orelse return null))) orelse return null;
+        // Pane builds the hamburger as the first child of the titlebar.
+        const menu = center(c.gtk_widget_get_first_child(bar) orelse return null) orelse return null;
+        return .{ .id = pane.id, .x = label.x, .y = label.y, .menu_x = menu.x, .menu_y = menu.y };
+    }
+
+    fn center(widget: *c.GtkWidget) ?c.graphene_point_t {
+        const native = c.gtk_widget_get_native(widget) orelse return null;
+        var bounds: c.graphene_rect_t = undefined;
+        if (c.gtk_widget_compute_bounds(widget, @ptrCast(@alignCast(native)), &bounds) == 0) return null;
+        var sx: f64 = 0;
+        var sy: f64 = 0;
+        c.gtk_native_get_surface_transform(native, &sx, &sy);
+        return .{
+            .x = @floatCast(sx + bounds.origin.x + bounds.size.width / 2),
+            .y = @floatCast(sy + bounds.origin.y + bounds.size.height / 2),
+        };
+    }
 };
 
 /// The splits of `pane`'s tab, depth-first, into `out`. @return how many.
@@ -121,6 +151,7 @@ pub fn splitGeometry(self: *Window, pane: *Pane, out: []SplitGeometry) usize {
                 .end = extentOf(c.gtk_paned_get_end_child(@ptrCast(paned)), vertical),
                 .handle_x = sx + at.x + (if (vertical) 0 else nudge),
                 .handle_y = sy + at.y + (if (vertical) nudge else 0),
+                .titles = .{ SplitGeometry.title(sp.children[0]), SplitGeometry.title(sp.children[1]) },
             };
             ctx.n += 1;
         }
@@ -134,22 +165,18 @@ pub fn splitGeometry(self: *Window, pane: *Pane, out: []SplitGeometry) usize {
     return col.n;
 }
 
-
 /// Spawn a new tab from a layout TabSpec (used on --restore). `at_end`
 /// forces an append so a multi-tab restore keeps its saved order.
 pub fn newTabFromSpec(self: *Window, spec: @import("../layout.zig").TabSpec, at_end: bool) !void {
     try validateTree(spec.tree);
+    const title_z = try self.allocator.dupeSentinel(u8, spec.title, 0);
+    defer self.allocator.free(title_z);
+    var model_root: PaneTree.Node = undefined;
+    const root_widget = try buildTreeWidget(self, spec.tree, &model_root);
     const wrapper = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
     c.gtk_widget_set_vexpand(wrapper, 1);
     c.gtk_widget_set_hexpand(wrapper, 1);
-
-    var model_root: PaneTree.Node = undefined;
-    const root_widget = try buildTreeWidget(self, spec.tree, &model_root);
     c.gtk_box_append(@ptrCast(wrapper), root_widget);
-
-    const title_z = try self.allocator.allocSentinel(u8, spec.title.len, 0);
-    defer self.allocator.free(title_z);
-    @memcpy(title_z, spec.title);
 
     const page = self.appendOrInsertTab(wrapper, model_root, at_end);
     c.adw_tab_page_set_title(page, title_z.ptr);
@@ -203,8 +230,7 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
             if (p.mux_session.len > 0 and p.mux_host.len == 0) {
                 if (muxtabs.restoreMuxPane(self, p)) |pane| {
                     restorePaneShader(self, pane, p);
-                    node_out.* = .{ .leaf = pane };
-                    return pane.widget();
+                    return finishPaneRestore(self, pane, p, node_out);
                 } else |err| {
                     std.debug.print(
                         "sketerm: mux restore '{s}' failed ({s}) — spawning local shell\n",
@@ -230,10 +256,11 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
                 for (arg_owners.items) |s| self.allocator.free(s);
                 arg_owners.deinit(self.allocator);
             }
+            try arg_owners.ensureTotalCapacity(self.allocator, p.command.len);
             for (p.command, 0..) |cmd, i| {
                 const eff_cmd = restoredArg(i, cmd, profile_shell);
                 const z = try self.allocator.allocSentinel(u8, eff_cmd.len, 0);
-                try arg_owners.append(self.allocator, z);
+                arg_owners.appendAssumeCapacity(z);
                 @memcpy(z, eff_cmd);
                 argv_buf[i] = z.ptr;
             }
@@ -245,9 +272,13 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
             defer argv_slices.deinit(self.allocator);
             for (argv_buf) |a| try argv_slices.append(self.allocator, std.mem.span(a));
 
+            const settings = self.config.profileSettings(p.profile);
             const pane = try self.daemonSpawnPane(.{
                 .argv = argv_slices.items,
                 .cwd = p.cwd,
+                .term = settings.term_env,
+                .color_term = settings.color_term_env,
+                .login_shell = settings.login_shell,
                 .si = self.shellIntegrationFor(argv_buf[0]),
                 .profile = profile,
             });
@@ -263,68 +294,25 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
             // swaps in when (if) the host answers.
             if (p.mux_session.len > 0 and p.mux_host.len > 0)
                 muxtabs.startMuxRestoreJob(self, pane, p);
-
-            // Browser face: reattach with the saved internal tabs.
-            if (p.browser != null or p.browser_tabs.len > 0) {
-                const browser_mod = @import("browser.zig");
-                const restored = if (p.browser) |state|
-                    browser_mod.BrowserView.attachState(self.allocator, pane, state)
-                else
-                    browser_mod.BrowserView.attach(self.allocator, pane, p.browser_tabs[0]);
-                if (restored) |bv| {
-                    self.installBrowserHooks(bv);
-                    if (p.browser == null) {
-                        for (p.browser_tabs[1..]) |tp| _ = bv.newTabSpec(tp);
-                    }
-                } else |err| {
-                    std.debug.print("sketerm: browser restore failed: {s}\n", .{@errorName(err)});
-                }
-            }
-
-            // Web face: reopen the saved address. A blank tab (no url)
-            // still gets the face back, with its address bar focused.
-            if (p.web) |wstate| {
-                const webface = @import("webface.zig");
-                // A browser can hold several pages; page 0 is attached
-                // the ordinary way and the group rebuilds the rest with
-                // their nesting.
-                const first = firstWebPage(wstate);
-                if (webface.WebFace.attachContainer(self.allocator, pane, first.url, first.container)) |wf| {
-                    wf.applyRestoredZoom(first.zoom_level_x100);
-                    if (first.scroll) |s| wf.applyRestoredScroll(s.x, s.y);
-                    if (@import("webgroup.zig").Group.fromPane(pane)) |g|
-                        g.restorePages(wstate);
-                } else |err| {
-                    std.debug.print("sketerm: web restore failed: {s}\n", .{@errorName(err)});
-                }
-            }
-
-            // Editor face: reopen the saved files (async loads).
-            if (p.editor) |estate| {
-                if (estate.files.len > 0) {
-                    _ = @import("editorview.zig").EditorView.attachState(self.allocator, pane, estate) catch |err| {
-                        std.debug.print("sketerm: editor restore failed: {s}\n", .{@errorName(err)});
-                    };
-                }
-            }
-
-            node_out.* = .{ .leaf = pane };
-            return pane.widget();
+            return finishPaneRestore(self, pane, p, node_out);
         },
         .split => |s| {
-            if (s.children.len < 2) return error.InvalidLayout;
+            if (s.children.len != 2) return error.InvalidLayout;
             const orientation: c_uint = if (s.orientation == .horizontal)
                 @intCast(c.GTK_ORIENTATION_HORIZONTAL)
             else
                 @intCast(c.GTK_ORIENTATION_VERTICAL);
+            const split_node = try self.allocator.create(PaneTree.Split);
+            errdefer self.allocator.destroy(split_node);
             const paned = try newSplitPaned(self.allocator, orientation, splitRatio(s.ratio));
+            errdefer discardFloatingWidget(paned);
             var first_node: PaneTree.Node = undefined;
             var second_node: PaneTree.Node = undefined;
             const first = try buildTreeWidget(self, s.children[0], &first_node);
-            const second = try buildTreeWidget(self, s.children[1], &second_node);
             c.gtk_paned_set_start_child(@ptrCast(paned), first);
+            errdefer discardUnplacedTree(self, first_node);
+            const second = try buildTreeWidget(self, s.children[1], &second_node);
             c.gtk_paned_set_end_child(@ptrCast(paned), second);
-            const split_node = try self.allocator.create(PaneTree.Split);
             split_node.* = .{
                 .orientation = if (s.orientation == .horizontal) .horizontal else .vertical,
                 .ratio = splitRatio(s.ratio),
@@ -332,23 +320,106 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
                 .view = paned,
             };
             node_out.* = .{ .split = split_node };
-
-            // The paned's tracker applies the saved ratio once the
-            // paned gets its first allocation.
             return paned;
         },
     }
 }
 
-/// Recently-closed tab ring: newest entry at the end, capped at
-/// `MAX_CLOSED_TABS`. The entries' strings live in `arena`.
+fn discardFloatingWidget(widget: *c.GtkWidget) void {
+    _ = c.g_object_ref_sink(widget);
+    c.g_object_unref(widget);
+}
+
+/// Unlist a completed sibling before its unattached GtkPaned is destroyed.
+fn discardUnplacedTree(self: *Window, node: PaneTree.Node) void {
+    switch (node) {
+        .leaf => |pane| {
+            if (muxtabs.muxRestoreJobFor(self, pane.id)) |job| {
+                job.canceled = true;
+                muxtabs.removeMuxRestoreJob(self, job);
+            }
+            self.unlistPane(pane);
+        },
+        .split => |sp| {
+            for (sp.children) |child| discardUnplacedTree(self, child);
+            self.allocator.destroy(sp);
+        },
+    }
+}
+
+fn finishPaneRestore(self: *Window, pane: *Pane, p: layout_mod.PaneSpec, node_out: *PaneTree.Node) *c.GtkWidget {
+    // Browser face: reattach with the saved internal tabs.
+    if (p.browser != null or p.browser_tabs.len > 0) {
+        const browser_mod = @import("browser.zig");
+        const restored = if (p.browser) |state|
+            browser_mod.BrowserView.attachState(self.allocator, pane, state)
+        else
+            browser_mod.BrowserView.attach(self.allocator, pane, p.browser_tabs[0]);
+        if (restored) |bv| {
+            self.installBrowserHooks(bv);
+            if (p.browser == null) {
+                for (p.browser_tabs[1..]) |tp| _ = bv.newTabSpec(tp);
+            }
+        } else |err| {
+            std.debug.print("sketerm: browser restore failed: {s}\n", .{@errorName(err)});
+        }
+    }
+
+    // Web face: reopen the saved address. A blank tab (no url)
+    // still gets the face back, with its address bar focused.
+    if (p.web) |wstate| {
+        const webface = @import("webface.zig");
+        // A browser can hold several pages; page 0 is attached
+        // the ordinary way and the group rebuilds the rest with
+        // their nesting.
+        const first = firstWebPage(wstate);
+        if (webface.WebFace.attachContainer(self.allocator, pane, first.url, first.container)) |wf| {
+            wf.applyRestoredZoom(first.zoom_level_x100);
+            if (first.scroll) |s| wf.applyRestoredScroll(s.x, s.y);
+            if (@import("webgroup.zig").Group.fromPane(pane)) |g|
+                g.restorePages(wstate);
+        } else |err| {
+            std.debug.print("sketerm: web restore failed: {s}\n", .{@errorName(err)});
+        }
+    }
+
+    // Editor face: reopen the saved files (async loads).
+    if (p.editor) |estate| {
+        if (estate.files.len > 0) {
+            _ = @import("editorview.zig").EditorView.attachState(self.allocator, pane, estate) catch |err| {
+                std.debug.print("sketerm: editor restore failed: {s}\n", .{@errorName(err)});
+            };
+        }
+    }
+
+    node_out.* = .{ .leaf = pane };
+    return pane.widget();
+}
+
+/// Each snapshot owns its strings until eviction or the end of a restore attempt.
 pub const ClosedTabs = struct {
-    ring: std.ArrayList(winmod.ClosedTab) = .empty,
-    arena: ?std.heap.ArenaAllocator = null,
+    const Snapshot = struct {
+        tab: winmod.ClosedTab,
+        arena: std.heap.ArenaAllocator,
+    };
+
+    ring: std.ArrayList(Snapshot) = .empty,
+
+    fn push(self: *ClosedTabs, gpa: std.mem.Allocator, tab: winmod.ClosedTab) void {
+        var storage = std.heap.ArenaAllocator.init(gpa);
+        const arena = storage.allocator();
+        const copy: winmod.ClosedTab = .{
+            .title = arena.dupe(u8, tab.title) catch "Tab",
+            .cwd = if (tab.cwd) |cwd| arena.dupe(u8, cwd) catch null else null,
+            .profile_name = if (tab.profile_name) |name| arena.dupe(u8, name) catch null else null,
+        };
+        if (self.ring.items.len == MAX_CLOSED_TABS) self.ring.orderedRemove(0).arena.deinit();
+        self.ring.append(gpa, .{ .tab = copy, .arena = storage }) catch storage.deinit();
+    }
 
     pub fn deinit(self: *ClosedTabs, gpa: std.mem.Allocator) void {
+        for (self.ring.items) |entry| entry.arena.deinit();
         self.ring.deinit(gpa);
-        if (self.arena) |*a| a.deinit();
         self.* = .{};
     }
 };
@@ -357,61 +428,34 @@ pub const ClosedTabs = struct {
 /// are torn down. Stores title + first-pane cwd + active profile.
 /// Splits aren't preserved — the restore spawns a single shell.
 pub fn captureClosedTab(self: *Window, page: *c.AdwTabPage, root: *c.GtkWidget) void {
-    if (self.closed.arena == null) {
-        self.closed.arena = std.heap.ArenaAllocator.init(self.allocator);
-    }
-    const arena = self.closed.arena.?.allocator();
-
-    // Title (AdwTabPage owns the string; dup into our arena).
-    const title_c = c.adw_tab_page_get_title(page);
-    const title_dup: []const u8 = if (title_c == null) "Tab" else blk: {
-        const span = std.mem.span(@as([*:0]const u8, @ptrCast(title_c)));
-        break :blk arena.dupe(u8, span) catch "Tab";
+    const title = c.adw_tab_page_get_title(page);
+    var entry: winmod.ClosedTab = .{
+        .title = if (title == null) "Tab" else std.mem.span(@as([*:0]const u8, @ptrCast(title))),
     };
-
-    // Find the first pane in this page's tree → snapshot its cwd
-    // + profile.
-    var snap_cwd: ?[]const u8 = null;
-    var snap_profile: ?[]const u8 = null;
     for (self.panes.items) |p| {
         if (winmod.widgetIsAncestor(root, p.widget())) {
-            if (p.terminal.cwd) |c2| snap_cwd = arena.dupe(u8, c2) catch null;
-            if (p.active_profile) |pn| snap_profile = arena.dupe(u8, pn) catch null;
+            entry.cwd = p.terminal.cwd;
+            entry.profile_name = p.active_profile;
             break;
         }
     }
-
-    const entry: winmod.ClosedTab = .{
-        .title = title_dup,
-        .cwd = snap_cwd,
-        .profile_name = snap_profile,
-    };
-    pushClosed(&self.closed.ring, self.allocator, entry);
+    self.closed.push(self.allocator, entry);
 }
 
 /// How many closed tabs the restore ring remembers.
 pub const MAX_CLOSED_TABS: usize = 16;
 
-/// Append to the closed-tab ring, dropping the oldest entry once it
-/// holds `MAX_CLOSED_TABS`.
-pub fn pushClosed(ring: *std.ArrayList(winmod.ClosedTab), gpa: std.mem.Allocator, entry: winmod.ClosedTab) void {
-    if (ring.items.len >= MAX_CLOSED_TABS) _ = ring.orderedRemove(0);
-    ring.append(gpa, entry) catch {};
-}
-
 /// Pop the most-recently-closed tab and respawn it with its
 /// captured title / cwd / profile. No-op when the ring is empty.
 pub fn restoreLastClosed(self: *Window) void {
-    if (self.closed.ring.items.len == 0) return;
-    const entry = self.closed.ring.pop().?;
-    // newShellTabWithProfile takes a NUL-terminated title.
+    const snapshot = self.closed.ring.pop() orelse return;
+    defer snapshot.arena.deinit();
+    const entry = snapshot.tab;
     var title_buf: [256:0]u8 = undefined;
     const n = @min(entry.title.len, title_buf.len);
     @memcpy(title_buf[0..n], entry.title[0..n]);
     title_buf[n] = 0;
     const title_z: ?[*:0]const u8 = if (entry.title.len > 0) @ptrCast(&title_buf) else null;
-    // The captured cwd is owned by closed.arena; the spawn path
-    // dups it into the child PTY's env briefly so it's safe.
     const pane = self.spawnShellPaneOpts(entry.cwd, entry.profile_name) catch |err| {
         std.debug.print("sketerm: restore-closed-tab spawn failed: {s}\n", .{@errorName(err)});
         return;
@@ -431,19 +475,38 @@ pub fn restoreLastClosed(self: *Window) void {
 
 /// Load the default last.json and rebuild tabs from it.
 pub fn loadLayoutDefault(self: *Window) !bool {
-    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    const path = try layout_mod.defaultSavePath(self.allocator);
+    defer self.allocator.free(path);
+    return restoreLastFile(self, path, winmod.showToast);
+}
 
-    const path = try layout_mod.defaultSavePath(arena);
+fn restoreLastFile(self: *Window, path: []const u8, comptime notify: fn (*Window, []const u8) void) !bool {
+    var incomplete = false;
+    defer if (incomplete) {
+        self.save_on_close = false;
+        notify(self, "Restore incomplete. Autosave is off to protect last.json. Use Save Layout to keep changes.");
+    };
+
     var parsed = layout_mod.load(self.allocator, path) catch |err| {
         std.debug.print("sketerm: cannot load layout from {s}: {s}\n", .{ path, @errorName(err) });
+        var buf: [4096]u8 = undefined;
+        const z = try pathZ(&buf, path);
+        const rc = c.access(z, c.F_OK);
+        incomplete = rc == 0 or std.posix.errno(rc) != .NOENT;
         return false;
     };
     defer parsed.deinit();
 
-    restoreTabsWithTree(self, parsed.value.tabs);
-    return true;
+    const count = restoreTabsWithTree(self, parsed.value) catch |err| {
+        incomplete = true;
+        return err;
+    };
+    // Never replace a recoverable last.json with only the surviving tabs.
+    if (count < parsed.value.tabs.len) {
+        incomplete = true;
+        std.debug.print("sketerm: restored {d}/{d} tabs; preserving {s} on exit\n", .{ count, parsed.value.tabs.len, path });
+    }
+    return count != 0;
 }
 
 pub fn loadLayoutFromPath(self: *Window, path: []const u8) !bool {
@@ -455,8 +518,7 @@ pub fn loadLayoutFromPath(self: *Window, path: []const u8) !bool {
         return false;
     };
     defer parsed.deinit();
-    restoreTabsWithTree(self, parsed.value.tabs);
-    return true;
+    return try restoreTabsWithTree(self, parsed.value) != 0;
 }
 
 /// Spawn every TabSpec, then re-apply the saved tab-tree nesting +
@@ -464,17 +526,32 @@ pub fn loadLayoutFromPath(self: *Window, path: []const u8) !bool {
 /// tabs exist so a parent index can point anywhere in the batch;
 /// indexes are batch-relative, which also keeps `--layout` appends
 /// (load into a window that already has tabs) correct.
-fn restoreTabsWithTree(self: *Window, specs: []const layout_mod.TabSpec) void {
-    var pages: std.ArrayList(?*c.AdwTabPage) = .empty;
-    defer pages.deinit(self.allocator);
-    for (specs) |tab| {
+fn restoreTabsWithTree(self: *Window, layout: layout_mod.Layout) !usize {
+    const specs = layout.tabs;
+    const pages = try self.allocator.alloc(?*c.AdwTabPage, specs.len);
+    defer self.allocator.free(pages);
+    for (specs, pages) |tab, *page| {
         self.last_created_page = null;
         self.newTabFromSpec(tab, true) catch |err| {
             std.debug.print("sketerm: load tab '{s}' failed: {s}\n", .{ tab.title, @errorName(err) });
         };
-        pages.append(self.allocator, self.last_created_page) catch return;
+        page.* = self.last_created_page;
     }
-    if (applySavedNesting(&self.tab_forest, specs, pages.items)) self.forestChanged();
+    if (applySavedNesting(&self.tab_forest, specs, pages)) self.forestChanged();
+    const result = restoredPages(pages, layout.selected_tab);
+    if (result.selected) |page| c.adw_tab_view_set_selected_page(self.tab_view, page);
+    return result.count;
+}
+
+fn restoredPages(pages: []const ?*c.AdwTabPage, selected: ?u32) struct { count: usize, selected: ?*c.AdwTabPage } {
+    var count: usize = 0;
+    for (pages) |page| {
+        if (page != null) count += 1;
+    }
+    return .{
+        .count = count,
+        .selected = if (selected) |idx| (if (idx < pages.len) pages[idx] else null) else null,
+    };
 }
 
 /// Re-apply a restored batch's saved nesting and collapse state;
@@ -515,12 +592,7 @@ pub fn loadLayoutSimple(self: *Window, path: []const u8) !bool {
         return false;
     };
     defer parsed.deinit();
-    for (parsed.value.tabs) |tab| {
-        self.newTabFromSpec(tab, true) catch |err| {
-            std.debug.print("sketerm: load tab '{s}' failed: {s}\n", .{ tab.title, @errorName(err) });
-        };
-    }
-    return true;
+    return try restoreTabsWithTree(self, parsed.value) != 0;
 }
 
 /// Build a Layout snapshot of the current window state.
@@ -534,13 +606,15 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
     // is read nested restored children under the wrong parent.
     var kept: std.ArrayList(*c.AdwTabPage) = .empty;
     defer kept.deinit(arena);
+    const selected = c.adw_tab_view_get_selected_page(self.tab_view);
+    var selected_tab: ?u32 = null;
     const n_pages = c.adw_tab_view_get_n_pages(self.tab_view);
     var i: c_int = 0;
     while (i < n_pages) : (i += 1) {
         const page = c.adw_tab_view_get_nth_page(self.tab_view, i);
         const wrapper = c.adw_tab_page_get_child(page);
         const root = c.gtk_widget_get_first_child(@ptrCast(wrapper));
-        if (root == null) continue;
+        if (root == null) return error.MissingChild;
 
         const title_cstr = c.adw_tab_page_get_title(page);
         const title = if (title_cstr != null) std.mem.span(@as([*:0]const u8, @ptrCast(title_cstr))) else "";
@@ -548,13 +622,13 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
         verifyTreeModel(self, page.?, root.?);
         // Model-based serialization (correct even while zoomed);
         // widget walk only as fallback for a missing model.
-        // A tab whose every pane is transient (a DevTools view and
-        // nothing else) serializes to nothing and is skipped, the same
-        // way a tab with no root widget is.
+        // Only a wholly transient tab may be omitted. An error must
+        // abort the snapshot before the atomic replacement.
         const tree = if (Window.tabTreeOf(page.?)) |t|
-            (modelTreeToLayout(self, arena, t.root) catch continue) orelse continue
+            (try modelTreeToLayout(self, arena, t.root)) orelse continue
         else
-            (collectTree(self, arena, root.?) catch continue) orelse continue;
+            (try collectTree(self, arena, root.?)) orelse continue;
+        if (page == selected) selected_tab = @intCast(tabs.items.len);
         try tabs.append(arena, .{
             .title = try arena.dupe(u8, title),
             .tree = tree,
@@ -576,7 +650,7 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
     const parents = try arena.alloc(?u32, kept.items.len);
     self.tab_forest.parentIndices(kept.items, parents);
     for (parents, 0..) |p, idx| tabs.items[idx].tree_parent = p;
-    return .{ .version = 2, .tabs = try tabs.toOwnedSlice(arena) };
+    return .{ .version = 2, .tabs = try tabs.toOwnedSlice(arena), .selected_tab = selected_tab };
 }
 
 /// A pane that PRESENTS a view it did not create — today only a
@@ -588,8 +662,13 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
 /// nothing about the old view id, so the honest snapshot omits the
 /// pane entirely and lets its split collapse onto the sibling.
 fn isTransientFace(p: *Pane) bool {
-    const wf = @import("webface.zig").WebFace.fromPane(p) orelse return false;
-    return wf.attached;
+    const group = @import("webgroup.zig").Group.fromPane(p) orelse return false;
+    return onlyInspectors(group.pages.items);
+}
+
+fn onlyInspectors(pages: anytype) bool {
+    for (pages) |page| if (!page.face.attached) return false;
+    return pages.len != 0;
 }
 
 /// Null when the subtree holds nothing worth restoring (see
@@ -1034,12 +1113,7 @@ pub fn loadDefaultLayoutIfPresent(self: *Window) !bool {
     };
     defer parsed.deinit();
 
-    for (parsed.value.tabs) |tab| {
-        self.newTabFromSpec(tab, true) catch |err| {
-            std.debug.print("sketerm: load tab '{s}' failed: {s}\n", .{ tab.title, @errorName(err) });
-        };
-    }
-    return true;
+    return try restoreTabsWithTree(self, parsed.value) != 0;
 }
 
 /// A null result (cancel, or the parent window tearing the picker
@@ -1162,7 +1236,7 @@ pub fn validateTree(tree: layout_mod.Tree) error{ InvalidLayout, EmptyCommand }!
             if (p.command.len == 0 and !local_reattach) return error.EmptyCommand;
         },
         .split => |s| {
-            if (s.children.len < 2) return error.InvalidLayout;
+            if (s.children.len != 2) return error.InvalidLayout;
             try validateTree(s.children[0]);
             try validateTree(s.children[1]);
         },
@@ -1330,14 +1404,47 @@ test "a web face restores page 0 of its pages, or the single address of an old f
     try testing.expect(firstWebPage(.{}).url == null);
 }
 
-test "the closed-tab ring keeps the newest sixteen" {
-    var ring: std.ArrayList(winmod.ClosedTab) = .empty;
-    defer ring.deinit(testing.allocator);
-    const titles = [_][]const u8{ "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17" };
-    for (titles) |title| pushClosed(&ring, testing.allocator, .{ .title = title });
-    try testing.expectEqual(MAX_CLOSED_TABS, ring.items.len);
-    try testing.expectEqualStrings("t2", ring.items[0].title);
-    try testing.expectEqualStrings("t17", ring.items[ring.items.len - 1].title);
+test "closed-tab storage plateaus after eviction and restores newest first" {
+    var meter = testing.FailingAllocator.init(@import("../util/testalloc.zig").no_resize, .{});
+    const gpa = meter.allocator();
+    var closed: ClosedTabs = .{};
+    defer closed.deinit(gpa);
+    var full_bytes: usize = 0;
+    var buf: [16]u8 = undefined;
+    for (0..256) |i| {
+        const title = try std.fmt.bufPrint(&buf, "tab-{d:0>3}", .{i});
+        closed.push(gpa, .{ .title = title, .cwd = "/project", .profile_name = "work" });
+        const live = meter.allocated_bytes - meter.freed_bytes;
+        if (i + 1 == MAX_CLOSED_TABS) full_bytes = live;
+        if (i + 1 > MAX_CLOSED_TABS) try testing.expectEqual(full_bytes, live);
+    }
+    try testing.expectEqual(MAX_CLOSED_TABS, closed.ring.items.len);
+    var expected: [16]u8 = undefined;
+    for (0..MAX_CLOSED_TABS) |i| {
+        const snapshot = closed.ring.pop().?;
+        defer snapshot.arena.deinit();
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "tab-{d:0>3}", .{255 - i}), snapshot.tab.title);
+        try testing.expectEqualStrings("/project", snapshot.tab.cwd.?);
+        try testing.expectEqualStrings("work", snapshot.tab.profile_name.?);
+    }
+    try testing.expectEqual(closed.ring.capacity * @sizeOf(ClosedTabs.Snapshot), meter.allocated_bytes - meter.freed_bytes);
+}
+
+test "closed-tab capture falls back on string failure and releases failed appends" {
+    const backing = @import("../util/testalloc.zig").no_resize;
+    var closed: ClosedTabs = .{};
+    defer closed.deinit(backing);
+    var fail_append = testing.FailingAllocator.init(backing, .{ .fail_index = 1 });
+    closed.push(fail_append.allocator(), .{ .title = "first" });
+    try testing.expectEqual(@as(usize, 0), closed.ring.items.len);
+    try testing.expectEqual(fail_append.allocated_bytes, fail_append.freed_bytes);
+
+    try closed.ring.ensureTotalCapacity(backing, 1);
+    var fail_strings = testing.FailingAllocator.init(backing, .{ .fail_index = 0 });
+    closed.push(fail_strings.allocator(), .{ .title = "second", .cwd = "/project", .profile_name = "work" });
+    const tab = closed.ring.items[0].tab;
+    try testing.expectEqualStrings("Tab", tab.title);
+    try testing.expect(tab.cwd == null and tab.profile_name == null);
 }
 
 const TF = @import("tabforest.zig").Forest(u32);
@@ -1449,6 +1556,11 @@ test "nesting saved by index restores the same tree" {
 test "a malformed tree is refused whole, before any pane of it is built" {
     const ok_pane: layout_mod.Tree = .{ .pane = .{ .cwd = "/", .command = &.{"sh"} } };
     try validateTree(ok_pane);
+    try testing.expectError(error.InvalidLayout, validateTree(.{ .split = .{
+        .orientation = .horizontal,
+        .ratio = 0.5,
+        .children = &.{ ok_pane, ok_pane, ok_pane },
+    } }));
     // A local durable session reattaches by name and needs no command...
     try validateTree(.{ .pane = .{ .cwd = "/", .command = &.{}, .mux_session = "work" } });
     // ...a remote one first spawns a local placeholder shell, which does.
@@ -1489,4 +1601,58 @@ test "a hand-edited layout file with a one-child split is refused" {
     });
     defer parsed.deinit();
     try testing.expectError(error.InvalidLayout, validateTree(parsed.value.tabs[0].tree));
+}
+
+test "an inspector cannot suppress the regular pages in its group" {
+    const Page = struct { face: struct { attached: bool } };
+    const pages = [_]Page{ .{ .face = .{ .attached = true } }, .{ .face = .{ .attached = false } } };
+    try testing.expect(onlyInspectors(pages[0..1]));
+    try testing.expect(!onlyInspectors(pages[0..]));
+}
+
+test "failed restores leave holes in saved selection and count only opened tabs" {
+    var token: u64 = 0;
+    const page: *c.AdwTabPage = @ptrCast(&token);
+    const pages = [_]?*c.AdwTabPage{ null, page };
+    try testing.expectEqual(@as(usize, 0), restoredPages(&.{}, null).count);
+    try testing.expectEqual(@as(usize, 0), restoredPages(pages[0..1], 0).count);
+    try testing.expectEqual(@as(usize, 1), restoredPages(&pages, 1).count);
+    try testing.expect(restoredPages(&pages, 1).selected == page);
+    try testing.expect(restoredPages(&pages, 0).selected == null);
+    try testing.expect(restoredPages(&pages, 2).selected == null);
+}
+
+test "a missing last.json allows autosave, an unrestorable tab protects the existing file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sketerm/last.json", .{&tmp.sub_path});
+    defer testing.allocator.free(path);
+
+    // Both paths must stop before a GTK widget or daemon is needed.
+    var win: Window = undefined;
+    win.allocator = testing.allocator;
+    win.tab_forest = winmod.TabForest.init(testing.allocator);
+    defer win.tab_forest.deinit();
+    win.save_on_close = true;
+    const Notice = struct {
+        var count: usize = 0;
+        var message: []const u8 = "";
+
+        fn record(_: *Window, text: []const u8) void {
+            count += 1;
+            message = text;
+        }
+    };
+    try testing.expect(!try restoreLastFile(&win, path, Notice.record));
+    try testing.expectEqual(@as(usize, 0), Notice.count);
+    try testing.expect(win.save_on_close);
+
+    var tab = nestedSpec(null, false);
+    tab.tree.pane.command = &.{};
+    try layout_mod.save(testing.allocator, .{ .tabs = &.{tab}, .selected_tab = 0 }, path);
+    try testing.expect(!try restoreLastFile(&win, path, Notice.record));
+    try testing.expectEqual(@as(usize, 1), Notice.count);
+    try testing.expect(std.mem.indexOf(u8, Notice.message, "last.json") != null);
+    try testing.expect(std.mem.indexOf(u8, Notice.message, "Save Layout") != null);
+    try testing.expect(!win.save_on_close);
 }

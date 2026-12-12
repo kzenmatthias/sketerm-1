@@ -162,6 +162,15 @@ fn reconnect() void {
     s.retry_at_ms = 0;
 }
 
+/// Release the process-wide connection and reply queue after the last window.
+pub fn shutdown() void {
+    markDead();
+    // Backoff can leave capacity even after reconnect resets the state to
+    // idle. A never-used store has neither capacity nor an initialized gpa.
+    if (g_store.pending.capacity != 0) g_store.pending.deinit(g_store.gpa);
+    g_store = .{};
+}
+
 fn markDeadNoConn() void {
     const s = &g_store;
     s.state = .dead;
@@ -743,6 +752,31 @@ pub fn parseContainerId(arena: std.mem.Allocator, payload: []const u8) u32 {
     }) catch return 0;
     if (!parsed.ok) return 0;
     return parsed.id;
+}
+
+test "webstore: shutdown releases a refused request after a socket change during backoff" {
+    const a = std.testing.allocator;
+    const saved = g_store;
+    const old_socket = storeSocketConfigured() orelse "";
+    const saved_socket = try a.dupe(u8, old_socket);
+    defer a.free(saved_socket);
+    defer {
+        setStoreSocket(saved_socket);
+        g_store = saved;
+    }
+    g_store = .{ .state = .dead, .gpa = a, .retry_at_ms = std.math.maxInt(i64) };
+    const Reject = struct {
+        fn callback(_: ?*anyopaque, _: bool, _: []const u8) void {
+            unreachable;
+        }
+    };
+    try std.testing.expect(!historyQuery(a, "", 1, null, Reject.callback));
+    try std.testing.expect(g_store.pending.capacity > 0);
+    setStoreSocket(if (old_socket.len == 0) "/test-store" else "");
+    try std.testing.expect(g_store.state == .idle);
+    shutdown();
+    try std.testing.expectEqual(@as(usize, 0), g_store.pending.capacity);
+    shutdown();
 }
 
 test "webstore: container_list reply parses containers and site rules" {

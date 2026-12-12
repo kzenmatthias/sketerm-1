@@ -229,6 +229,13 @@ const FileClipboardOwner = struct {
 
 var file_clipboard_owner: FileClipboardOwner = .{};
 
+/// Drop our references after GTK shutdown without replacing the desktop clipboard.
+pub fn shutdownClipboard() void {
+    file_clipboard_owner.release();
+    clipboard.resetShared();
+    fileExport.shutdown();
+}
+
 fn onFileClipboardChanged(clip: *c.GdkClipboard, _: ?*anyopaque) callconv(.c) void {
     if (file_clipboard_owner.clip != clip or c.gdk_clipboard_get_content(clip) == file_clipboard_owner.provider) return;
     file_clipboard_owner.release();
@@ -1277,19 +1284,9 @@ pub fn linkHere(self: *BrowserView, tab: *BTab, target: []const u8, hard: bool) 
         if (dir.len == 1) "" else dir, name,
     }) catch return;
     const req = self.nextReq();
-    self.deferUndo(req, self.makeUndo(
-        tab.hc.host,
-        .link_created,
-        link,
-        target,
-        if (hard) "hardlink" else "symlink",
-    ));
-    self.sendOp(tab.hc, .{
-        .req = req,
-        .op = if (hard) "hardlink" else "symlink",
-        .path = link,
-        .to = target,
-    });
+    const verb: []const u8 = if (hard) "hardlink" else "symlink";
+    if (!self.sendOpOk(tab.hc, .{ .req = req, .op = verb, .path = link, .to = target })) return;
+    self.deferUndo(req, self.makeUndo(tab.hc.host, .link_created, link, target, verb));
     self.setStatusFmt("{s} link: {s} -> {s}", .{ if (hard) "hard" else "symbolic", name, target });
 }
 
@@ -1595,6 +1592,7 @@ fn pathIsDir(tab: *BTab, path: []const u8) bool {
 }
 
 fn trashOne(self: *BrowserView, hc: *HostConn, path: []const u8) void {
+    self.pending_jobs.ensureUnusedCapacity(self.allocator, 1) catch return;
     const req = self.nextReq();
     const pj = self.allocator.create(PendingJob) catch return;
     pj.* = .{
@@ -1607,13 +1605,13 @@ fn trashOne(self: *BrowserView, hc: *HostConn, path: []const u8) void {
         .op = .trash,
         .undo_trash_orig = self.allocator.dupe(u8, path) catch null,
     };
-    self.pending_jobs.append(self.allocator, pj) catch {
+    if (!self.sendOpOk(hc, .{ .req = req, .op = "trash", .path = path })) {
         if (pj.undo_trash_orig) |o| self.allocator.free(o);
         self.allocator.free(pj.label);
         self.allocator.destroy(pj);
         return;
-    };
-    self.sendOp(hc, .{ .req = req, .op = "trash", .path = path });
+    }
+    self.pending_jobs.appendAssumeCapacity(pj);
 }
 
 pub fn onMenuTrash(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1825,16 +1823,12 @@ pub fn createEntry(self: *BrowserView, tab: *BTab, kind: NewEntryKind, name: []c
     const dir = tab.root.path;
     const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ if (dir.len == 1) "" else dir, name }) catch return;
     const req = self.nextReq();
-    switch (kind) {
-        .directory => {
-            self.deferUndo(req, self.makeUndo(tab.hc.host, .rmdir_created, path, "", ""));
-            self.sendOp(tab.hc, .{ .req = req, .op = "mkdir", .path = path });
-        },
-        .file => {
-            self.deferUndo(req, self.makeUndo(tab.hc.host, .delete_created, path, "", ""));
-            self.sendOp(tab.hc, .{ .req = req, .op = "create", .path = path });
-        },
-    }
+    const verb: []const u8 = switch (kind) {
+        .directory => "mkdir",
+        .file => "create",
+    };
+    if (!self.sendOpOk(tab.hc, .{ .req = req, .op = verb, .path = path })) return;
+    self.deferUndo(req, self.makeUndo(tab.hc.host, if (kind == .directory) .rmdir_created else .delete_created, path, "", ""));
 }
 
 /// Replace the entry's tag list (comma-separated; empty clears).
@@ -1991,19 +1985,27 @@ pub fn abandonRenameRuns(self: *BrowserView, hc: *HostConn) void {
 fn completeRenameRun(self: *BrowserView, run: *RenameRun) void {
     defer run.destroy(self.allocator);
     const landed = run.landed();
-    const total = run.outcome.items.len;
+    // A replay can run out of memory before even recording a refused pair.
+    const total = if (run.history_op) |op| op.batchCount() else run.outcome.items.len;
     const err = run.first_error orelse "not sent";
     if (run.history_op) |op| {
         run.history_op = null;
         const direction = run.history_direction;
-        if (landed == total) {
-            self.finishHistory(op, direction);
-        } else {
-            // Partial: what landed stays landed; the record goes back
-            // so the rest can be retried.
-            self.restoreHistory(op, direction);
-            self.setStatusFmt("{s} batch rename: {d} of {d} renamed; {s}", .{ @tagName(direction), landed, total, errorPhrase(err) });
+        if (landed > 0) {
+            const completed = if (landed == total) op else splitLanded(run, op);
+            const dest = if (direction == .undo) &self.redo_stack else &self.undo_stack;
+            // A retry rejoins the preceding successes, but never crosses an
+            // intervening history step or merges unrelated identical renames.
+            if (completed.batch_id != 0 and dest.items.len != 0 and dest.items[dest.items.len - 1].batch_id == completed.batch_id) {
+                const prior = dest.pop().?;
+                for (completed.batch_members, prior.batch_members) |*member, old| member.* = member.* or old;
+                prior.destroy(self.allocator);
+            }
+            if (landed == total) return self.finishHistory(completed, direction);
+            self.pushHistoryStack(dest, completed);
         }
+        self.restoreHistory(op, direction);
+        self.setStatusFmt("{s} batch rename: {d} of {d} renamed; {s}", .{ @tagName(direction), landed, total, errorPhrase(err) });
         return;
     }
     if (landed > 0) {
@@ -2036,21 +2038,156 @@ fn completeRenameRun(self: *BrowserView, run: *RenameRun) void {
     }
 }
 
+// Outcomes follow submission order, not reply order. An unsent suffix
+// has no outcome at all and remains on the source stack.
+fn splitLanded(run: *RenameRun, op: *UndoOp) *UndoOp {
+    const completed = run.split_op.?;
+    run.split_op = null;
+    var k: usize = 0;
+    for (0..op.batch_members.len) |offset| {
+        const i = if (run.history_direction == .undo) op.batch_members.len - 1 - offset else offset;
+        if (!op.batch_members[i]) continue;
+        if (k == run.outcome.items.len) break;
+        if (run.outcome.items[k] == 1) {
+            completed.batch_members[i] = true;
+            op.batch_members[i] = false;
+        }
+        k += 1;
+    }
+    return completed;
+}
+
+fn reserveBatchSplit(self: *BrowserView, op: *UndoOp, n: usize) !*UndoOp {
+    const a = self.allocator;
+    const split = self.makeUndo(op.host, .rename_batch, op.a, op.b, "") orelse return error.OutOfMemory;
+    errdefer split.destroy(a);
+    split.batch_members = try a.alloc(bool, n);
+    @memset(split.batch_members, false);
+    if (op.batch_members.len == 0) {
+        op.batch_members = try a.alloc(bool, n);
+        @memset(op.batch_members, true);
+        op.batch_id = self.next_history_batch;
+        self.next_history_batch += 1;
+    }
+    split.batch_id = op.batch_id;
+    return split;
+}
+
 /// Undo (reverse order, current -> original) or redo (execution
 /// order, original -> current) a whole `rename_batch` record.
 fn replayRenameBatch(self: *BrowserView, hc: *HostConn, op: *UndoOp, direction: HistoryDirection) void {
+    // Other operations can push history while replies are outstanding.
+    self.undo_stack.ensureTotalCapacity(self.allocator, UNDO_CAP + 1) catch return self.restoreHistory(op, direction);
+    self.redo_stack.ensureTotalCapacity(self.allocator, UNDO_CAP + 1) catch return self.restoreHistory(op, direction);
+    self.rename_runs.ensureUnusedCapacity(self.allocator, 1) catch return self.restoreHistory(op, direction);
     const run = self.allocator.create(RenameRun) catch return self.restoreHistory(op, direction);
     run.* = .{ .hc = hc, .history_op = op, .history_direction = direction };
     const n = batchrename.count(op.a);
+    if (op.batchCount() > 1) {
+        run.split_op = reserveBatchSplit(self, op, n) catch {
+            run.history_op = null;
+            run.destroy(self.allocator);
+            return self.restoreHistory(op, direction);
+        };
+    }
     var k: usize = 0;
     while (k < n) : (k += 1) {
         const i = if (direction == .undo) n - 1 - k else k;
-        const cur = batchrename.nth(op.a, i) orelse continue;
-        const orig = batchrename.nth(op.b, i) orelse continue;
+        if (op.batch_members.len != 0 and !op.batch_members[i]) continue;
+        const cur = batchrename.nth(op.a, i) orelse break;
+        const orig = batchrename.nth(op.b, i) orelse break;
         const sent = if (direction == .undo) addRenameToRun(self, run, cur, orig) else addRenameToRun(self, run, orig, cur);
         if (!sent) break;
     }
     finishRunStart(self, run, if (direction == .undo) "undo batch rename" else "redo batch rename");
+}
+
+test "partial batch history retries only missing pairs and reunites successes in execution order" {
+    const t = std.testing;
+    const a = t.allocator;
+    var view = BrowserView{ .allocator = a, .widgets_dead = true };
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    var wire_alloc = t.FailingAllocator.init(@import("../../util/testalloc.zig").no_resize, .{});
+    var hc = HostConn{ .view = &view, .host = null, .state = .ready, .conn = .{ .allocator = wire_alloc.allocator(), .fd = pair[0], .caps = .{ .copy_no_replace = true } } };
+    defer hc.conn.deinit();
+    defer hc.pending_mutations.deinit(a);
+    try view.conns.append(a, &hc);
+    defer view.conns.deinit(a);
+    defer {
+        for (view.rename_runs.items) |run| run.destroy(a);
+        view.rename_runs.deinit(a);
+        for (view.undo_stack.items) |op| op.destroy(a);
+        view.undo_stack.deinit(a);
+        view.clearRedo();
+        view.redo_stack.deinit(a);
+    }
+    const Check = struct {
+        fn order(v: *BrowserView, expected: []const []const u8) !void {
+            try std.testing.expect(v.history_busy and v.rename_runs.items.len == 1);
+            const run = v.rename_runs.items[0];
+            try std.testing.expectEqual(expected.len, run.waiting());
+            for (expected, 0..) |path, i| try std.testing.expectEqualStrings(path, run.pairs.items[i][0]);
+        }
+
+        fn reply(v: *BrowserView, host: *HostConn, index: usize, ok: bool) !void {
+            const req = v.rename_runs.items[0].reqs.items[index];
+            var buf: [96]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&buf, "{{\"req\":{d},\"ok\":{},\"error\":\"ACCES\"}}", .{ req, ok });
+            _ = v.onReply(host, payload);
+        }
+    };
+    view.pushUndo(view.makeUndo(null, .rename_batch, "/A\x00/B\x00/C", "/a\x00/b\x00/c", "") orelse return error.OutOfMemory);
+    // Sweep serializer allocation failures until exactly one frame gets out.
+    try hc.conn.wbuf.ensureUnusedCapacity(hc.conn.allocator, 512);
+    for (0..32) |allowed| {
+        wire_alloc.fail_index = wire_alloc.alloc_index + allowed;
+        view.performUndo();
+        if (view.history_busy) break;
+        try t.expect(view.undo_stack.items.len == 1 and view.redo_stack.items.len == 0);
+    }
+    wire_alloc.fail_index = std.math.maxInt(usize);
+    try Check.order(&view, &.{"/C"});
+    try Check.reply(&view, &hc, 0, true);
+    try t.expect(!view.history_busy and view.undo_stack.items.len == 1 and view.redo_stack.items.len == 1);
+    try t.expectEqual(@as(usize, 1), view.redo_stack.items[0].batchCount());
+    view.performUndo();
+    try Check.order(&view, &.{ "/B", "/A" });
+    try Check.reply(&view, &hc, 1, true);
+    try Check.reply(&view, &hc, 0, true);
+    try t.expect(view.undo_stack.items.len == 0 and view.redo_stack.items.len == 1);
+
+    view.performRedo();
+    try Check.order(&view, &.{ "/a", "/b", "/c" });
+    try Check.reply(&view, &hc, 2, true);
+    try Check.reply(&view, &hc, 1, false);
+    try Check.reply(&view, &hc, 0, true);
+    view.performRedo();
+    try Check.order(&view, &.{"/b"});
+    try Check.reply(&view, &hc, 0, true);
+    try t.expect(view.undo_stack.items.len == 1 and view.redo_stack.items.len == 0);
+    view.performUndo();
+    try Check.order(&view, &.{ "/C", "/B", "/A" });
+    for (0..3) |i| try Check.reply(&view, &hc, i, true);
+    try t.expect(!view.history_busy and hc.pending_mutations.count() == 0);
+}
+
+test "batch split allocation refusal leaves the original record intact" {
+    const Check = struct {
+        fn reserve(a: std.mem.Allocator) !void {
+            var view = BrowserView{ .allocator = a, .widgets_dead = true };
+            const op = view.makeUndo("remote", .rename_batch, "/A\x00/B", "/a\x00/b", "") orelse return error.OutOfMemory;
+            defer op.destroy(a);
+            const split = reserveBatchSplit(&view, op, 2) catch |err| {
+                try std.testing.expect(op.batch_id == 0 and op.batch_members.len == 0 and op.batchCount() == 2);
+                return err;
+            };
+            defer split.destroy(a);
+            try std.testing.expect(op.batchCount() == 2 and split.batchCount() == 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../../util/testalloc.zig").no_resize, Check.reserve, .{});
 }
 
 /// Send the rename wire op for `old` → same directory, `name`; with
@@ -2436,6 +2573,7 @@ pub fn makeUndo(
         return null;
     } else null;
     const a_owned = self.allocator.dupe(u8, a) catch {
+        if (host_owned) |h| self.allocator.free(h);
         self.allocator.destroy(op);
         return null;
     };
@@ -2504,9 +2642,7 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
                 self.setStatusFmt("history operation retained: {s} lacks safe no-replace support", .{hc.label()});
                 return self.restoreHistory(op, direction);
             }
-            const req = self.nextReq();
-            if (!self.deferHistory(req, hc, op, direction)) return;
-            self.sendOp(hc, .{ .req = req, .op = "rename", .path = if (direction == .undo) op.a else op.b, .to = if (direction == .undo) op.b else op.a, .no_replace = true });
+            sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = "rename", .path = if (direction == .undo) op.a else op.b, .to = if (direction == .undo) op.b else op.a, .no_replace = true });
         },
         .delete_created => {
             var lbl: [128]u8 = undefined;
@@ -2527,9 +2663,7 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
                 self.startHistoryJob(hc, "trash", op.b, "", "", label, op, direction, false);
         },
         .rmdir_created => {
-            const req = self.nextReq();
-            if (!self.deferHistory(req, hc, op, direction)) return;
-            self.sendOp(hc, .{ .req = req, .op = if (direction == .undo) "delete" else "mkdir", .path = op.a });
+            sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = if (direction == .undo) "delete" else "mkdir", .path = op.a });
         },
         .rename_batch => {
             if (!hc.io().caps.copy_no_replace) {
@@ -2541,23 +2675,93 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
         .link_created => {
             // Undo unlinks the link (never its target); redo recreates
             // it with the verb recorded in `p`.
-            const req = self.nextReq();
-            if (!self.deferHistory(req, hc, op, direction)) return;
             if (direction == .undo) {
-                self.sendOp(hc, .{ .req = req, .op = "delete", .path = op.a });
+                sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = "delete", .path = op.a });
             } else {
-                self.sendOp(hc, .{ .req = req, .op = op.p, .path = op.a, .to = op.b });
+                sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = op.p, .path = op.a, .to = op.b });
             }
         },
     }
 }
 
-pub fn deferHistory(self: *BrowserView, req: u32, hc: *HostConn, op: *UndoOp, direction: HistoryDirection) bool {
-    self.pending_history.append(self.allocator, .{ .req = req, .hc = hc, .op = op, .direction = direction }) catch {
-        self.restoreHistory(op, direction);
-        return false;
-    };
-    return true;
+/// Reserve before sending so only an admitted request takes the history record.
+fn sendHistory(self: *BrowserView, hc: *HostConn, op: *UndoOp, direction: HistoryDirection, args: anytype) void {
+    self.pending_history.ensureUnusedCapacity(self.allocator, 1) catch return self.restoreHistory(op, direction);
+    if (!self.sendOpOk(hc, args)) return self.restoreHistory(op, direction);
+    self.pending_history.appendAssumeCapacity(.{ .req = args.req, .hc = hc, .op = op, .direction = direction });
+}
+
+test "queue refusal retains every undo and redo step without creating phantom undo records" {
+    const t = std.testing;
+    const a = t.allocator;
+    var view = BrowserView{ .allocator = a, .widgets_dead = true };
+    // A ready connection without a negotiated profile rejects every fs_op.
+    var hc = HostConn{ .view = &view, .host = null, .state = .ready, .conn = .{ .allocator = a, .fd = -1, .proto = 0, .caps = .{ .copy_no_replace = true } } };
+    defer hc.pending_mutations.deinit(a);
+    try view.conns.append(a, &hc);
+    defer view.conns.deinit(a);
+    defer view.pending_history.deinit(a);
+    defer view.pending_jobs.deinit(a);
+    defer view.pending_undo.deinit(a);
+    defer view.rename_runs.deinit(a);
+    defer view.undo_stack.deinit(a);
+    defer view.redo_stack.deinit(a);
+    for ([_]HistoryDirection{ .undo, .redo }) |direction| {
+        const source = if (direction == .undo) &view.undo_stack else &view.redo_stack;
+        for ([_]@FieldType(UndoOp, "kind"){ .rename_back, .rmdir_created, .link_created, .delete_created, .trash_restore, .rename_batch }) |kind| {
+            const op = view.makeUndo(null, kind, "/new", "/old", "symlink") orelse return error.OutOfMemory;
+            defer op.destroy(a);
+            try source.append(a, op);
+            view.beginHistory(direction);
+            try t.expect(!view.history_busy);
+            try t.expect(source.items.len == 1 and source.pop().? == op);
+            try t.expect(view.pending_history.items.len == 0 and view.pending_jobs.items.len == 0 and view.rename_runs.items.len == 0);
+        }
+    }
+    var root = Dir{ .allocator = a, .path = @constCast("/dir"), .view_id = 1 };
+    var tab = BTab{ .view = &view, .hc = &hc, .root = &root, .page = undefined, .listing_box = undefined, .colview = undefined, .tab_label = undefined };
+    createEntry(&view, &tab, .directory, "folder");
+    createEntry(&view, &tab, .file, "file");
+    linkHere(&view, &tab, "/target", false);
+    trashOne(&view, &hc, "/old");
+    try t.expect(view.pending_undo.items.len == 0 and view.pending_jobs.items.len == 0);
+    try t.expectEqual(@as(usize, 0), hc.pending_mutations.count());
+}
+
+test "undo retries after mutation tracking allocation fails and advances only on reply" {
+    const t = std.testing;
+    var failing = t.FailingAllocator.init(@import("../../util/testalloc.zig").no_resize, .{});
+    const a = failing.allocator();
+    var view = BrowserView{ .allocator = a, .widgets_dead = true };
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    var hc = HostConn{ .view = &view, .host = null, .state = .ready, .conn = .{ .allocator = t.allocator, .fd = pair[0] } };
+    defer hc.conn.deinit();
+    defer hc.pending_mutations.deinit(a);
+    try view.conns.append(a, &hc);
+    defer view.conns.deinit(a);
+    const op = view.makeUndo(null, .rmdir_created, "/created", "", "") orelse return error.OutOfMemory;
+    defer op.destroy(a);
+    try view.undo_stack.append(a, op);
+    defer view.undo_stack.deinit(a);
+    defer view.redo_stack.deinit(a);
+    try view.pending_history.ensureUnusedCapacity(a, 1);
+    defer view.pending_history.deinit(a);
+    failing.fail_index = failing.alloc_index;
+    view.performUndo();
+    try t.expect(failing.has_induced_failure and !view.history_busy);
+    try t.expect(view.pending_history.items.len == 0 and view.undo_stack.items[0] == op);
+    failing.fail_index = std.math.maxInt(usize);
+    view.performUndo();
+    try t.expect(view.history_busy and view.pending_history.items.len == 1);
+    try t.expect(view.undo_stack.items.len == 0 and view.redo_stack.items.len == 0);
+    var buf: [80]u8 = undefined;
+    const reply = try std.fmt.bufPrint(&buf, "{{\"req\":{d},\"ok\":true}}", .{view.pending_history.items[0].req});
+    _ = view.onReply(&hc, reply);
+    try t.expect(!view.history_busy and view.pending_history.items.len == 0);
+    try t.expect(view.redo_stack.items.len == 1 and view.redo_stack.items[0] == op);
+    try t.expectEqual(@as(usize, 0), hc.pending_mutations.count());
 }
 
 pub fn finishHistory(self: *BrowserView, op: *UndoOp, direction: HistoryDirection) void {

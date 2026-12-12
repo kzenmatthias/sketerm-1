@@ -321,6 +321,7 @@ pub const SiteInfo = struct {
         _ = c.g_signal_connect_data(route_drop, "notify::selected", @ptrCast(&onRouteChanged), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(route_host, "activate", @ptrCast(&onRouteApply), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(route_apply, "clicked", @ptrCast(&onRouteApply), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        _ = c.g_signal_connect_data(pop, "closed", @ptrCast(&onClosed), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
         c.gtk_widget_set_parent(pop, c.gtk_widget_get_parent(anchor) orelse anchor);
         self.parented = true;
@@ -586,6 +587,15 @@ fn onRouteChanged(_: *c.GtkWidget, _: *c.GParamSpec, user: ?*anyopaque) callconv
 
 fn onRouteApply(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     applyRoute(cast.userData(SiteInfo, user));
+}
+
+fn onClosed(pop: *c.GtkPopover, user: ?*anyopaque) callconv(.c) void {
+    const self = cast.userData(SiteInfo, user);
+    if (!self.parented) return;
+    const face = webface.faceByView(self.view) orelse return;
+    // The toolbar button cannot take focus. Escape should hand keyboard
+    // actions back to the page unless a dialog already took focus.
+    @import("menu.zig").returnFocusTo(face.view_area, @ptrCast(pop));
 }
 
 fn applyRoute(self: *SiteInfo) void {

@@ -285,7 +285,6 @@ fn openForProfile(
     );
     ctx.live_next = first_context;
     first_context = ctx;
-    open_dialogs += 1;
 
     appendPage(@ptrCast(@alignCast(dialog)), ctx, &profilesPage);
     appendPage(@ptrCast(@alignCast(dialog)), ctx, &appearancePage);
@@ -306,7 +305,6 @@ fn openForProfile(
 
 fn onClosed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(Ctx, user);
-    if (open_dialogs > 0) open_dialogs -= 1;
     unlinkContext(ctx);
     ctx.win = null;
     ctx.dialog = null;
@@ -318,15 +316,27 @@ fn freeCtx(user: ?*anyopaque) callconv(.c) void {
     ctx.allocator.destroy(ctx);
 }
 
-/// Live preference dialogs in this process. They hold a DEEP COPY of
-/// the config taken at open time, so a config reload landing underneath
-/// one would be undone by the dialog's next row change; the file
-/// watcher checks this and stands down instead.
-var open_dialogs: u32 = 0;
+/// Each window owns an independent working copy and save revision.
 var first_context: ?*Ctx = null;
 
-pub fn isOpen() bool {
-    return open_dialogs > 0;
+pub fn isOpenForWindow(win: *WindowOpaque) bool {
+    return contextForWindow(win) != null;
+}
+
+pub fn noteSaved(win: *WindowOpaque, previous: Config.DiskRevision, current: Config.DiskRevision) void {
+    const ctx = contextForWindow(win) orelse return;
+    if (!std.meta.eql(ctx.cfg.disk, previous)) return;
+    ctx.cfg.disk = current;
+    ctx.cfg.save_failed = false;
+}
+
+pub fn showNotice(win: *WindowOpaque, text: [:0]const u8) bool {
+    const ctx = contextForWindow(win) orelse return false;
+    const dialog = ctx.dialog orelse return false;
+    const toast = c.adw_toast_new(text.ptr);
+    c.adw_toast_set_timeout(toast, 10);
+    c.adw_preferences_window_add_toast(@ptrCast(@alignCast(dialog)), toast);
+    return true;
 }
 
 fn contextForWindow(win: *WindowOpaque) ?*Ctx {
@@ -347,6 +357,42 @@ fn unlinkContext(ctx: *Ctx) void {
         }
         link = &live.live_next;
     }
+}
+
+test "Preferences: a successful autosave advances only its own dialog's snapshot" {
+    const t = std.testing;
+    var td = @import("../util/pathz.zig").TempDir.make("prefs-windows") orelse return error.SkipZigTest;
+    defer td.remove();
+    const path = try std.fmt.allocPrint(t.allocator, "{s}/config.conf", .{td.path()});
+    defer t.allocator.free(path);
+    var initial = Config.loadWithOverride(t.allocator, path);
+    defer initial.deinit();
+    var windows: [2]u8 = .{ 0, 0 };
+    var dialogs: [2]Ctx = undefined;
+    const saved_head = first_context;
+    defer first_context = saved_head;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for (&dialogs, &windows) |*ctx, *win| {
+        ctx.win = win;
+        ctx.cfg = try initial.cloneInto(arena.allocator());
+        ctx.live_next = first_context;
+        first_context = ctx;
+    }
+    for ([_]u16{ 17, 18 }) |size| {
+        dialogs[0].cfg.settings.font_size = size;
+        var applied = try dialogs[0].cfg.clone(t.allocator);
+        defer applied.deinit();
+        const previous = applied.disk;
+        try applied.save(t.allocator, path);
+        noteSaved(&windows[0], previous, applied.disk);
+    }
+    dialogs[1].cfg.settings.font_size = 24;
+    try t.expectError(error.ConfigChanged, dialogs[1].cfg.save(t.allocator, path));
+    try t.expectEqual(@as(u16, 24), dialogs[1].cfg.settings.font_size);
+    var saved = try Config.loadFromPath(t.allocator, path);
+    defer saved.deinit();
+    try t.expectEqual(@as(u16, 18), saved.settings.font_size);
 }
 
 /// Destroy this Window's Preferences before its Zig state is freed.

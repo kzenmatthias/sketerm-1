@@ -13,7 +13,6 @@ const fsserve = @import("../../mux/fsserve.zig");
 const proto = @import("../../web/protocol.zig");
 const host_mod = @import("../webface.zig");
 const WebFace = host_mod.WebFace;
-const client = host_mod.client;
 const findFaceGlobal = host_mod.findFaceGlobal;
 const openLocalFile = WebFace.openLocalFile;
 
@@ -36,6 +35,8 @@ pub const Download = struct {
     source_host: []u8 = &.{},
     staged: bool = false,
     downloaded: bool = false,
+    auto_save: ?download_policy.AutoSave = null,
+    local_stage: download_policy.StagePin = .{},
     retry_req: u32 = 0,
     retry_at_ms: i64 = 0,
     retry_btn: ?*c.GtkWidget = null,
@@ -63,7 +64,16 @@ pub const Download = struct {
     open_btn: *c.GtkWidget,
     reveal_btn: *c.GtkWidget,
 
+    fn unlinkStage(self: *Download) void {
+        if (self.local_stage.fd < 0) return;
+        var z: [4608]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&z, "{s}", .{self.path}, 0) catch return self.local_stage.close();
+        self.local_stage.discard(path.ptr);
+    }
+
     pub fn free(self: *Download, a: std.mem.Allocator) void {
+        if (!self.downloaded) self.unlinkStage() else self.local_stage.close();
+        if (self.auto_save) |*save| save.discard(a);
         a.free(self.name);
         a.free(self.path);
         a.free(self.remote_host);
@@ -142,7 +152,7 @@ pub const DlPickCtx = struct {
 /// The row appears in the pane's download strip like any other, so
 /// the user can see (and cancel) what an assistant is fetching.
 pub fn webDownloadStart(self: *WebFace, url: []const u8, path: []const u8) ?u32 {
-    if (self.widgets_dead) return null;
+    if (self.widgets_dead or !self.view_live) return null;
     if (!self.cl.has(.downloads) or !self.cl.has(.download_start)) return null;
     if (self.cl.isRemote() and !self.cl.has(.download_staging)) return null;
     // A watched page is another client's view: the helper drops
@@ -150,7 +160,7 @@ pub fn webDownloadStart(self: *WebFace, url: []const u8, path: []const u8) ?u32 
     // with no reply, so the request would sit `pending` until the
     // sweep failed it with a reason naming the wrong cause.
     if (self.cl.observer) return null;
-    if (path.len == 0 or path[0] != '/') return null;
+    if (path.len == 0 or path[0] != '/' or std.mem.indexOfScalar(u8, path, 0) != null) return null;
     const owned = self.allocator.dupe(u8, path) catch return null;
     const owned_url = self.allocator.dupe(u8, url) catch {
         self.allocator.free(owned);
@@ -169,7 +179,14 @@ pub fn webDownloadStart(self: *WebFace, url: []const u8, path: []const u8) ?u32 
         self.allocator.free(owned_url);
         return null;
     };
-    self.cl.post(proto.DownloadStart{ .view = self.view, .req = req, .url = url });
+    if (!self.cl.postChecked(proto.DownloadStart{ .view = self.view, .req = req, .url = url })) {
+        // A synchronous disconnect already answered every queued request.
+        if (self.takeAsked(req)) |lost| {
+            self.allocator.free(lost.path);
+            self.allocator.free(lost.url);
+            return null;
+        }
+    }
     return req;
 }
 
@@ -241,8 +258,7 @@ pub fn webDownloadCancel(self: *WebFace, req: u32) bool {
     for (self.downloads.items) |d| {
         if (d.req != req or d.req == 0) continue;
         if (d.state == .downloading) {
-            d.canceled = true;
-            self.cl.post(proto.DownloadCancel{ .view = self.view, .id = d.id });
+            self.actOnRow(d);
             return true;
         }
         return false;
@@ -321,6 +337,34 @@ pub fn recordFailedRequest(self: *WebFace, req: u32, path: []const u8, url: []co
     self.buildDlRow(d);
 }
 
+/// A helper restart reuses engine ids, while transfer-service deliveries survive it.
+pub fn engineLost(self: *WebFace) void {
+    self.dl_picks.clearRetainingCapacity();
+    const reason = "The browser connection was lost. Reload the page, then retry the download.";
+    for (self.downloads.items) |d| {
+        d.id = 0;
+        if (d.state == .downloading) {
+            d.retry_req = 0;
+            self.failDownload(d, reason);
+        }
+    }
+    while (self.dl_asked.pop()) |asked| {
+        defer self.allocator.free(asked.path);
+        defer self.allocator.free(asked.url);
+        self.recordFailedRequest(asked.req, asked.path, asked.url, reason);
+    }
+}
+
+/// A dialog owns its context; only the outstanding offer can authorize the answer.
+pub fn takePick(self: *WebFace, id: u32, expected: ?*DlPickCtx) bool {
+    for (self.dl_picks.items, 0..) |pick, i| {
+        if (pick.id != id or (expected != null and pick != expected)) continue;
+        _ = self.dl_picks.swapRemove(i);
+        return true;
+    }
+    return false;
+}
+
 pub fn findDownload(self: *WebFace, id: u32) ?*Download {
     for (self.downloads.items) |d| {
         if (d.id == id) return d;
@@ -332,7 +376,7 @@ pub fn findDownload(self: *WebFace, id: u32) ?*Download {
 /// decision goes to whichever client owns the view (a held decision
 /// must always be answered).
 pub fn declineDownload(view: u32, id: u32) void {
-    const cl = if (findFaceGlobal(view)) |f| f.cl else client();
+    const cl = if (findFaceGlobal(view)) |f| f.cl else return;
     cl.post(proto.DownloadDecide{ .view = view, .id = id, .path = "" });
 }
 
@@ -359,10 +403,10 @@ pub fn onDownloadOffer(self: *WebFace, ev: proto.EvDownloadOffer) void {
             return;
         }
         d.id = ev.id;
-        self.cl.post(proto.DownloadDecide{ .view = self.view, .id = d.id, .path = d.path, .stage = @intFromBool(d.source_host.len != 0) });
+        decide(self, d);
         return;
     }
-    const name = if (ev.name.len != 0) ev.name else "download";
+    const name = download_policy.safeName(ev.name);
     // An automation request named its own path: answer it with
     // that, dialog policy or not. The caller is waiting on a file
     // at a path it chose, and there is nobody at a save dialog.
@@ -406,6 +450,11 @@ pub fn onDownloadOffer(self: *WebFace, ev: proto.EvDownloadOffer) void {
             return;
         },
     };
+    self.dl_picks.append(self.allocator, ctx) catch {
+        ctx.free();
+        declineDownload(ev.view, ev.id);
+        return;
+    };
     const win = self.ownerWindow();
     const gwin: ?*c.GtkWindow = if (win) |w| @ptrCast(w.app_window) else null;
     _ = pickwin.PickerWindow.open(self.allocator, gwin, .{
@@ -415,6 +464,7 @@ pub fn onDownloadOffer(self: *WebFace, ev: proto.EvDownloadOffer) void {
         // Per-window memory: start where this window last saved.
         .initial_spec = if (win) |w| w.web_download_dir else null,
     }, &onDlPathPicked, @ptrCast(ctx)) catch {
+        _ = takePick(self, ev.id, ctx);
         ctx.free();
         declineDownload(ev.view, ev.id);
         self.toast("Could not open the save dialog.");
@@ -466,12 +516,14 @@ pub fn autoAcceptDownload(self: *WebFace, id: u32, name: []const u8, url: []cons
         declineDownload(self.view, id);
         return;
     };
-    self.startDownload(id, leaf, path, "", "", url);
+    startTracked(self, id, 0, leaf, path, "", "", url, !self.cl.isRemote());
 }
 
 pub fn onDlPathPicked(user: ?*anyopaque, result: ?fpicker.Result) void {
     const ctx: *DlPickCtx = @ptrCast(@alignCast(user.?));
     defer ctx.free();
+    const self = findFaceGlobal(ctx.view) orelse return;
+    if (!takePick(self, ctx.id, ctx) or self.widgets_dead) return;
     const res = result orelse {
         declineDownload(ctx.view, ctx.id);
         return;
@@ -480,41 +532,19 @@ pub fn onDlPathPicked(user: ?*anyopaque, result: ?fpicker.Result) void {
         declineDownload(ctx.view, ctx.id);
         return;
     }
-    // The face may have died while the dialog was up; the held
-    // decision still has to be answered (the client is immortal).
-    const self = findFaceGlobal(ctx.view) orelse {
-        declineDownload(ctx.view, ctx.id);
-        return;
-    };
     const spec = res.specs[0];
     self.rememberDownloadDir(spec);
     const loc = @import("../../filebrowser/paths.zig").parseSpec(spec);
     const leaf = std.fs.path.basename(loc.path);
     const name = if (leaf.len != 0) leaf else ctx.name;
-    if (self.cl.isRemote()) {
-        self.startDownload(ctx.id, name, loc.path, loc.host orelse "", loc.path, ctx.url);
-        return;
-    }
-    if (loc.host) |host| {
-        // Remote target: stage locally, hand off on completion.
-        var stage_buf: [4608]u8 = undefined;
-        const staging = self.stagingPath(&stage_buf, ctx.id, name) orelse {
-            declineDownload(ctx.view, ctx.id);
-            self.toast("No writable cache directory to stage the download in.");
-            return;
-        };
-        self.startDownload(ctx.id, name, staging, host, loc.path, ctx.url);
-        return;
-    }
-    self.startDownload(ctx.id, name, loc.path, "", "", ctx.url);
+    self.startDownload(ctx.id, name, loc.path, loc.host orelse "", loc.path, ctx.url);
 }
 
 /// A private file in `$XDG_CACHE_HOME/sketerm/webdl`: where a
 /// redirected download lands before its daemon handoff. The daemon
 /// consumes it only after delivery succeeds, retaining failed sends.
-pub fn stagingPath(self: *WebFace, buf: []u8, id: u32, name: []const u8) ?[]const u8 {
+pub fn stagingPath(self: *WebFace, buf: []u8, id: u32, pin: *download_policy.StagePin) ?[:0]u8 {
     _ = self;
-    _ = name;
     var root_buf: [4096]u8 = undefined;
     const cache: []const u8 = blk: {
         if (c.getenv("XDG_CACHE_HOME")) |x| {
@@ -530,9 +560,7 @@ pub fn stagingPath(self: *WebFace, buf: []u8, id: u32, name: []const u8) ?[]cons
     const d2 = std.fmt.bufPrintSentinel(&z, "{s}/sketerm/webdl", .{cache}, 0) catch return null;
     _ = c.mkdir(d2.ptr, 0o700);
     const path = std.fmt.bufPrintSentinel(buf, "{s}/sketerm/webdl/{d}-XXXXXX", .{ cache, id }, 0) catch return null;
-    const fd = c.mkstemp(path.ptr);
-    if (fd < 0) return null;
-    _ = c.close(fd);
+    pin.create(path) catch return null;
     return path;
 }
 
@@ -555,6 +583,10 @@ pub fn startDownload(self: *WebFace, id: u32, name: []const u8, path: []const u8
 /// `startDownload`, carrying the automation request id that asked
 /// for it (0 = page- or user-initiated).
 pub fn startDownloadReq(self: *WebFace, id: u32, req: u32, name: []const u8, path: []const u8, remote_host: []const u8, remote_path: []const u8, url: []const u8) void {
+    startTracked(self, id, req, name, path, remote_host, remote_path, url, false);
+}
+
+fn startTracked(self: *WebFace, id: u32, req: u32, name: []const u8, path: []const u8, remote_host: []const u8, remote_path: []const u8, url: []const u8, auto: bool) void {
     if (self.findDownload(id) != null) return;
     const d = self.allocator.create(Download) catch {
         declineDownload(self.view, id);
@@ -563,6 +595,7 @@ pub fn startDownloadReq(self: *WebFace, id: u32, req: u32, name: []const u8, pat
     d.* = .{
         .id = id,
         .req = req,
+        .auto_save = if (auto) .{} else null,
         .name = self.allocator.dupe(u8, name) catch &.{},
         .path = self.allocator.dupe(u8, path) catch &.{},
         .remote_host = self.allocator.dupe(u8, remote_host) catch &.{},
@@ -578,7 +611,7 @@ pub fn startDownloadReq(self: *WebFace, id: u32, req: u32, name: []const u8, pat
         .open_btn = undefined,
         .reveal_btn = undefined,
     };
-    if (d.path.len == 0 or (d.staged and d.remote_path.len == 0) or d.source_host.len != self.cl.hostSlice().len or d.remote_host.len != remote_host.len) {
+    if ((auto and d.name.len == 0) or d.path.len == 0 or (d.staged and d.remote_path.len == 0) or d.source_host.len != self.cl.hostSlice().len or d.remote_host.len != remote_host.len) {
         d.free(self.allocator);
         declineDownload(self.view, id);
         return;
@@ -589,7 +622,54 @@ pub fn startDownloadReq(self: *WebFace, id: u32, req: u32, name: []const u8, pat
         return;
     };
     self.buildDlRow(d);
-    self.cl.post(proto.DownloadDecide{ .view = self.view, .id = id, .path = d.path, .stage = @intFromBool(self.cl.isRemote()) });
+    decide(self, d);
+}
+
+fn decide(self: *WebFace, d: *Download) void {
+    var target: []const u8 = d.path;
+    if (d.auto_save) |*save| {
+        save.begin(self.allocator, d.path) catch {
+            self.failDownload(d, download_policy.failureReason(1));
+            declineDownload(self.view, d.id);
+            return;
+        };
+        target = save.stage.?;
+    } else if (d.staged and d.source_host.len == 0) {
+        // Every retry gets a fresh private file, never a previous attempt's path.
+        var buf: [4608]u8 = undefined;
+        const tmp = self.stagingPath(&buf, d.id, &d.local_stage) orelse {
+            self.failDownload(d, "No writable cache directory to stage the download in.");
+            declineDownload(self.view, d.id);
+            return;
+        };
+        const owned = self.allocator.dupe(u8, tmp) catch {
+            d.local_stage.discard(tmp.ptr);
+            self.failDownload(d, download_policy.failureReason(1));
+            declineDownload(self.view, d.id);
+            return;
+        };
+        self.allocator.free(d.path);
+        d.path = owned;
+        target = owned;
+    }
+    if (!self.cl.postChecked(proto.DownloadDecide{ .view = self.view, .id = d.id, .path = target, .stage = @intFromBool(self.cl.isRemote()) })) {
+        if (d.state == .downloading) self.failDownload(d, "Could not send the download destination to the browser.");
+    }
+}
+
+fn publishAuto(self: *WebFace, d: *Download) void {
+    const path = d.auto_save.?.publish(self.allocator, d.name, d.received) catch |err| {
+        if (err == error.Incomplete) {
+            d.downloaded = false;
+            self.failDownload(d, download_policy.failureReason(13));
+        } else self.failDownload(d, "Could not save the completed file. Retry to save it without downloading again.");
+        return;
+    };
+    self.allocator.free(d.path);
+    d.path = path;
+    d.state = .done;
+    d.fail_reason = "";
+    self.updateDlRow(d);
 }
 
 pub fn buildDlRow(self: *WebFace, d: *Download) void {
@@ -736,7 +816,9 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
         self.recordFailedRequest(ev.req, asked.path, asked.url, "the browser did not start a download for that url (it may have navigated to it, or refused the scheme)");
         return;
     }
+    if (ev.failed != 0 or ev.done != 0) _ = takePick(self, ev.id, null);
     const d = self.findDownload(ev.id) orelse return;
+    if (d.state != .downloading or d.retry_req != 0) return;
     if (d.source_host.len != 0 and ev.path.len != 0 and !std.mem.eql(u8, d.path, ev.path)) {
         const owned = self.allocator.dupe(u8, ev.path) catch {
             self.cl.post(proto.DownloadCancel{ .view = self.view, .id = d.id });
@@ -758,7 +840,6 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
     }
     if (ev.done != 0) {
         if (d.canceled) {
-            self.dropStaging(d);
             self.removeDownload(d);
             return;
         }
@@ -766,8 +847,15 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
             self.failDownload(d, "The remote helper did not report the saved file's location.");
             return;
         }
+        if (d.local_stage.fd >= 0) {
+            var buf: [4608]u8 = undefined;
+            const tmp = std.fmt.bufPrintSentinel(&buf, "{s}", .{d.path}, 0) catch return self.failDownload(d, download_policy.failureReason(1));
+            if (!d.local_stage.complete(tmp.ptr, d.received)) return self.failDownload(d, download_policy.failureReason(13));
+        }
         d.downloaded = true;
-        if (d.staged) {
+        if (d.auto_save != null) {
+            publishAuto(self, d);
+        } else if (d.staged) {
             self.beginHandoff(d);
         } else {
             d.state = .done;
@@ -782,6 +870,11 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
 /// the picked host — the file browser's own machinery, so a GUI
 /// crash mid-send resumes like any other transfer.
 pub fn beginHandoff(self: *WebFace, d: *Download) void {
+    if (d.local_stage.fd >= 0) {
+        var buf: [4608]u8 = undefined;
+        const tmp = std.fmt.bufPrintSentinel(&buf, "{s}", .{d.path}, 0) catch return self.failDownload(d, download_policy.failureReason(1));
+        if (!d.local_stage.matches(tmp.ptr)) return self.failDownload(d, "The completed download was moved or replaced. Download it again from the page.");
+    }
     const win = self.ownerWindow() orelse {
         self.failDownload(d, "The download is complete, but its destination window is unavailable.");
         return;
@@ -882,16 +975,10 @@ pub fn finishHandoff(self: *WebFace, d: *Download, ok: bool) void {
 /// Unlink the local staging copy of a redirected download.
 pub fn dropStaging(self: *WebFace, d: *Download) void {
     _ = self;
-    if (!d.staged or d.source_host.len != 0) return;
-    var z: [4608:0]u8 = undefined;
-    if (d.path.len + 1 > z.len) return;
-    @memcpy(z[0..d.path.len], d.path);
-    z[d.path.len] = 0;
-    _ = c.unlink(&z);
+    d.unlinkStage();
 }
 
 pub fn removeDownload(self: *WebFace, d: *Download) void {
-    if (!d.downloaded and d.state != .downloading) self.dropStaging(d);
     for (self.downloads.items, 0..) |it, idx| {
         if (it != d) continue;
         _ = self.downloads.orderedRemove(idx);
@@ -933,6 +1020,10 @@ pub fn onDlCancelClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void 
 }
 
 pub fn failDownload(self: *WebFace, d: *Download, reason: []const u8) void {
+    if (!d.downloaded) {
+        d.unlinkStage();
+        if (d.auto_save) |*save| save.discard(self.allocator);
+    }
     var n = @min(reason.len, d.failure_buf.len);
     while (n < reason.len and n > 0 and reason[n] & 0xc0 == 0x80) n -= 1;
     @memcpy(d.failure_buf[0..n], reason[0..n]);
@@ -947,6 +1038,7 @@ pub fn onDlRetryClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const d = self.rowDownload(ctx.dl) orelse return;
     if (d.state != .failed) return;
     if (d.downloaded) {
+        if (d.auto_save != null) return publishAuto(self, d);
         self.beginHandoff(d);
         return;
     }
@@ -954,6 +1046,11 @@ pub fn onDlRetryClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         self.toast("Reload the page before retrying this download.");
         return;
     }
+    if (!std.mem.eql(u8, d.source_host, self.cl.hostSlice()) or (self.cl.isRemote() and !self.cl.has(.download_staging))) {
+        self.toast("Restore the original browser host with download delivery support before retrying.");
+        return;
+    }
+    d.id = 0;
     d.retry_req = self.dl_next_req;
     self.dl_next_req +%= 1;
     if (self.dl_next_req == 0) self.dl_next_req = 1;
@@ -963,7 +1060,11 @@ pub fn onDlRetryClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     d.canceled = false;
     d.fail_reason = "";
     d.state = .downloading;
-    self.cl.post(proto.DownloadStart{ .view = self.view, .req = d.retry_req, .url = d.url });
+    if (!self.cl.postChecked(proto.DownloadStart{ .view = self.view, .req = d.retry_req, .url = d.url })) {
+        d.retry_req = 0;
+        self.failDownload(d, "Could not restart the download.");
+        return;
+    }
     self.updateDlRow(d);
     self.ensureDlTimer();
 }
@@ -1014,4 +1115,3 @@ pub fn onDlRevealClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void 
     else if (d.staged) d.remote_path else d.path;
     _ = @import("../siblingapp.zig").showInFiles(s);
 }
-

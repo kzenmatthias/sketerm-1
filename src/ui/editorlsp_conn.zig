@@ -753,11 +753,11 @@ pub const Registry = struct {
     pub fn onLinkUp(self: *Registry, link: *RemoteLink) void {
         var i: usize = 0;
         while (i < link.waiting.items.len) : (i += 1) {
-            const id = link.waiting.items[i];
-            const m = self.managerForTab(id) orelse continue;
-            const tab = m.view.findTabById(id) orelse continue;
-            const conf = m.cfg() orelse continue;
-            link.sendOpen(conf, tab);
+            const parked = link.waiting.items[i];
+            const tab = parked.resolve() orelse continue;
+            const m = self.managerForTab(tab.id) orelse continue;
+            if (m.cfg()) |conf| link.sendOpen(conf, tab);
+            if (!link.hasOpen(tab)) parked.dropUnboundSave();
         }
         link.waiting.clearRetainingCapacity();
         for (self.managers.items) |m| m.reattachHost(link.host);

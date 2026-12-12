@@ -139,6 +139,7 @@ pub fn Tree(comptime Leaf: type) type {
         pub fn replaceLeaf(self: *Self, old: Leaf, new: Leaf) !void {
             const slot = findLeafSlot(&self.root, old) orelse return error.LeafNotFound;
             slot.* = .{ .leaf = new };
+            if (self.last_focused == old) self.last_focused = new;
         }
 
         /// Remove a leaf, collapsing its parent split into the
@@ -157,6 +158,7 @@ pub fn Tree(comptime Leaf: type) type {
             const sibling = s.children[1 - found.child_idx];
             const hint = nodeFirstLeaf(sibling);
             found.parent.* = sibling;
+            if (self.last_focused == leaf) self.last_focused = hint;
             self.allocator.destroy(s);
             return .{ .collapsed = true, .focus_hint = hint };
         }
@@ -280,6 +282,21 @@ test "nested splits, deep removal, leaf order" {
         .leaf => |l| try std.testing.expectEqual(@as(u32, 1), l),
         .split => return error.TestUnexpectedResult,
     }
+}
+
+test "remembered focus follows takeover and collapse, even if a leaf id is reused" {
+    var t = TestTree.initLeaf(std.testing.allocator, 1);
+    defer t.deinit();
+    try t.splitLeaf(1, 2, .horizontal, 0.5, null);
+    t.last_focused = 2;
+    try t.replaceLeaf(2, 3);
+    try std.testing.expectEqual(@as(?u32, 3), t.last_focused);
+    try t.splitLeaf(1, 2, .vertical, 0.5, null);
+    _ = try t.removeLeaf(2);
+    try std.testing.expectEqual(@as(?u32, 3), t.last_focused);
+    _ = try t.removeLeaf(3);
+    try t.splitLeaf(1, 3, .horizontal, 0.5, null);
+    try std.testing.expectEqual(@as(?u32, 1), t.last_focused);
 }
 
 test "replaceLeaf swaps in place" {

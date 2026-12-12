@@ -664,9 +664,10 @@ static void tls_verification(void) {
     assert(X509_set_version(cert, 2) && ASN1_INTEGER_set(X509_get_serialNumber(cert), 1));
     assert(X509_gmtime_adj(X509_getm_notBefore(cert), -60) && X509_gmtime_adj(X509_getm_notAfter(cert), 3600));
     assert(X509_set_pubkey(cert, key));
-    X509_NAME *subject = X509_get_subject_name(cert);
+    X509_NAME *subject = X509_NAME_new(); assert(subject);
     assert(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, (unsigned char *)"localhost", -1, -1, 0));
-    assert(X509_set_issuer_name(cert, subject));
+    assert(X509_set_subject_name(cert, subject) && X509_set_issuer_name(cert, subject));
+    X509_NAME_free(subject);
     X509_EXTENSION *san = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
     assert(san && X509_add_ext(cert, san, -1)); X509_EXTENSION_free(san);
     assert(X509_sign(cert, key, EVP_sha256()));

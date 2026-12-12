@@ -312,7 +312,7 @@ const TicketWait = struct {
     /// Liveness fence for the terminal holding our pending slot: the
     /// timeout must clear that slot through it, never through a
     /// possibly-freed Terminal pointer.
-    drain: *term_mod.DrainHandle,
+    drain: term_mod.DrainHandle,
     timeout_id: c_uint = 0,
 };
 
@@ -381,9 +381,7 @@ fn onTicketTimeout(user: ?*anyopaque) callconv(.c) c.gboolean {
     wait.timeout_id = 0;
     // Empty the pending slot so a late frame cannot fire into the
     // memory freed below; the DrainHandle fences terminal teardown.
-    if (wait.drain.alive.load(.acquire)) {
-        if (wait.drain.terminal) |t| t.cancelUdpTicket(@ptrCast(wait));
-    }
+    if (wait.drain.resolve()) |t| t.cancelUdpTicket(@ptrCast(wait));
     const cb = wait.cb;
     const uctx = wait.ctx;
     const allocator = wait.allocator;
@@ -1637,7 +1635,9 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
     }
 
     if (eql(u8, req.cmd, "web-downloads")) {
-        return ipc_protocol.writeOk(out, allocator, "downloads", face.webDownloadList(allocator));
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        return ipc_protocol.writeOk(out, allocator, "downloads", face.webDownloadList(arena.allocator()));
     }
 
     // A truncated eval result is paged from the GUI's copy: re-running

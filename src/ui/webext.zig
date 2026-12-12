@@ -52,6 +52,16 @@ pub fn extensions() []Ext {
     return g_exts.items;
 }
 
+/// Release the cached extension list once GTK has stopped dispatching browser events.
+pub fn resetRegistry() void {
+    const gpa = g_gpa orelse return;
+    for (g_exts.items) |*e| freeExtWith(gpa, e);
+    g_exts.deinit(gpa);
+    g_exts = .empty;
+    g_gpa = null;
+    g_loaded = false;
+}
+
 /// Resolve one declared extension asset for GTK. The returned path is
 /// owned; traversal is refused and a disabled/uninstalled id has none.
 pub fn assetPath(gpa: std.mem.Allocator, id: []const u8, rel: []const u8) ?[]u8 {
@@ -1024,15 +1034,6 @@ fn writeAllocationFile(path: []const u8, bytes: []const u8) !void {
     }
 }
 
-fn resetAllocationRegistry() void {
-    const gpa = g_gpa orelse return;
-    for (g_exts.items) |*e| freeExtWith(gpa, e);
-    g_exts.deinit(gpa);
-    g_exts = .empty;
-    g_gpa = null;
-    g_loaded = false;
-}
-
 fn seedAllocationEntry(gpa: std.mem.Allocator) !*Ext {
     var fresh = try initExt(gpa, allocation_test_id, "/old", "Old Name", "1", true, false);
     errdefer freeExtWith(gpa, &fresh);
@@ -1081,7 +1082,7 @@ fn stateUpdateAllocationCase(fail_index: ?usize) !AllocationRange {
     if (fail_index) |index| config.fail_index = index;
     var failing = t.FailingAllocator.init(t.allocator, config);
     g_gpa = failing.allocator();
-    defer resetAllocationRegistry();
+    defer resetRegistry();
     _ = try seedAllocationEntry(failing.allocator());
     const first = failing.alloc_index;
 
@@ -1109,7 +1110,7 @@ fn registryUpdateAllocationCase(env: *const AllocationTestDir, existing: bool, f
     if (fail_index) |index| config.fail_index = index;
     var failing = t.FailingAllocator.init(t.allocator, config);
     g_gpa = failing.allocator();
-    defer resetAllocationRegistry();
+    defer resetRegistry();
     if (existing) _ = try seedAllocationEntry(failing.allocator());
     const first = failing.alloc_index;
 
@@ -1138,7 +1139,7 @@ fn removalAllocationCase(env: *const AllocationTestDir, fail_index: ?usize) !All
     if (fail_index) |index| config.fail_index = index;
     var failing = t.FailingAllocator.init(t.allocator, config);
     g_gpa = failing.allocator();
-    defer resetAllocationRegistry();
+    defer resetRegistry();
     _ = try seedAllocationEntry(failing.allocator());
     const first = failing.alloc_index;
 
@@ -1170,7 +1171,7 @@ fn reloadAllocationCase(env: *const AllocationTestDir, fail_index: ?usize) !Allo
     if (fail_index) |index| config.fail_index = index;
     var failing = t.FailingAllocator.init(t.allocator, config);
     g_gpa = failing.allocator();
-    defer resetAllocationRegistry();
+    defer resetRegistry();
     _ = try seedAllocationEntry(failing.allocator());
     const first = failing.alloc_index;
 

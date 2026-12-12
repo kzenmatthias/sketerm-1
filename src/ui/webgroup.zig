@@ -434,6 +434,15 @@ pub const Group = struct {
         const self: *Group = @ptrCast(@alignCast(ctx));
         self.widgets_dead = self.widgets_dead or widgets_dead;
         for (self.pages.items) |p| p.face.prepareDestroy(self.widgets_dead);
+        // GtkNotebook disposes pages in strip order. If the current page
+        // goes first it switches to a sibling and looks up focus after
+        // unrooting. Retire the background pages while still attached.
+        if (!self.widgets_dead and self.pages.items.len > 1) {
+            const current = self.host.currentPage();
+            for (self.pages.items) |p| {
+                if (p.face.root_box != current) self.host.removePage(p.face.root_box);
+            }
+        }
         self.widgets_dead = true;
     }
 

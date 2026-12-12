@@ -121,14 +121,18 @@ for the full GL-integration rationale.
 
 ## Deferred callbacks and liveness
 
-The hazard that outlived the worker is a callback firing into freed
-user data. `DrainHandle` is the fence for callbacks that are not
-attached to a widget and so have no widget lifetime to borrow: idle
-callbacks, timers, async sink replies (the OSC 52 clipboard read),
-reconnect handbacks, retry timers. It is allocated per `Terminal` and
-outlives it; `alive` lets a queued callback detect a teardown between
-queue and dispatch, and `terminal` is the fenced back-pointer those
-callbacks resolve through.
+`DrainHandle` lets deferred work name a `Terminal` without keeping it
+alive. It is a nonzero, never-reused `usize` token. Only the GUI thread
+accesses the live-terminal registry. Detached workers copy the token;
+their GUI handbacks resolve it once and discard stale results. A lookup
+borrows the terminal only for immediate use.
+
+`initRemote` registers before publishing callbacks and retires the token
+on subsequent failure. `deinit` removes the entry before freeing the
+terminal. The last removal frees the table but preserves the serial;
+registration fails rather than wrapping. See [lifecycle.md](lifecycle.md#deferred-callbacks-and-liveness)
+for the distinction between token-based callbacks and sources removed
+explicitly at teardown.
 
 For widget-attached callbacks the mechanisms are different and must not
 be mixed — `CLAUDE.md`'s memory-ownership section is the reference.

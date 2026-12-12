@@ -136,6 +136,23 @@ const Registry = struct {
 
 var registry: Registry = .{};
 
+/// Release the registry after the main loop stops; GDK providers own independent fetch references.
+pub fn shutdown() void {
+    if (!registry.allocator_set) return;
+    if (registry.timer != 0) _ = c.g_source_remove(registry.timer);
+    registry.timer = 0;
+    while (registry.waiters.pop()) |w| {
+        failTask(w.task, "application shutting down");
+        destroyWaiter(w);
+    }
+    registry.waiters.deinit(registry.allocator);
+    registry.waiters = .empty;
+    releaseService();
+    for (registry.fetches.items) |f| f.unref();
+    registry.fetches.deinit(registry.allocator);
+    registry.fetches = .empty;
+}
+
 /// Remote fetches started by drag requests in this process (the
 /// `dnd-probe` verification command reports it).
 pub var fetches_started: u64 = 0;

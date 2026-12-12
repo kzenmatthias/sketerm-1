@@ -35,6 +35,7 @@ pub fn failureReason(code: i32) []const u8 {
 /// Both separators are stripped: a name is never a path here, whichever
 /// platform's shape it arrived in. "download" when nothing is left.
 pub fn safeName(name: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return "download";
     var s = name;
     while (s.len != 0 and (s[s.len - 1] == '/' or s[s.len - 1] == '\\')) s = s[0 .. s.len - 1];
     if (std.mem.lastIndexOfAny(u8, s, "/\\")) |i| s = s[i + 1 ..];
@@ -44,6 +45,7 @@ pub fn safeName(name: []const u8) []const u8 {
 
 /// Fill `buf` with `<dir>/<name>`, or with " (n)" before the extension for the first n below `tries` whose path is free, so a download never overwrites a file the user already has.
 pub fn uniquePath(buf: []u8, dir: []const u8, name: []const u8, tries: u32) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return null;
     const dot = blk: {
         const at = std.mem.lastIndexOfScalar(u8, name, '.') orelse break :blk name.len;
         break :blk if (at == 0) name.len else at;
@@ -56,10 +58,121 @@ pub fn uniquePath(buf: []u8, dir: []const u8, name: []const u8, tries: u32) ?[]c
             std.fmt.bufPrint(buf, "{s}/{s} ({d}){s}", .{ dir, name[0..dot], n, name[dot..] }) catch return null;
         var z: [4096]u8 = undefined;
         const zp = pathz.pathZ(&z, candidate) catch return null;
-        if (c.access(zp, c.F_OK) != 0) return candidate;
+        var st: c.struct_stat = undefined;
+        const rc = c.lstat(zp, &st);
+        if (rc != 0) return if (std.posix.errno(rc) == .NOENT) candidate else null;
     }
     return null;
 }
+
+/// A pre-created staging file alone is not evidence that the engine wrote the payload.
+pub fn stageComplete(path: [*:0]const u8, received: u64) bool {
+    var st: c.struct_stat = undefined;
+    return c.lstat(path, &st) == 0 and st.st_mode & c.S_IFMT == c.S_IFREG and st.st_size == received;
+}
+
+/// Keep the inode alive across retries so even unlink plus inode reuse cannot fool a path check.
+pub const StagePin = struct {
+    fd: c_int = -1,
+    completed_size: ?u64 = null,
+
+    pub fn create(self: *StagePin, template: [:0]u8) !void {
+        const fd = c.mkstemp(template.ptr);
+        if (fd < 0) return error.CreateFailed;
+        if (c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC) < 0) {
+            _ = c.unlink(template.ptr);
+            _ = c.close(fd);
+            return error.CreateFailed;
+        }
+        self.fd = fd;
+    }
+
+    pub fn close(self: *StagePin) void {
+        if (self.fd >= 0) _ = c.close(self.fd);
+        self.* = .{};
+    }
+
+    fn sameFile(self: *const StagePin, path: [*:0]const u8, size: ?u64) bool {
+        var held: c.struct_stat = undefined;
+        var named: c.struct_stat = undefined;
+        return self.fd >= 0 and c.fstat(self.fd, &held) == 0 and c.lstat(path, &named) == 0 and
+            named.st_mode & c.S_IFMT == c.S_IFREG and named.st_dev == held.st_dev and named.st_ino == held.st_ino and
+            (size == null or named.st_size == size.?);
+    }
+
+    pub fn matches(self: *const StagePin, path: [*:0]const u8) bool {
+        return self.sameFile(path, self.completed_size);
+    }
+
+    pub fn discard(self: *StagePin, path: [*:0]const u8) void {
+        if (self.sameFile(path, null)) _ = c.unlink(path);
+        self.close();
+    }
+
+    /// Chromium may rename its own file over the placeholder; bind once at completion, never again on retry.
+    pub fn complete(self: *StagePin, path: [*:0]const u8, received: u64) bool {
+        if (self.completed_size == null) {
+            const fd = c.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
+            if (fd < 0) return false;
+            self.close();
+            self.fd = fd;
+            self.completed_size = received;
+        }
+        return self.completed_size == received and self.matches(path);
+    }
+};
+
+/// Local auto-saves publish only a completed sibling; the name chosen at offer time is not a reservation.
+pub const AutoSave = struct {
+    stage: ?[:0]u8 = null,
+    pin: StagePin = .{},
+
+    pub fn begin(self: *AutoSave, a: std.mem.Allocator, destination: []const u8) !void {
+        const dir = std.fs.path.dirname(destination) orelse return error.BadDestination;
+        const tmp = try std.fmt.allocPrintSentinel(a, "{s}/.sketerm-download-XXXXXX", .{dir}, 0);
+        errdefer a.free(tmp);
+        try self.pin.create(tmp);
+        self.stage = tmp;
+    }
+
+    pub fn discard(self: *AutoSave, a: std.mem.Allocator) void {
+        const tmp = self.stage orelse return;
+        self.pin.discard(tmp.ptr);
+        a.free(tmp);
+        self.stage = null;
+    }
+
+    pub fn publish(self: *AutoSave, a: std.mem.Allocator, name: []const u8, received: u64) ![]u8 {
+        const tmp = self.stage orelse return error.MissingStage;
+        if (!self.pin.complete(tmp.ptr, received)) return error.Incomplete;
+        const dir = std.fs.path.dirname(tmp) orelse return error.BadDestination;
+        var buf: [4096]u8 = undefined;
+        var z: [4096]u8 = undefined;
+        for (0..100) |_| {
+            const target = uniquePath(&buf, dir, name, 100) orelse return error.NoDestination;
+            const target_z = try pathz.pathZ(&z, target);
+            const owned = try a.dupe(u8, target);
+            if (!self.pin.matches(tmp.ptr)) {
+                a.free(owned);
+                return error.Incomplete;
+            }
+            switch (@import("../util/platform.zig").renameNoReplace(tmp.ptr, target_z)) {
+                .ok => {
+                    self.pin.close();
+                    a.free(tmp);
+                    self.stage = null;
+                    return owned;
+                },
+                .exists => a.free(owned),
+                else => {
+                    a.free(owned);
+                    return error.PublishFailed;
+                },
+            }
+        }
+        return error.NoDestination;
+    }
+};
 
 pub const Retry = enum { unavailable, download, delivery };
 
@@ -112,4 +225,109 @@ test "uniquePath never hands back an existing file" {
     try std.testing.expect(std.mem.endsWith(u8, second, "/f (1).bin"));
     // A leading-dot name has no extension to keep apart.
     try std.testing.expect(std.mem.endsWith(u8, uniquePath(&buf, td.path(), ".rc", 100).?, "/.rc"));
+}
+
+test "competing auto-saves keep both files and skip a dangling link" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("dl-publish") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    const target = try std.fmt.bufPrintSentinel(&buf, "{s}/a.bin", .{td.path()}, 0);
+    var first: AutoSave = .{};
+    var second: AutoSave = .{};
+    try first.begin(t.allocator, target);
+    defer first.discard(t.allocator);
+    try second.begin(t.allocator, target);
+    defer second.discard(t.allocator);
+    try t.expect(c.symlink("missing", target.ptr) == 0);
+    const one = try first.publish(t.allocator, "a.bin", 0);
+    defer t.allocator.free(one);
+    const two = try second.publish(t.allocator, "a.bin", 0);
+    defer t.allocator.free(two);
+    try t.expect(std.mem.endsWith(u8, one, "/a (1).bin"));
+    try t.expect(std.mem.endsWith(u8, two, "/a (2).bin"));
+    try t.expectEqualStrings("download", safeName("a\x00.bin"));
+}
+
+fn expectBytes(path: [*:0]const u8, expected: *const [4]u8) !void {
+    const fd = c.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    try std.testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    var bytes: [5]u8 = undefined;
+    try std.testing.expect(c.read(fd, &bytes, bytes.len) == 4);
+    try std.testing.expectEqualStrings(expected, bytes[0..4]);
+}
+
+test "auto-save retry and dismissal leave a same-size replacement alone" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("dl-replaced") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
+    for ([_]bool{ false, true }) |retry| {
+        var save: AutoSave = .{};
+        try save.begin(t.allocator, dest);
+        defer save.discard(t.allocator);
+        const tmp = try t.allocator.dupeSentinel(u8, save.stage.?, 0);
+        defer t.allocator.free(tmp);
+        // Simulate Chromium replacing the empty reservation before the first publish.
+        try t.expect(c.unlink(tmp.ptr) == 0);
+        const data = c.fopen(tmp.ptr, "wb") orelse return error.CreateFailed;
+        try t.expect(c.fwrite("DATA", 1, 4, data) == 4);
+        try t.expect(c.fclose(data) == 0);
+        var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+        try t.expectError(error.OutOfMemory, save.publish(failing.allocator(), "save.bin", 4));
+        try t.expect(c.unlink(tmp.ptr) == 0);
+        const other = c.fopen(tmp.ptr, "wb") orelse return error.CreateFailed;
+        try t.expect(c.fwrite("KEEP", 1, 4, other) == 4);
+        try t.expect(c.fclose(other) == 0);
+        if (retry) try t.expectError(error.Incomplete, save.publish(t.allocator, "save.bin", 4));
+        save.discard(t.allocator);
+        try t.expect(save.pin.fd < 0 and save.stage == null);
+        try t.expect(c.access(dest.ptr, c.F_OK) != 0);
+        try expectBytes(tmp.ptr, "KEEP");
+    }
+}
+
+test "auto-save retry publishes the original completed file and releases its pin" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("dl-retry") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
+    var save: AutoSave = .{};
+    try save.begin(t.allocator, dest);
+    defer save.discard(t.allocator);
+    try t.expect(c.write(save.pin.fd, "DATA", 4) == 4);
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, save.publish(failing.allocator(), "save.bin", 4));
+    const path = try save.publish(t.allocator, "save.bin", 4);
+    defer t.allocator.free(path);
+    try t.expectEqualStrings(dest, path);
+    try t.expect(save.pin.fd < 0 and save.stage == null);
+    try expectBytes(dest.ptr, "DATA");
+}
+
+test "unfinished and completed auto-save cleanup removes only the owned file" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("dl-cleanup") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
+    for ([_]bool{ false, true }) |completed| {
+        var save: AutoSave = .{};
+        try save.begin(t.allocator, dest);
+        defer save.discard(t.allocator);
+        const tmp = try t.allocator.dupeSentinel(u8, save.stage.?, 0);
+        defer t.allocator.free(tmp);
+        try t.expect(c.write(save.pin.fd, "DATA", 4) == 4);
+        if (completed) {
+            var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+            try t.expectError(error.OutOfMemory, save.publish(failing.allocator(), "save.bin", 4));
+        } else try t.expectError(error.Incomplete, save.publish(t.allocator, "save.bin", 5));
+        const fd = save.pin.fd;
+        save.discard(t.allocator);
+        try t.expect(c.fcntl(fd, c.F_GETFD) < 0);
+        try t.expect(c.access(tmp.ptr, c.F_OK) != 0 and c.access(dest.ptr, c.F_OK) != 0);
+    }
 }

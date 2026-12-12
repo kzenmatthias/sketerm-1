@@ -1364,7 +1364,7 @@ pub const Host = struct {
         /// `cancelDl`: the engine's held target callback must always
         /// run, or shutdown hangs on the download manager). Unlinked
         /// when the entry is dropped.
-        trash: [128]u8 = @splat(0),
+        trash: [128:0]u8 = @splat(0),
         trash_len: usize = 0,
 
         pub fn terminal(self: *const Dl) bool {
@@ -1440,7 +1440,11 @@ pub const Host = struct {
         self.prints.deinit(self.gpa);
         // destroyAll's dropBrowser sweep already cancelled and freed
         // per-view entries; whatever is left never named a live view.
-        for (self.downloads.items) |*d| d.releaseCbs();
+        for (self.downloads.items) |*d| {
+            d.releaseCbs();
+            d.cancel_requested = true;
+            d.dropTrash();
+        }
         self.downloads.deinit(self.gpa);
         self.dl_pending.deinit(self.gpa);
         for (self.contexts.items) |ctx| release(&ctx.rc.base.base);
@@ -6382,11 +6386,9 @@ pub fn windowlessInfo() cef.cef_window_info_t {
     winfo.windowless_rendering_enabled = 1;
     // `external_begin_frame_enabled` stays 0: the engine paces itself
     // (see `externalPacingLatency`).
-    // GPU frames. Fixed at browser creation, and only ever honoured
-    // when the process got a GPU: with it set and no
-    // GPU compositing available, Chromium simply keeps calling
-    // `on_paint`, which is the software path this helper already has.
-    // That is the whole fallback — no probe, no timeout.
+    // Fixed at browser creation. Losing GPU compositing falls back to
+    // OnPaint, but a failed shared frame allocation need not: ozone.choose
+    // rules out shared textures up front on software mux displays.
     winfo.shared_texture_enabled = if (accelerated) 1 else 0;
     winfo.runtime_style = cef.CEF_RUNTIME_STYLE_ALLOY;
     return winfo;

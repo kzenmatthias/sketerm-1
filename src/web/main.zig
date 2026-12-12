@@ -509,14 +509,21 @@ fn buildCefArgv(argv: []const [*:0]const u8, disable_features: [:0]u8, routed: b
     } else .auto;
     const choice = blk: {
         const g = gpuWanted();
-        if (explicit != null) break :blk ozone.choose(.{ .explicit = explicit, .gpu_wanted = g, .cpu_frames = cpu_frames, .webgl_policy = policy, .render_node = g and cpu_frames and ozone.renderNodePresent() });
+        var inputs = ozone.Inputs{
+            .explicit = explicit,
+            .env_override = override,
+            .gpu_wanted = g,
+            .cpu_frames = cpu_frames,
+            .software_gl = if (c.getenv("LIBGL_ALWAYS_SOFTWARE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
+            .webgl_policy = policy,
+        };
         const forced_wayland = if (override) |o| std.mem.eql(u8, o, "wayland") else false;
-        const w = if (g or forced_wayland) waylandReachable() else false;
+        if (explicit == null and (g or forced_wayland)) inputs.wayland_reachable = waylandReachable();
         // A CPU-frame helper needs the render node for its WebGL
         // decision whatever the platform; the default chain only when
         // it could pick wayland.
-        const r = g and (cpu_frames or (w and !forced_wayland)) and ozone.renderNodePresent();
-        break :blk ozone.choose(.{ .env_override = override, .gpu_wanted = g, .cpu_frames = cpu_frames, .webgl_policy = policy, .wayland_reachable = w, .render_node = r });
+        inputs.render_node = g and (cpu_frames or (inputs.wayland_reachable and !forced_wayland)) and ozone.renderNodePresent();
+        break :blk ozone.choose(inputs);
     };
     if (explicit == null) {
         const want: [*:0]const u8 = if (std.mem.eql(u8, choice.platform, "wayland"))

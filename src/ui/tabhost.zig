@@ -206,7 +206,10 @@ pub const TabHost = struct {
         _ = c.g_signal_connect_data(rclick, "pressed", @ptrCast(&onTabRightClick), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(label_box, @ptrCast(rclick));
 
-        _ = c.gtk_notebook_append_page(self.notebook, content, label_box);
+        // GTK 4.24 retains an extra reference to a custom label passed
+        // to append_page, even after removal. The setter parents it once.
+        _ = c.gtk_notebook_append_page(self.notebook, content, null);
+        c.gtk_notebook_set_tab_label(self.notebook, content, label_box);
         c.gtk_notebook_set_tab_reorderable(self.notebook, content, 1);
         return handle;
     }

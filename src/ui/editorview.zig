@@ -283,6 +283,11 @@ pub const ETab = struct {
     loading: bool = false,
     /// Generation for in-flight IO; 0 = idle.
     io_gen: u64 = 0,
+    /// Invalidates probes even when a load or save finished before they returned.
+    disk_epoch: u64 = 0,
+    /// Undoing to the old disk state while a different write is pending still needs protection.
+    saving_state: ?u64 = null,
+    save_as_spec: ?[]u8 = null,
     /// Caret to restore once an async load lands.
     want_cursor: ?usize = null,
     close_after_save: bool = false,
@@ -349,6 +354,8 @@ pub const ETab = struct {
     /// binary, an unknown language and a remote spec all leave it
     /// null, silently).
     lsp: ?*editorlsp.TabState = null,
+    /// Invalidates remote opens even when no TabState was bound yet.
+    lsp_epoch: u64 = 0,
     /// LSP position (0-based, in the server's encoding) to put the
     /// caret on once the async load lands — a go-to-definition that
     /// had to open the file first.
@@ -437,6 +444,7 @@ pub const ETab = struct {
         self.clearMatches();
         if (self.needle.len > 0) a.free(self.needle);
         if (self.spec) |s| a.free(s);
+        if (self.save_as_spec) |s| a.free(s);
         a.destroy(self);
     }
 
@@ -462,7 +470,7 @@ pub const ETab = struct {
     }
 
     pub fn isDirty(self: *const ETab) bool {
-        return self.doc.isDirty();
+        return self.doc.isDirty() or (self.saving_state != null and self.saving_state.? != self.doc.state());
     }
 
     pub fn title(self: *const ETab) []const u8 {
@@ -3683,7 +3691,14 @@ pub const EditorView = struct {
     // ---- Save As / Open pickers ---------------------------------------
 
     pub fn saveTabAs(self: *EditorView, tab: *ETab) void {
-        const ctx = DlgCtx.create(self, tab) orelse return;
+        if (tab.io_gen != 0 or tab.loading) {
+            self.setStatus("Wait for the current load or save to finish.");
+            return;
+        }
+        const ctx = DlgCtx.create(self, tab) orelse {
+            tab.close_after_save = false;
+            return;
+        };
         var name_buf: [256]u8 = undefined;
         const suggested: []const u8 = blk: {
             const t = tab.title();
@@ -3699,6 +3714,7 @@ pub const EditorView = struct {
             .suggested_name = suggested,
         }, &onSaveAsPicked, @ptrCast(ctx)) catch {
             ctx.destroy();
+            tab.close_after_save = false;
             self.setStatus("Could not open the save dialog.");
         };
     }
@@ -3711,18 +3727,11 @@ pub const EditorView = struct {
             r.tab.close_after_save = false;
             return;
         };
-        if (res.specs.len == 0) return;
-        const owned = r.view.allocator.dupe(u8, res.specs[0]) catch return;
-        if (r.tab.spec) |old| r.view.allocator.free(old);
-        r.tab.spec = owned;
-        r.tab.disk = .{};
-        r.tab.seen = .{};
-        editorio.clearAlert(r.view, r.tab);
-        // "Save As untitled.zig" is the moment the language becomes
-        // knowable for a buffer that never had a filename.
-        r.view.ensureHighlighter(r.tab);
-        r.view.refresh(r.tab);
-        editorio.startSave(r.view, r.tab, null);
+        if (res.specs.len == 0) {
+            r.tab.close_after_save = false;
+            return;
+        }
+        editorio.startSaveAs(r.view, r.tab, res.specs[0]);
     }
 
     const OpenCtx = struct {

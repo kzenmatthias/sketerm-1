@@ -812,6 +812,7 @@ const DecisionTest = struct {
         self.view.tabs.deinit(a);
         if (self.peer >= 0) {
             if (self.hc.write_watch_id != 0) _ = c.g_source_remove(self.hc.write_watch_id);
+            self.hc.pending_mutations.deinit(a);
             self.hc.conn.deinit();
             _ = c.close(self.peer);
         }

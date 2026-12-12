@@ -708,18 +708,17 @@ pub var g_aux_clients: std.ArrayList(*Client) = .empty;
 /// a `.tor` route with no endpoint would configure NO proxy, and its
 /// instance would browse direct while claiming to be Tor.
 pub fn clientForRoute(gpa: std.mem.Allocator, spec: webroute.Spec) ?*Client {
-    if (spec.isDirect()) return &g_client;
+    if (spec.isDirect()) {
+        g_client.prepare(gpa);
+        return &g_client;
+    }
     if (!spec.valid()) return null;
     for (g_aux_clients.items) |cl| {
         if (cl.routeSpec().eql(spec)) return cl;
     }
     const cl = gpa.create(Client) catch return null;
     cl.* = .{};
-    // The allocator from birth, not from `ensure`: `setRoute` registers
-    // a face on the client BEFORE ensuring it, and `register` appends
-    // to `faces` with `self.gpa` -- an undefined vtable was a SIGSEGV
-    // on the first routed tab of a process.
-    cl.gpa = gpa;
+    cl.prepare(gpa);
     if (spec.host.len > cl.route_host.len or spec.endpoint.len > cl.route_endpoint.len) {
         gpa.destroy(cl);
         return null;
@@ -748,7 +747,7 @@ pub fn clientForRoute(gpa: std.mem.Allocator, spec: webroute.Spec) ?*Client {
 }
 
 pub fn clientForHost(gpa: std.mem.Allocator, host: []const u8) ?*Client {
-    if (host.len == 0) return &g_client;
+    if (host.len == 0) return clientForRoute(gpa, .{});
     return clientForRoute(gpa, .{ .kind = .remote_browser, .host = host });
 }
 
@@ -787,8 +786,8 @@ pub fn findFaceGlobal(view: u32) ?*WebFace {
 /// Observer clients (`webwatch.zig`), kept APART from `g_aux_clients`:
 /// every fan-out over the aux list (cookie sync, containers, filter
 /// lists, extensions, tabs) would otherwise reach an assistant's
-/// helper. Immortal like every client; an idle one is reused by the
-/// next watch with the same key.
+/// helper. Slots outlive callbacks; observed views use fresh process-wide
+/// aliases, so a late paste for an old view cannot resolve on a new watch.
 var g_observer_clients: std.ArrayList(*Client) = .empty;
 
 pub const ObserverSpec = union(enum) {
@@ -813,40 +812,34 @@ pub const ObserverSpec = union(enum) {
 /// An idle or fresh observer client for `spec`. Null when the spec
 /// does not fit the client's fixed buffers or memory is out.
 pub fn observerClient(gpa: std.mem.Allocator, spec: ObserverSpec) ?*Client {
-    var key_buf: [384]u8 = undefined;
-    const key = spec.key(&key_buf) orelse return null;
-    for (g_observer_clients.items) |cl| {
-        if (cl.watch == null and cl.state == .idle and std.mem.eql(u8, cl.obs_key[0..cl.obs_key_len], key)) return cl;
-    }
-    const cl = gpa.create(Client) catch return null;
-    cl.* = .{ .observer = true };
-    @memcpy(cl.obs_key[0..key.len], key);
-    cl.obs_key_len = key.len;
+    var next: Client = .{ .observer = true };
+    next.prepare(gpa);
     switch (spec) {
         .local => |path| {
-            if (path.len > cl.obs_local.len) {
-                gpa.destroy(cl);
-                return null;
-            }
-            @memcpy(cl.obs_local[0..path.len], path);
-            cl.obs_local_len = path.len;
+            if (path.len > next.obs_local.len) return null;
+            @memcpy(next.obs_local[0..path.len], path);
+            next.obs_local_len = path.len;
         },
         .remote => |r| {
-            if (r.host.len > cl.host.len or r.session.len > cl.obs_session.len or r.instance.len > cl.obs_instance.len) {
-                gpa.destroy(cl);
-                return null;
-            }
-            @memcpy(cl.obs_instance[0..r.instance.len], r.instance);
-            cl.obs_instance_len = r.instance.len;
-            @memcpy(cl.host[0..r.host.len], r.host);
-            cl.host_len = r.host.len;
-            cl.route_kind = .remote_browser;
-            @memcpy(cl.route_host[0..r.host.len], r.host);
-            cl.route_host_len = r.host.len;
-            @memcpy(cl.obs_session[0..r.session.len], r.session);
-            cl.obs_session_len = r.session.len;
+            if (r.host.len > next.host.len or r.session.len > next.obs_session.len or r.instance.len > next.obs_instance.len) return null;
+            @memcpy(next.obs_instance[0..r.instance.len], r.instance);
+            next.obs_instance_len = r.instance.len;
+            @memcpy(next.host[0..r.host.len], r.host);
+            next.host_len = r.host.len;
+            next.route_kind = .remote_browser;
+            @memcpy(next.route_host[0..r.host.len], r.host);
+            next.route_host_len = r.host.len;
+            @memcpy(next.obs_session[0..r.session.len], r.session);
+            next.obs_session_len = r.session.len;
         },
     }
+    for (g_observer_clients.items) |slot| {
+        if (!slot.reusableObserver()) continue;
+        slot.* = next;
+        return slot;
+    }
+    const cl = gpa.create(Client) catch return null;
+    cl.* = next;
     g_observer_clients.append(gpa, cl) catch {
         gpa.destroy(cl);
         return null;
@@ -904,6 +897,7 @@ pub const ContainerCreated = wf_ctn.ContainerCreated;
 pub const cancelStoredCreateFor = wf_ctn.cancelStoredCreateFor;
 pub const createStoredContainer = wf_ctn.createStoredContainer;
 pub const cookieSyncOnReady = wf_cksync.cookieSyncOnReady;
+pub const cookieSyncOnDisconnect = wf_cksync.cookieSyncOnDisconnect;
 pub const onCookieChange = wf_cksync.onCookieChange;
 pub const onCookieDump = wf_cksync.onCookieDump;
 
@@ -1356,6 +1350,7 @@ pub const WebFace = struct {
     /// one compact strip row each, and the strip they live in (bottom
     /// of the pane, hidden while empty).
     downloads: std.ArrayList(*Download) = .empty,
+    dl_picks: std.ArrayList(*wf_dl.DlPickCtx) = .empty,
     dl_strip: *c.GtkWidget = undefined,
     /// Automation download requests (`web-download`) whose offer has
     /// not arrived yet: the target path travelled with the request, so
@@ -1892,6 +1887,7 @@ pub const WebFace = struct {
         // The helper cancels this view's engine-side downloads when the
         // ViewDestroy above lands; a handed-off upload is the durable
         // transfer service's and deliberately survives the pane.
+        self.dl_picks.deinit(self.allocator);
         for (self.downloads.items) |d| d.free(self.allocator);
         self.downloads.deinit(self.allocator);
         for (self.dl_asked.items) |a| {
@@ -2772,6 +2768,7 @@ pub const WebFace = struct {
         // in flight on the old socket can be mistaken for the new view.
         const old = self.cl;
         if (self.view_live) old.post(proto.ViewDestroy{ .view = self.view });
+        wf_dl.engineLost(self);
         self.cancelHints();
         self.abandonAutoOps(true);
         self.reader_guards.resetEpoch();
@@ -2797,7 +2794,13 @@ pub const WebFace = struct {
             }
         }
         self.cl = want;
+        // Button callbacks resolve by view id. Rebind surviving rows to this view.
+        if (!self.widgets_dead) for (self.downloads.items) |d| {
+            c.gtk_box_remove(@ptrCast(self.dl_strip), d.row);
+            self.buildDlRow(d);
+        };
         if (self.actions) |a| a.bindView(self.view, self.cl);
+        if (self.site_info) |info| info.view = self.view;
         want.register(self);
         want.ensure(self.allocator);
         switch (want.state) {
@@ -2844,15 +2847,7 @@ pub const WebFace = struct {
     }
 
     pub fn onHelperUnavailable(self: *WebFace, reason: []const u8, retryable: bool) void {
-        for (self.downloads.items) |d| {
-            // Engine ids can be reused after restart; keep completed rows
-            // from capturing a new download's progress.
-            d.id = 0;
-            if (d.state == .downloading) {
-                d.retry_req = 0;
-                self.failDownload(d, "The browser connection was lost. Reload the page, then retry the download.");
-            }
-        }
+        wf_dl.engineLost(self);
         self.cancelHints();
         self.abandonAutoOps(true);
         self.reader_guards.resetEpoch();
@@ -4179,6 +4174,68 @@ test "normalizeUrl keeps explicit schemes and promotes hosts" {
     try std.testing.expect(std.mem.startsWith(u8, normalizeUrl(&buf, "two words").?, "https://duckduckgo.com/"));
 }
 
+test "helper loss retires pending offers and ignores stale download completion" {
+    const t = std.testing;
+    var cl: Client = .{};
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
+    defer face.dl_picks.deinit(t.allocator);
+    defer face.dl_asked.deinit(t.allocator);
+    defer face.downloads.deinit(t.allocator);
+    defer for (face.downloads.items) |d| d.free(t.allocator);
+    var pick: wf_dl.DlPickCtx = undefined;
+    pick.id = 7;
+    try face.dl_picks.append(t.allocator, &pick);
+    try face.dl_asked.append(t.allocator, .{ .req = 2, .path = try t.allocator.dupe(u8, "/unused"), .url = try t.allocator.dupe(u8, "about:blank"), .at_ms = 0 });
+    wf_dl.engineLost(&face);
+    try t.expect(face.dl_asked.items.len == 0 and face.downloads.items.len == 1);
+    const row = face.downloads.items[0];
+    try t.expect(row.state == .failed and row.req == 2);
+    var fresh: wf_dl.DlPickCtx = undefined;
+    fresh.id = 7;
+    try face.dl_picks.append(t.allocator, &fresh);
+    try t.expect(!wf_dl.takePick(&face, 7, &pick));
+    const late = proto.EvDownloadProgress{ .view = 0, .id = 7, .received = 10, .total = 10, .done = 1, .failed = 0 };
+    face.onDownloadProgress(late);
+    try t.expect(!wf_dl.takePick(&face, 7, &fresh));
+    row.id = 7;
+    face.onDownloadProgress(late);
+    try t.expect(row.state == .failed and !row.downloaded);
+    row.state = .downloading;
+    row.retry_req = 3;
+    try t.expect(face.webDownloadCancel(2));
+    try t.expect(face.downloads.items.len == 0);
+}
+
+test "helper loss removes unfinished local staging but leaves completed delivery in the ledger" {
+    const t = std.testing;
+    const dir = @import("../util/pathz.zig").TempDir.make("dl-loss") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var cl: Client = .{};
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
+    defer face.downloads.deinit(t.allocator);
+    defer for (face.downloads.items) |d| d.free(t.allocator);
+    for (0..2) |i| {
+        var buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/stage-{d}", .{ dir.path(), i }, 0);
+        const file = c.fopen(path.ptr, "wb") orelse return error.CreateFailed;
+        _ = c.fclose(file);
+        face.recordFailedRequest(@intCast(i + 1), path, "about:blank", "");
+        const d = face.downloads.items[i];
+        d.id = @intCast(i + 1);
+        d.staged = true;
+        try t.expect(d.local_stage.complete(path.ptr, 0));
+        d.downloaded = i == 1;
+        d.state = if (d.downloaded) .uploading else .downloading;
+    }
+    wf_dl.engineLost(&face);
+    for (face.downloads.items, 0..) |d, i| {
+        var buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{d.path}, 0);
+        try t.expectEqual(i == 1, c.access(path.ptr, c.F_OK) == 0);
+        try t.expect(d.id == 0 and (if (i == 1) d.state == .uploading else d.state == .failed));
+    }
+}
+
 test "download and PDF file URIs preserve reserved filename characters" {
     const path = "/tmp/report#1? 100%.pdf";
     const file = c.g_file_new_for_path(path) orelse return error.OutOfMemory;
@@ -4209,6 +4266,37 @@ test "normalizeUrl percent-encodes searches on the configured engine" {
     );
 }
 
+test "handshake rejection and remote idle release connection storage" {
+    try wf_client.testDisconnectBuffers();
+}
+
+test "only detached observers can change identity" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    defer {
+        for (g_observer_clients.items) |cl| {
+            cl.stopObserving();
+            gpa.destroy(cl);
+        }
+        g_observer_clients.clearAndFree(gpa);
+    }
+    const remote = observerClient(gpa, .{ .remote = .{ .host = "host", .session = "session", .instance = "named" } }).?;
+    try t.expect(remote.isRemote());
+    remote.stopObserving();
+    remote.read_depth = 1;
+    const busy = observerClient(gpa, .{ .local = "busy" }).?;
+    try t.expect(busy != remote);
+    remote.read_depth = 0;
+    const local = observerClient(gpa, .{ .local = "socket" }).?;
+    try t.expect(local == remote and !local.isRemote() and local.routeSpec().isDirect());
+    try t.expect(local.obs_session_len == 0 and local.obs_instance_len == 0);
+    try t.expectEqualStrings("socket", local.obs_local[0..local.obs_local_len]);
+    local.watch = busy;
+    const next = observerClient(gpa, .{ .remote = .{ .host = "box", .session = "next" } }).?;
+    try t.expect(next == busy and next.obs_local_len == 0);
+    try t.expectEqualStrings("box", next.hostSlice());
+}
+
 test "one helper instance per route, keyed on the whole spec" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -4218,15 +4306,23 @@ test "one helper instance per route, keyed on the whole spec" {
         g_aux_clients = .empty;
     }
 
-    // Direct is the process's own client, never a spawned instance.
-    try t.expect(clientForRoute(gpa, .{}) == &g_client);
-    try t.expectEqual(@as(usize, 0), g_aux_clients.items.len);
-
+    const saved = g_client;
+    g_client = .{};
+    defer g_client = saved;
     const tor = webroute.Spec{ .kind = .tor, .endpoint = "127.0.0.1:9050" };
     const a = clientForRoute(gpa, tor).?;
     try t.expect(a != &g_client);
-    // Same route resolves to the SAME instance: two Tor tabs share one
-    // process and therefore one profile.
+    // The first page used Tor; setRoute registers before ensure.
+    try t.expect(!g_client.initialized);
+    const direct = clientForRoute(gpa, .{}).?;
+    try t.expect(direct == &g_client and direct.initialized and direct.state == .idle);
+    var face: WebFace = undefined;
+    direct.register(&face);
+    try t.expect(direct.faces.items.len == 1 and direct.out.empty());
+    direct.unregister(&face);
+    try t.expectEqual(@as(usize, 1), g_aux_clients.items.len);
+
+    // Two Tor tabs on the same route share one process and profile.
     try t.expect(clientForRoute(gpa, tor).? == a);
     try t.expectEqual(@as(usize, 1), g_aux_clients.items.len);
 

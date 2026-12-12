@@ -155,10 +155,10 @@ fn onSharedFailed(ctx: *anyopaque) void {
 /// dial of its own. While the lane cannot be lent (the session is
 /// reconnecting, or another view holds it) the host is dead and the
 /// reconnect timer asks again; this view never dials the lender's host.
-fn leaseHostConn(self: *BrowserView, drain: *DrainHandle, host: ?[]const u8) ?*HostConn {
+fn leaseHostConn(self: *BrowserView, drain: DrainHandle, host: ?[]const u8) ?*HostConn {
     const hc = newHostConn(self, host) orelse return null;
     hc.lease = .{ .pane = .{ .ctx = @ptrCast(hc), .on_frame = &onLentFrame, .on_lost = &onLentLost } };
-    const lent = if (!drain.alive.load(.acquire)) false else if (drain.terminal) |t| t.lendFsLane(&hc.lease.?.pane) else false;
+    const lent = if (drain.resolve()) |t| t.lendFsLane(&hc.lease.?.pane) else false;
     if (!lent) {
         hc.state = .dead;
         self.setStatusFmt("waiting for the session's connection to {s}", .{hc.label()});
@@ -641,6 +641,7 @@ pub fn hostDied(self: *BrowserView, hc: *HostConn) void {
     }
     // A lent connection belongs to its Terminal: end the lease, never close it.
     if (hc.lease) |*l| l.release() else hc.conn.deinit();
+    hc.pending_mutations.clearAndFree(self.allocator);
     hc.state = .dead;
     // Tabs browsing a mount through this host go back to the mount
     // path before the stranded-tab reconnect logic can see them.
@@ -683,11 +684,27 @@ pub fn sendOpOk(self: *BrowserView, hc: *HostConn, args: anytype) bool {
     return self.sendOpResult(hc, args) == .ok;
 }
 
+// Only these verbs can rely on the fallback toast. Reads, listings and
+// job starts have dedicated consumers which may retire before the reply.
+fn needsMutationFallback(op: []const u8) bool {
+    for ([_][]const u8{
+        "mkdir",      "create",   "rename", "delete", "hardlink",   "symlink",
+        "tag_set",    "attr_set", "chmod",  "chown",  "job_cancel", "job_pause",
+        "job_resume",
+    }) |verb| if (std.mem.eql(u8, op, verb)) return true;
+    return false;
+}
+
 pub fn sendOpResult(self: *BrowserView, hc: *HostConn, args: anytype) SendResult {
     if (hc.state != .ready) {
         self.setStatusFmt("not connected to {s}", .{hc.label()});
         return .transport;
     }
+    const track = args.req != 0 and needsMutationFallback(args.op);
+    if (track) hc.pending_mutations.ensureUnusedCapacity(self.allocator, 1) catch {
+        self.setStatus("could not track filesystem request");
+        return .setup;
+    };
     hc.io().queueJson(.fs_op, args) catch |err| {
         if (err == error.WriteFailed) {
             self.setStatus("daemon connection lost");
@@ -696,6 +713,7 @@ pub fn sendOpResult(self: *BrowserView, hc: *HostConn, args: anytype) SendResult
         self.setStatusFmt("could not queue filesystem request: {s}", .{@errorName(err)});
         return .setup;
     };
+    if (track) hc.pending_mutations.putAssumeCapacity(args.req, {});
     self.ensureWriteFlush(hc);
     return .ok;
 }
@@ -1228,7 +1246,16 @@ pub fn onReply(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
     const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
         .ignore_unknown_fields = true,
     }) catch return false;
+    return dispatchReply(self, hc, rep) catch {
+        mutationFailed(self, "operation failed", rep.@"error");
+        return false;
+    };
+}
+
+fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{MutationFailed}!bool {
     if (rep.req == 0) return false;
+    // Retire even when undo, history or a batch consumes the reply below.
+    const own_mutation = if (rep.more) hc.pending_mutations.contains(rep.req) else hc.pending_mutations.remove(rep.req);
 
     if (hc.tag_list_req != 0 and rep.req == hc.tag_list_req) {
         hc.tag_list_req = 0;
@@ -1668,12 +1695,44 @@ pub fn onReply(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
             return false;
         }
     }
-    // Plain op reply (mkdir/rename/delete fired from the UI).
-    if (!rep.ok) {
-        mutationFailed(self, "operation failed", rep.@"error");
-        return false;
-    }
+    // Shared links broadcast every reply, including failures from other
+    // views. An unmatched request alone is never evidence of a mutation.
+    if (own_mutation and !rep.ok) return error.MutationFailed;
     return false;
+}
+
+test "broadcast replies report a plain mutation failure only on the originating host connection" {
+    const t = std.testing;
+    var view = BrowserView{ .allocator = t.allocator, .widgets_dead = true };
+    var sibling = BrowserView{ .allocator = t.allocator, .widgets_dead = true };
+    var other = HostConn{ .view = &sibling, .host = null, .state = .ready };
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    const hc = try t.allocator.create(HostConn);
+    hc.* = .{ .view = &view, .host = null, .state = .ready, .conn = .{ .allocator = t.allocator, .fd = pair[0], .proto = 1 } };
+    defer hc.destroy(t.allocator);
+
+    hc.templates_dir = try t.allocator.dupe(u8, "/missing/Templates");
+    @import("templates.zig").refreshCache(&view, hc);
+    const list = hc.templates_cache.req;
+    const req = view.nextReq();
+    try t.expect(view.sendOpOk(hc, .{ .req = req, .op = "delete", .path = "/protected" }));
+    const missing = WireReply{ .req = list, .@"error" = "NOENT" };
+    _ = try dispatchReply(&sibling, &other, missing);
+    _ = try dispatchReply(&view, hc, .{ .req = list, .ok = true, .more = true });
+    try t.expectEqual(list, hc.templates_cache.req);
+    _ = try dispatchReply(&view, hc, missing);
+    try t.expect(hc.templates_cache.warm and hc.templates_cache.req == 0);
+
+    const denied = WireReply{ .req = req, .@"error" = "ACCES" };
+    _ = try dispatchReply(&sibling, &other, denied);
+    try t.expectError(error.MutationFailed, dispatchReply(&view, hc, denied));
+    _ = try dispatchReply(&view, hc, denied);
+    const success = view.nextReq();
+    try t.expect(view.sendOpOk(hc, .{ .req = success, .op = "tag_set", .path = "/file", .to = "tag" }));
+    _ = try dispatchReply(&view, hc, .{ .req = success, .ok = true });
+    try t.expectEqual(@as(usize, 0), hc.pending_mutations.count());
 }
 
 fn mutationFailed(self: *BrowserView, prefix: []const u8, reason: []const u8) void {

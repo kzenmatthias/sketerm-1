@@ -407,6 +407,8 @@ pub fn onTabTitleChanged(ctx: ?*anyopaque, page: *c.AdwTabPage) void {
 /// `field` is what changed, so a template that never mentions it costs
 /// a bitmask test rather than a re-render.
 pub fn titleFactChanged(self: *Window, pane: *Pane, field: titlefmt.Field) void {
+    // Unzoom and face teardown can publish facts after the toplevel is gone.
+    if (self.destroying) return;
     if (titlefmt.uses(self.config.tab_title_template).contains(field))
         refreshTabTitle(self, pane);
     // Without a template the default title shows the pane's title.
