@@ -1500,8 +1500,6 @@ fn onRender(area: *c.GtkGLArea, _: *c.GdkGLContext, user: ?*anyopaque) callconv(
     const t_cell_rebuild = if (profile.enabled) profile.nanoTimestamp() else 0;
     self.cell_pass.rebuildAndUpload(self.terminal.screen, &self.terminal.pool, atlas) catch return @intFromBool(false);
     if (profile.enabled) profile.record(.cell_rebuild, @intCast(profile.nanoTimestamp() - t_cell_rebuild));
-    const cells_changed = self.cell_pass.cells_rebuilt;
-    const rebuilt_rows = self.cell_pass.rebuilt_rows.items;
 
     // Resolve each anchored image to its live display row (so images
     // scroll with content and into scrollback) and reap any whose
@@ -1527,16 +1525,17 @@ fn onRender(area: *c.GtkGLArea, _: *c.GdkGLContext, user: ?*anyopaque) callconv(
     // overlay-row backgrounds can go down with CellPass's.
     self.updateCursorTrail();
     const t_grid_build = if (profile.enabled) profile.nanoTimestamp() else 0;
-    self.grid_pass.buildVertices(self.terminal.screen, &self.terminal.pool, atlas, focused, cells_changed, rebuilt_rows) catch return @intFromBool(false);
+    const scene = @import("../render/scene.zig");
+    scene.buildOverlay(&self.cell_pass, &self.grid_pass, self.terminal.screen, &self.terminal.pool, atlas, focused) catch return @intFromBool(false);
     if (profile.enabled) profile.record(.grid_build, @intCast(profile.nanoTimestamp() - t_grid_build));
     self.border_pass.build(self.terminal.screen, &self.terminal.pool, .{
         .cell_w = atlas.cell_w,
         .cell_h = atlas.cell_h,
         .pad = self.grid_pass.pad,
-    }, cells_changed) catch return @intFromBool(false);
+    }, self.cell_pass.cells_rebuilt) catch return @intFromBool(false);
 
     const t_draw = if (profile.enabled) profile.nanoTimestamp() else 0;
-    @import("../render/scene.zig").drawGrid(&self.cell_pass, &self.grid_pass, &self.border_pass, atlas, rw, rh);
+    scene.drawGrid(&self.cell_pass, &self.grid_pass, &self.border_pass, atlas, rw, rh);
     if (profile.enabled) profile.record(.grid_draw, @intCast(profile.nanoTimestamp() - t_draw));
 
     // Foreground images (z >= 0), placeholder tiles first: they are the

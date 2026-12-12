@@ -847,25 +847,13 @@ pub const CellPass = struct {
             }
             if (!lig_eligible) continue;
 
-            // Build UTF-8 of the run. Programming-font ligatures are
-            // ASCII (==, !=, ->, …); on a non-ASCII codepoint we bail
-            // rather than pass garbage to HarfBuzz.
-            var bytes: [256]u8 = undefined;
-            var blen: usize = 0;
-            var lig_ascii_only = true;
-            var k: u16 = 0;
-            while (k < run_len) : (k += 1) {
-                const cp = cells[run_start + k].rune;
-                if (cp >= 0x80) {
-                    lig_ascii_only = false;
-                    break;
-                }
-                if (blen >= bytes.len) break;
-                bytes[blen] = @intCast(cp);
-                blen += 1;
-            }
-            if (!lig_ascii_only) continue;
-            if (blen == 0) continue;
+            // The run scan already established printable ASCII. Shape the
+            // entire run: comparing a truncated result to run_len would
+            // falsely detect a ligature and clear every trailing glyph.
+            var local: [256]u8 = undefined;
+            const bytes = if (run_len <= local.len) local[0..run_len] else self.allocator.alloc(u8, run_len) catch continue;
+            defer if (run_len > local.len) self.allocator.free(bytes);
+            for (bytes, cells[run_start..col]) |*byte, cell_in_run| byte.* = @intCast(cell_in_run.rune);
 
             // Must match rebuildRow's resolution exactly (bold-bright
             // lift, reverse swap, dim attenuation, conceal) — otherwise
@@ -884,7 +872,7 @@ pub const CellPass = struct {
             const run_italic = style.attrs.italic;
 
             // Atlas owns the cached shape slice — do NOT free.
-            const shaped = atlas.shapeRun(self.allocator, bytes[0..blen], run_bold, run_italic) catch continue;
+            const shaped = atlas.shapeRun(self.allocator, bytes, run_bold, run_italic) catch continue;
             if (shaped.len == 0 or shaped.len == run_len) continue; // No ligation occurred.
 
             // Clear all run cells' glyphs first; we'll repopulate.

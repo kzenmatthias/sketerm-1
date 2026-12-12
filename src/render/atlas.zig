@@ -24,14 +24,10 @@ const kitty_placeholder = @import("../grid/kitty_placeholder.zig");
 pub const PAGE_SIZE: u32 = 2048;
 /// Number of array-texture layers. RGBA8: 4 × 16 MB = 64 MB GPU budget.
 pub const PAGE_COUNT: u32 = 4;
-/// Entries the shape cache holds before evicting on insert. 4096 x
-/// ~64 B = ~256 KB worst case, so a generative stream cannot grow it
-/// without bound.
+/// Together these bounds retain at most 24 MiB of shaped glyphs after release.
+const SHAPE_CACHE_MAX_GLYPHS: usize = 256;
 pub const SHAPE_CACHE_MAX: usize = 4096;
-/// Evicted shape results kept alive until the next release point. Once
-/// full, eviction stops and the cache overshoots its cap for the rest
-/// of the pass instead; `releaseRetiredShapes` trims it back. See
-/// `Atlas.shape_retired`.
+/// Stop evicting once this many results await release; oversized runs always bypass the cache.
 pub const SHAPE_RETIRED_MAX: usize = 1024;
 
 pub const Glyph = struct {
@@ -209,8 +205,7 @@ pub const Atlas = struct {
     /// only depends on the font + text (we don't change OpenType
     /// features at runtime), so the key is just the bytes.
     shape_cache: std.AutoHashMap(u64, []ShapedGlyph),
-    /// Shape results evicted or overwritten since the last release
-    /// point, still allocated.
+    /// Displaced and oversized results borrowed until the next release point.
     ///
     /// A shape result is atlas-owned, so a caller walking one is
     /// walking cache memory, and a NESTED shape call can trip the cap
@@ -762,11 +757,16 @@ pub const Atlas = struct {
     /// used to leak it; it is retired like an eviction now. Takes
     /// ownership of `out` on failure too.
     fn shapeCacheInsert(self: *Atlas, key: u64, out: []ShapedGlyph) error{OutOfMemory}!void {
+        errdefer self.allocator.free(out);
+        // Keep the full result alive for nested callers, but never let a
+        // long line occupy a cache slot across passes. Until we return it,
+        // nobody borrows out, so failure to park it can free it directly.
+        if (out.len > SHAPE_CACHE_MAX_GLYPHS) {
+            try self.shape_retired.append(self.allocator, out);
+            return;
+        }
         if (self.shape_cache.count() >= SHAPE_CACHE_MAX) self.shapeCacheEvictOne();
-        const gop = self.shape_cache.getOrPut(key) catch {
-            self.allocator.free(out);
-            return error.OutOfMemory;
-        };
+        const gop = try self.shape_cache.getOrPut(key);
         if (gop.found_existing) {
             const old = gop.value_ptr.*;
             gop.value_ptr.* = out;
@@ -2462,4 +2462,14 @@ test "atlas shape cache: clearing frees retired results too" {
     at.clearShapeCache();
     try std.testing.expectEqual(@as(usize, 0), at.shape_retired.items.len);
     try std.testing.expectEqual(@as(usize, 0), at.shape_cache.count());
+}
+
+test "atlas frees an oversized shape if recording the borrow fails" {
+    var failing = std.testing.FailingAllocator.init(@import("../util/testalloc.zig").no_resize, .{});
+    var at = cacheOnlyAtlas(failing.allocator());
+    defer cacheOnlyDeinit(&at);
+    const shape = try at.allocator.alloc(Atlas.ShapedGlyph, SHAPE_CACHE_MAX_GLYPHS + 1);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, at.shapeCacheInsert(1, shape));
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
 }

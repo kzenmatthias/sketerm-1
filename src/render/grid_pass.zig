@@ -501,6 +501,20 @@ pub const GridPass = struct {
         cells_changed: bool,
         rebuilt_rows: []const bool,
     ) !void {
+        const now = if (screen.bell_at_us > 0) @import("../util/profile.zig").microTimestamp() else 0;
+        return self.buildVerticesAt(screen, pool, atlas, focused, cells_changed, rebuilt_rows, now);
+    }
+
+    fn buildVerticesAt(
+        self: *GridPass,
+        screen: *Screen,
+        pool: *const StylePool,
+        atlas: *Atlas,
+        focused: bool,
+        cells_changed: bool,
+        rebuilt_rows: []const bool,
+        now: i64,
+    ) !void {
         // Atlas page eviction invalidates every UV/layer baked into
         // the prior vbuf. Detect once per frame; if any layer's
         // generation moved, force a rebuild and snapshot the new
@@ -516,11 +530,8 @@ pub const GridPass = struct {
         // Bell flash is time-driven: alpha = 0.4 * (1 - elapsed/200ms).
         // While the fade is running, every frame's overlay differs from
         // the last — never reuse the cached vbuf during this window.
-        const bell_animating = blk: {
-            if (screen.bell_at_us <= 0) break :blk false;
-            const elapsed = @import("../util/profile.zig").microTimestamp() - screen.bell_at_us;
-            break :blk elapsed >= 0 and elapsed < 200_000;
-        };
+        const elapsed = now - screen.bell_at_us;
+        const bell_animating = screen.bell_at_us > 0 and elapsed >= 0 and elapsed < 200_000;
 
         const snap = self.computeSnapshot(screen, atlas, focused);
         if (self.vbuf_valid and !cells_changed and !atlas_evicted and
@@ -531,6 +542,9 @@ pub const GridPass = struct {
 
         // We're rebuilding — the live VBO contents will diverge from
         // `vbuf.items` until `draw` reuploads.
+        // A failed rebuild may already have consumed the atlas generation.
+        // Never let an unchanged snapshot reuse partially emitted vertices.
+        self.vbuf_valid = false;
         self.vbo_uploaded = false;
         self.vbuf.clearRetainingCapacity();
 
@@ -837,16 +851,12 @@ pub const GridPass = struct {
         }
 
         // Bell flash.
-        if (screen.bell_at_us > 0) {
-            const now = @import("../util/profile.zig").microTimestamp();
-            const elapsed = now - screen.bell_at_us;
-            if (elapsed >= 0 and elapsed < 200_000) {
-                const t: f32 = @floatCast(@as(f64, @floatFromInt(elapsed)) / 200_000.0);
-                const alpha: f32 = 0.4 * (1.0 - t);
-                const w: f32 = if (self.canvas_w > 0) self.canvas_w else @as(f32, @floatFromInt(screen.cols)) * cw + 2 * pad;
-                const h: f32 = if (self.canvas_h > 0) self.canvas_h else @as(f32, @floatFromInt(screen.rows)) * ch + 2 * pad;
-                try self.pushQuad(.{ 0, 0 }, .{ w, h }, .{ 0, 0 }, .{ 0, 0 }, .{ 1.0, 1.0, 1.0, alpha }, 0.0);
-            }
+        if (bell_animating) {
+            const t: f32 = @floatCast(@as(f64, @floatFromInt(elapsed)) / 200_000.0);
+            const alpha: f32 = 0.4 * (1.0 - t);
+            const w: f32 = if (self.canvas_w > 0) self.canvas_w else @as(f32, @floatFromInt(screen.cols)) * cw + 2 * pad;
+            const h: f32 = if (self.canvas_h > 0) self.canvas_h else @as(f32, @floatFromInt(screen.rows)) * ch + 2 * pad;
+            try self.pushQuad(.{ 0, 0 }, .{ w, h }, .{ 0, 0 }, .{ 0, 0 }, .{ 1.0, 1.0, 1.0, alpha }, 0.0);
         }
 
         // IME preedit overlay.
@@ -1022,7 +1032,9 @@ pub const GridPass = struct {
         // the cell pass doesn't touch.
         for (self.row_caches_valid.items) |*v| v.* = true;
         self.last_snapshot = snap;
-        self.vbuf_valid = true;
+        // The timestamp stays set after the fade. Its final timer redraw
+        // must rebuild once without the flash even on an idle screen.
+        self.vbuf_valid = !bell_animating;
     }
 
     /// Scrollbar geometry inputs for `screen` at a pane of
@@ -1903,4 +1915,65 @@ test "emitRowDecos: an underlined space in an RTL run moves with the run" {
     try gp.emitRowDecos(&pool, &cells, order, 0, cw, ch, 1.0);
     try testing.expectEqual(@as(usize, 6), gp.vbuf.items.len);
     try expectQuadRect(gp.vbuf.items, 0, gp.pad + @as(f32, @floatFromInt(visual_of_space)) * cw, cw, 0, style_util.decoStrip(.dotted, ch));
+}
+
+test "the first idle frame after a visual bell drops the flash quad" {
+    var pool = try StylePool.init(testing.allocator);
+    defer pool.deinit();
+    const screen = try Screen.init(testing.allocator, &pool, 8, 2);
+    defer screen.deinit();
+    screen.cursor_visible = false;
+    var gp = GridPass.init(testing.allocator);
+    defer gp.deinit();
+    // Blank rows only need metrics and page generations.
+    var atlas: Atlas = undefined;
+    atlas.cell_w = 8;
+    atlas.cell_h = 16;
+    atlas.ascent = 12;
+    atlas.pages = @splat(.{});
+    const clean = &.{ false, false };
+    try gp.buildVerticesAt(screen, &pool, &atlas, false, true, clean, 0);
+    const baseline = gp.vbuf.items.len;
+    screen.bell_at_us = 1;
+    try gp.buildVerticesAt(screen, &pool, &atlas, false, false, clean, 100_001);
+    try testing.expectEqual(baseline + 6, gp.vbuf.items.len);
+    try gp.buildVerticesAt(screen, &pool, &atlas, false, false, clean, 200_001);
+    try testing.expectEqual(baseline, gp.vbuf.items.len);
+    try testing.expect(gp.vbuf_valid);
+}
+
+test "a failed atlas rebuild cannot cache a partial overlay on the next idle frame" {
+    var pool = try StylePool.init(testing.allocator);
+    defer pool.deinit();
+    const screen = try Screen.init(testing.allocator, &pool, 8, 2);
+    defer screen.deinit();
+    screen.cursor_visible = false;
+    screen.search_highlights = &.{
+        .{ .row = 0, .col = 0, .len = 2 },
+        .{ .row = 1, .col = 1, .len = 3 },
+    };
+    var failing = testing.FailingAllocator.init(@import("../util/testalloc.zig").no_resize, .{});
+    var gp = GridPass.init(failing.allocator());
+    defer gp.deinit();
+    var atlas: Atlas = undefined;
+    atlas.cell_w = 8;
+    atlas.cell_h = 16;
+    atlas.ascent = 12;
+    atlas.pages = @splat(.{});
+    const clean = &.{ false, false };
+    try gp.buildVertices(screen, &pool, &atlas, false, true, clean);
+    const baseline = gp.vbuf.items.len;
+    try testing.expect(baseline >= 12);
+
+    // Force growth on the second quad, after the generation was consumed.
+    gp.vbuf.clearAndFree(gp.allocator);
+    try gp.vbuf.ensureTotalCapacityPrecise(gp.allocator, 6);
+    atlas.pages[0].generation += 1;
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, gp.buildVertices(screen, &pool, &atlas, false, false, clean));
+    try testing.expectEqual(@as(usize, 6), gp.vbuf.items.len);
+    failing.fail_index = std.math.maxInt(usize);
+    try gp.buildVertices(screen, &pool, &atlas, false, false, clean);
+    try testing.expectEqual(baseline, gp.vbuf.items.len);
+    try testing.expect(gp.vbuf_valid);
 }

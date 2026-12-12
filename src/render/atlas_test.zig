@@ -378,3 +378,72 @@ test "colrv1: repeated rasterisation leaks no C-heap memory (cairo surfaces)" {
         return error.CairoResourceLeak;
     }
 }
+
+test "ligature shaping preserves the tail of a long printable run" {
+    const a = std.testing.allocator;
+    const atlas = openAnyFont(a) catch return error.SkipZigTest;
+    defer atlas.deinit();
+    var pool = try @import("../grid/style_pool.zig").Pool.init(a);
+    defer pool.deinit();
+    const screen = try @import("../grid/screen.zig").Screen.init(a, &pool, 300, 1);
+    defer screen.deinit();
+    screen.printCp('/');
+    for (1..300) |_| screen.printCp('X');
+    var cells = @import("cell_pass.zig").CellPass.init(a);
+    defer cells.deinit();
+    cells.enable_ligatures = true;
+    try cells.rebuildAndUpload(screen, &pool, atlas);
+    for (cells.instances.items) |inst| try std.testing.expectEqual(@as(f32, 0), inst.has_glyph);
+}
+
+test "oversized shapes remain borrowed through nested calls but leave no cached payload" {
+    const a = std.testing.allocator;
+    const atlas = openAnyFont(a) catch return error.SkipZigTest;
+    defer atlas.deinit();
+    const text: [1024]u8 = @splat('X');
+    const held = try atlas.shapeRun(a, &text, false, false);
+    try std.testing.expectEqual(text.len, held.len);
+    const short = try atlas.shapeRun(a, text[0..256], false, false);
+    for (257..290) |n| _ = try atlas.shapeRun(a, text[0..n], false, false);
+    try std.testing.expectEqual(@as(u32, 1023), held[1023].cluster);
+    try std.testing.expectEqual(short[0].glyph_id, held[1023].glyph_id);
+    atlas.releaseRetiredShapes();
+    try std.testing.expectEqual(@as(usize, 0), atlas.shape_retired.items.len);
+    try std.testing.expectEqual(@as(usize, 1), atlas.shape_cache.count());
+    var it = atlas.shape_cache.valueIterator();
+    try std.testing.expectEqual(@as(usize, 256), it.next().?.len);
+}
+
+test "overlay page eviction cannot replace a cell glyph in the same frame" {
+    const a = std.testing.allocator;
+    const atlas = openAnyFont(a) catch return error.SkipZigTest;
+    defer atlas.deinit();
+    var pool = try @import("../grid/style_pool.zig").Pool.init(a);
+    defer pool.deinit();
+    const screen = try @import("../grid/screen.zig").Screen.init(a, &pool, 8, 2);
+    defer screen.deinit();
+    screen.cursor_visible = false;
+    screen.line(0).cells[0].rune = 'A';
+    screen.line(1).scaling = .dwl;
+    screen.line(1).cells[0].rune = 'B';
+    var cells = @import("cell_pass.zig").CellPass.init(a);
+    defer cells.deinit();
+    var grid = @import("grid_pass.zig").GridPass.init(a);
+    defer grid.deinit();
+
+    // A is on page zero. Fill the shelves and tie all four LRU stamps
+    // so the overlay's first miss reuses A's slot for B.
+    const first = try atlas.lookupOrLoad('A', false, false);
+    for (&atlas.pages) |*page| {
+        page.pack_y = @import("atlas.zig").PAGE_SIZE;
+        page.last_used_frame = atlas.frame_counter;
+    }
+    try cells.rebuildAndUpload(screen, &pool, atlas);
+    try @import("scene.zig").buildOverlay(&cells, &grid, screen, &pool, atlas, false);
+    try std.testing.expect(atlas.pages[first.layer].generation != first.generation);
+    const current = try atlas.lookupOrLoad('A', false, false);
+    const inst = cells.instances.items[0];
+    try std.testing.expectEqual(current.u0, inst.glyph_uv0[0]);
+    try std.testing.expectEqual(current.v0, inst.glyph_uv0[1]);
+    try std.testing.expectEqual(@as(f32, @floatFromInt(current.layer)), inst.glyph_layer);
+}
