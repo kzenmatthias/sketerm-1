@@ -1,0 +1,175 @@
+//! Private copy receipts keyed by job and destination, independent of tree walk order.
+
+const std = @import("std");
+const c = @import("../../c.zig").c;
+const platform = @import("../../util/platform.zig");
+const atomicwrite = @import("../../util/atomicwrite.zig");
+const fsjournal = @import("../fsjournal.zig");
+const marker = "user.sketerm.copy-owner";
+const max_record = 32 * 1024;
+
+pub const Journal = struct {
+    dir: []const u8 = "",
+    id: u64 = 0,
+
+    pub fn enabled(self: Journal) bool {
+        return self.dir.len != 0 and self.id != 0;
+    }
+
+    pub fn lock(self: Journal) !?fsjournal.ControlLock {
+        if (!self.enabled()) return null;
+        return try fsjournal.tryLockControl(self.dir, self.id) orelse return error.CopyBusy;
+    }
+
+    fn directory(self: Journal, buf: []u8) ![:0]u8 {
+        const root = try std.fmt.bufPrintSentinel(buf, "{s}/{d}.copy", .{ self.dir, self.id }, 0);
+        var st: c.struct_stat = undefined;
+        const rc = c.lstat(root, &st);
+        if (rc == 0) {
+            if (st.st_mode & c.S_IFMT != c.S_IFDIR) return error.InvalidReceiptDirectory;
+        } else if (std.posix.errno(rc) != .NOENT) return error.StatReceipts;
+        return root;
+    }
+
+    fn path(self: Journal, link: bool, dst: []const u8, buf: []u8) ![:0]u8 {
+        const root = try self.directory(buf);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(dst, &digest, .{});
+        const name = try std.fmt.bufPrintSentinel(buf[root.len..], "/{s}", .{if (link) "link" else &std.fmt.bytesToHex(digest, .lower)}, 0);
+        return buf[0 .. root.len + name.len :0];
+    }
+
+    pub fn forget(self: Journal, link: bool, dst: []const u8) !void {
+        if (!self.enabled()) return;
+        var buf: [4096]u8 = undefined;
+        try removeReceipt(try self.path(link, dst, &buf));
+    }
+
+    fn removeReceipt(p: [:0]const u8) !void {
+        const rc = c.unlink(p);
+        if (rc != 0 and std.posix.errno(rc) != .NOENT) return error.RemoveReceipt;
+    }
+
+    /// Caller holds the job control lock, including after SIGKILL.
+    pub fn cleanup(self: Journal) !void {
+        if (!self.enabled()) return;
+        var dir_buf: [4096]u8 = undefined;
+        const root = try self.directory(&dir_buf);
+        const dir = c.opendir(root) orelse {
+            if (std.posix.errno(@as(c_int, -1)) == .NOENT) return;
+            return error.OpenReceipts;
+        };
+        defer _ = c.closedir(dir);
+        while (c.readdir(dir)) |entry| {
+            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
+            const link = std.mem.eql(u8, name, "link");
+            if (!link and name.len != 64) continue;
+            var buf: [4096]u8 = undefined;
+            const p = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ root, name }, 0);
+            var stage_buf: [4096]u8 = undefined;
+            _ = try self.resolve(p, link, null, &stage_buf);
+        }
+        const rc = c.rmdir(root);
+        if (rc != 0 and std.posix.errno(rc) != .NOTEMPTY) return error.RemoveReceipts;
+    }
+
+    pub fn record(self: Journal, link: bool, dst: []const u8, stage: [:0]const u8, st: *const c.struct_stat, mark: bool) !void {
+        if (!self.enabled()) return;
+        const nonce = stage[stage.len - 32 ..];
+        const receipt = Receipt{
+            .dst = dst,
+            .nonce = nonce,
+            .dev = @intCast(st.st_dev),
+            .ino = @intCast(st.st_ino),
+            .marked = mark and platform.lsetxattr(stage, marker, nonce),
+        };
+        var bytes: [max_record]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        try std.json.Stringify.value(receipt, .{}, &writer);
+        var buf: [4096]u8 = undefined;
+        const root = try self.directory(&buf);
+        const rc = c.mkdir(root, 0o700);
+        if (rc != 0 and std.posix.errno(rc) != .EXIST) return error.CreateReceipts;
+        try atomicwrite.writeFileExact(try self.path(link, dst, &buf), writer.buffered(), 0o600);
+    }
+
+    /// Never adopt or remove a name that no longer identifies our stage.
+    pub fn recover(self: Journal, link: bool, dst: []const u8, allow_resume: bool, out: []u8) !?Owned {
+        if (!self.enabled()) return null;
+        var buf: [4096]u8 = undefined;
+        return self.resolve(try self.path(link, dst, &buf), link, if (allow_resume) dst else null, out);
+    }
+
+    fn resolve(self: Journal, p: [:0]const u8, link: bool, dst: ?[]const u8, out: []u8) !?Owned {
+        const fd = c.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
+        if (fd < 0) {
+            if (std.posix.errno(fd) == .NOENT) return null;
+            return error.OpenReceipt;
+        }
+        defer _ = c.close(fd);
+        var bytes: [max_record]u8 = undefined;
+        const n = c.read(fd, &bytes, bytes.len);
+        if (n <= 0 or n == bytes.len) return error.ReadReceipt;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const receipt = try std.json.parseFromSliceLeaky(Receipt, arena.allocator(), bytes[0..@intCast(n)], .{});
+        if (receipt.nonce.len != 32 or std.mem.indexOfScalar(u8, receipt.dst, 0) != null) return error.InvalidReceipt;
+        for (receipt.nonce) |b| if (!std.ascii.isHex(b)) return error.InvalidReceipt;
+        var expected: [4096]u8 = undefined;
+        if (!std.mem.eql(u8, p, try self.path(link, receipt.dst, &expected))) return error.InvalidReceipt;
+        const stage = try sibling(receipt.dst, receipt.nonce, out);
+        var st: c.struct_stat = undefined;
+        const rc = c.lstat(stage, &st);
+        if (rc != 0) {
+            if (std.posix.errno(rc) != .NOENT) return error.StatStage;
+        } else if (receipt.owns(stage, &st, link)) {
+            if (dst) |wanted| {
+                if (!std.mem.eql(u8, receipt.dst, wanted)) return error.InvalidReceipt;
+                return .{ .path = stage, .st = st };
+            }
+            if (c.unlink(stage) != 0) return error.RemoveStage;
+        }
+        try removeReceipt(p);
+        return null;
+    }
+};
+
+const Receipt = struct {
+    dst: []const u8,
+    nonce: []const u8,
+    dev: u64,
+    ino: u64,
+    marked: bool,
+
+    fn owns(self: Receipt, path: [:0]const u8, st: *const c.struct_stat, link: bool) bool {
+        const kind: c_uint = if (link) c.S_IFLNK else c.S_IFREG;
+        if (st.st_mode & c.S_IFMT != kind or st.st_dev != self.dev or st.st_ino != self.ino or st.st_nlink != 1) return false;
+        // Where supported, reject even immediate reuse of a deleted inode.
+        if (!self.marked) return true;
+        var value: [32]u8 = undefined;
+        return platform.lgetxattr(path, marker, &value) == value.len and std.mem.eql(u8, &value, self.nonce);
+    }
+};
+
+pub const Owned = struct { path: [:0]const u8, st: c.struct_stat };
+
+fn sibling(dst: []const u8, nonce: []const u8, buf: []u8) ![:0]const u8 {
+    const parent = std.fs.path.dirname(dst) orelse ".";
+    return std.fmt.bufPrintSentinel(buf, "{s}/.sketerm-copy-{s}", .{ if (std.mem.eql(u8, parent, "/")) "" else parent, nonce }, 0);
+}
+
+pub fn fresh(dst: []const u8, buf: []u8) ?[:0]const u8 {
+    var nonce: u128 = undefined;
+    if (c.getentropy(&nonce, @sizeOf(u128)) != 0) return null;
+    var hex: [32]u8 = undefined;
+    return sibling(dst, std.fmt.bufPrint(&hex, "{x:0>32}", .{nonce}) catch unreachable, buf) catch null;
+}
+
+/// Keep the ownership marker until rename so SIGKILL never strands a full stage.
+pub fn unmark(dst: [*:0]const u8, stage: [:0]const u8, owned: *const c.struct_stat) void {
+    var st: c.struct_stat = undefined;
+    var value: [32]u8 = undefined;
+    if (c.lstat(dst, &st) == 0 and st.st_dev == owned.st_dev and st.st_ino == owned.st_ino and
+        platform.lgetxattr(dst, marker, &value) == value.len and std.mem.eql(u8, &value, stage[stage.len - 32 ..]))
+        platform.lremovexattr(dst, marker);
+}

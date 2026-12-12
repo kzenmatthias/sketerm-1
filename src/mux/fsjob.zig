@@ -12,9 +12,9 @@
 //! operation family lives in `jobs/` and reaches the runtime through
 //! the `Job` it is handed; `cross_copy` is `crosscopy.zig`.
 //!
-//! Byte resume needs no journal: the staged partial (`<dst>.skpart`)
-//! is verified against the same-length source prefix. Move recovery
-//! additionally journals copy-complete/source-deleted phase boundaries.
+//! Same-host retries recover the job's private sibling via jobs/copy_stage.zig.
+//! Legacy .skpart files are read-only seeds. Both require a verified prefix.
+//! Move recovery additionally journals copy-complete/source-deleted boundaries.
 
 const std = @import("std");
 const builtin = @import("builtin");

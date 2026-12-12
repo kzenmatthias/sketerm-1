@@ -13,7 +13,8 @@ const Spec = fsjob.Spec;
 const Progress = fsjob.Progress;
 const CHUNK = fsjob.CHUNK;
 const PART_SUFFIX = fsjob.PART_SUFFIX;
-const LINK_PART_SUFFIX = fsjob.LINK_PART_SUFFIX;
+const stages = @import("copy_stage.zig");
+const Journal = stages.Journal;
 const common = @import("common.zig");
 const statOf = common.statOf;
 const hashPrefix = @import("hash.zig").hashPrefix;
@@ -25,6 +26,16 @@ const fsyncParent = pathz.fsyncParent;
 
 pub fn runCopy(job: *const Job) u8 {
     const spec = job.spec;
+    const journal = Journal{ .dir = spec.journal_dir, .id = spec.job_id };
+    const lock = journal.lock() catch return job.emitError("cannot claim copy journal");
+    defer if (lock) |guard| guard.release();
+    const result = runLocked(job, journal);
+    if (result == 0) journal.cleanup() catch return job.emitError("cannot retire copy stage");
+    return result;
+}
+
+fn runLocked(job: *const Job, journal: Journal) u8 {
+    const spec = job.spec;
     if (spec.dst.len == 0) return job.emitError("copy needs dst");
     // dst inside src would recurse into its own output.
     if (spec.dst.len > spec.src.len and
@@ -35,13 +46,13 @@ pub fn runCopy(job: *const Job) u8 {
     if (!statOf(spec.src, &st, false)) return job.emitErrno("stat src");
 
     if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) return runCopyTree(job);
-    if ((st.st_mode & c.S_IFMT) == c.S_IFLNK) return runCopyRootLink(job);
+    if ((st.st_mode & c.S_IFMT) == c.S_IFLNK) return runCopyRootLink(job, journal);
 
     var progress = Progress{
         .total = if (st.st_size > 0) @intCast(st.st_size) else 0,
         .entries_total = 1,
     };
-    switch (copyOneFile(spec.src, spec.dst, st, spec.@"resume", spec.verify, spec.no_replace, &progress)) {
+    switch (copyOneFile(journal, spec.src, spec.dst, st, spec.@"resume", spec.verify, spec.no_replace, &progress)) {
         .ok => if (!progress.entryDone()) return job.emitError("file-count overflow"),
         .err => |m| return job.emitError(m),
         .errno => |what| return job.emitErrno(what),
@@ -50,44 +61,18 @@ pub fn runCopy(job: *const Job) u8 {
     return 0;
 }
 
-fn runCopyRootLink(job: *const Job) u8 {
+fn runCopyRootLink(job: *const Job, journal: Journal) u8 {
     const spec = job.spec;
     var src_z: [4096]u8 = undefined;
     const src = pathz.pathZ(&src_z, spec.src) catch return job.emitError("path too long");
     var target_buf: [4096]u8 = undefined;
     const n = c.readlink(src, &target_buf, target_buf.len);
     if (n < 0) return job.emitErrno("readlink");
-    var temp_buf: [4096]u8 = undefined;
-    const temp = std.fmt.bufPrint(&temp_buf, "{s}" ++ LINK_PART_SUFFIX ++ "-{d}", .{ spec.dst, c.getpid() }) catch
-        return job.emitError("path too long");
-    var temp_z_buf: [4096]u8 = undefined;
-    const temp_z = pathz.pathZ(&temp_z_buf, temp) catch return job.emitError("path too long");
-    _ = c.unlink(temp_z);
-    if (c.symlink(pathz.pathZ(&src_z, target_buf[0..@intCast(n)]) catch return job.emitError("symlink target too long"), temp_z) != 0)
-        return job.emitErrno("create symlink");
-    var dst_z_buf: [4096]u8 = undefined;
-    const dst_z = pathz.pathZ(&dst_z_buf, spec.dst) catch return job.emitError("path too long");
-    if (spec.no_replace) {
-        switch (platform.renameNoReplace(temp_z, dst_z)) {
-            .ok => {},
-            .exists => {
-                _ = c.unlink(temp_z);
-                return job.emitError("destination exists");
-            },
-            .cross_device => {
-                _ = c.unlink(temp_z);
-                return job.emitError("install symlink crossed filesystems");
-            },
-            .failed => {
-                _ = c.unlink(temp_z);
-                return job.emitError("install symlink failed");
-            },
-        }
-    } else if (c.rename(temp_z, dst_z) != 0) {
-        _ = c.unlink(temp_z);
-        return job.emitErrno("replace symlink");
+    switch (copyLink(journal, target_buf[0..@intCast(n)], spec.dst, spec.no_replace)) {
+        .ok => {},
+        .err => |m| return job.emitError(m),
+        .errno => |what| return job.emitErrno(what),
     }
-    if (!fsyncParent(spec.dst)) return job.emitErrno("fsync symlink parent");
     const progress = Progress{ .entries_done = 1, .entries_total = 1 };
     job.emitCopyDone(&progress);
     return 0;
@@ -99,6 +84,7 @@ const CopyResult = union(enum) { ok, err: []const u8, errno: []const u8 };
 /// destination. `replace` is a property of the TOP-level directory
 /// only; nested collisions are always resolved per entry.
 const CopyOpts = struct {
+    journal: Journal = .{},
     allow_resume: bool = false,
     conflict: enum { overwrite, skip, keep_both } = .overwrite,
     replace: bool = false,
@@ -107,6 +93,7 @@ const CopyOpts = struct {
 
     fn fromSpec(spec: Spec) CopyOpts {
         return .{
+            .journal = .{ .dir = spec.journal_dir, .id = spec.job_id },
             .allow_resume = spec.@"resume",
             .verify = spec.verify,
             .conflict = if (std.mem.eql(u8, spec.conflict, "skip"))
@@ -121,29 +108,165 @@ const CopyOpts = struct {
     }
 };
 
-/// Single-file copy via a staged `.skpart` with hash-verified resume,
-/// fsync, mode preservation, and atomic rename.
-fn copyOneFile(src: []const u8, dst: []const u8, src_st: c.struct_stat, allow_resume: bool, verify: bool, no_replace: bool, progress: *Progress) CopyResult {
-    var part_buf: [4096]u8 = undefined;
-    var wpart = std.Io.Writer.fixed(&part_buf);
-    wpart.print("{s}" ++ PART_SUFFIX, .{dst}) catch return .{ .err = "path too long" };
-    const part = wpart.buffered();
+fn sameFile(a: *const c.struct_stat, b: *const c.struct_stat) bool {
+    return a.st_dev == b.st_dev and a.st_ino == b.st_ino;
+}
 
+fn safeStage(stage: *const c.struct_stat, source: *const c.struct_stat) bool {
+    return (stage.st_mode & c.S_IFMT) == c.S_IFREG and stage.st_nlink == 1 and !sameFile(stage, source);
+}
+
+fn discardStage(path: [:0]const u8, owned: *const c.struct_stat) bool {
+    var named: c.struct_stat = undefined;
+    const rc = c.lstat(path, &named);
+    if (rc != 0) return std.posix.errno(rc) == .NOENT;
+    return !sameFile(owned, &named) or c.unlink(path) == 0;
+}
+
+fn installStage(path: [:0]const u8, dst: []const u8, no_replace: bool, marked: ?*const c.struct_stat) CopyResult {
+    var z: [4096]u8 = undefined;
+    const dp = pathz.pathZ(&z, dst) catch return .{ .err = "path too long" };
+    if (no_replace) {
+        switch (platform.renameNoReplace(path, dp)) {
+            .ok => {},
+            .exists => return .{ .err = "destination exists" },
+            .cross_device => return .{ .err = "install destination crossed filesystems" },
+            .failed => return .{ .err = "install destination failed" },
+        }
+    } else if (c.rename(path, dp) != 0) return .{ .errno = "rename" };
+    if (marked) |owned| stages.unmark(dp, path, owned);
+    if (!fsyncParent(dst)) return .{ .errno = "fsync destination parent" };
+    return .ok;
+}
+
+fn copyLink(journal: Journal, target: []const u8, dst: []const u8, no_replace: bool) CopyResult {
+    var z: [4096]u8 = undefined;
+    const tgt = pathz.pathZ(&z, target) catch return .{ .err = "symlink target too long" };
+    var buf: [4096]u8 = undefined;
+    _ = journal.recover(true, dst, false, &buf) catch return .{ .err = "cannot recover symlink stage" };
+    const path = stages.fresh(dst, &buf) orelse return .{ .err = "cannot name copy stage" };
+    if (c.symlink(tgt, path) != 0) return .{ .errno = "create symlink" };
+    var owned: c.struct_stat = undefined;
+    if (c.lstat(path, &owned) != 0 or (owned.st_mode & c.S_IFMT) != c.S_IFLNK) return .{ .err = "symlink stage changed" };
+    journal.record(true, dst, path, &owned, false) catch {
+        _ = discardStage(path, &owned);
+        return .{ .err = "cannot journal symlink stage" };
+    };
+    const result = installStage(path, dst, no_replace, null);
+    if (result != .ok and !discardStage(path, &owned)) return .{ .err = "cannot discard symlink stage" };
+    journal.forget(true, dst) catch return .{ .err = "cannot retire symlink stage" };
+    return result;
+}
+
+fn writeChunk(fd: c_int, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = c.write(fd, data[off..].ptr, data.len - off);
+        if (w < 0 and std.posix.errno(w) == .INTR) continue;
+        if (w <= 0) return false;
+        off += @intCast(w);
+    }
+    return true;
+}
+
+fn hashOpenPrefix(fd: c_int, len: u64, buf: []u8) ?[Sha256.digest_length]u8 {
+    var hash = Sha256.init(.{});
+    var offset: u64 = 0;
+    while (offset < len) {
+        const n = c.pread(fd, buf.ptr, @intCast(@min(len - offset, buf.len)), @intCast(offset));
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) return null;
+        hash.update(buf[0..@intCast(n)]);
+        offset += @intCast(n);
+    }
+    return hash.finalResult();
+}
+
+/// A legacy partial is only a read-only seed; hash the actual bytes staged.
+fn seedPrefix(sfd: c_int, dst: []const u8, source: *const c.struct_stat, dfd: c_int, buf: []u8) u64 {
+    var z: [4096]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&z, "{s}" ++ PART_SUFFIX, .{dst}, 0) catch return 0;
+    var pre: c.struct_stat = undefined;
+    if (c.lstat(path, &pre) != 0 or !safeStage(&pre, source) or pre.st_size <= 0 or pre.st_size > source.st_size) return 0;
+    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK);
+    if (fd < 0) return 0;
+    defer _ = c.close(fd);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0 or !sameFile(&pre, &st) or !safeStage(&st, source) or st.st_size != pre.st_size) return 0;
+    const len: u64 = @intCast(st.st_size);
+    var left = len;
+    var hash = Sha256.init(.{});
+    while (left > 0) {
+        const n = c.read(fd, buf.ptr, @as(usize, @intCast(@min(left, buf.len))));
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) return 0;
+        const chunk = buf[0..@intCast(n)];
+        if (!writeChunk(dfd, chunk)) return 0;
+        hash.update(chunk);
+        left -= chunk.len;
+    }
+    const expected = hashOpenPrefix(sfd, len, buf) orelse return 0;
+    return if (std.mem.eql(u8, &hash.finalResult(), &expected)) len else 0;
+}
+
+/// Install an exclusively created sibling after checking its identity and size.
+fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.struct_stat, allow_resume: bool, verify: bool, no_replace: bool, progress: *Progress) CopyResult {
     const src_size: u64 = if (src_st.st_size > 0) @intCast(src_st.st_size) else 0;
 
-    // Resume decision: an existing partial continues only when its
-    // FULL content hashes equal to the same-length source prefix.
-    var start: u64 = 0;
-    if (allow_resume) {
-        var pst: c.struct_stat = undefined;
-        if (statOf(part, &pst, true) and pst.st_size > 0 and @as(u64, @intCast(pst.st_size)) <= src_size) {
-            const plen: u64 = @intCast(pst.st_size);
-            const part_h = hashPrefix(part, plen, null);
-            const src_h = hashPrefix(src, plen, null);
-            if (part_h != null and src_h != null and
-                std.mem.eql(u8, &part_h.?, &src_h.?)) start = plen;
+    var zs: [4096]u8 = undefined;
+    const sp = pathz.pathZ(&zs, src) catch return .{ .err = "path too long" };
+    const sfd = c.open(sp, c.O_RDONLY | c.O_CLOEXEC);
+    if (sfd < 0) return .{ .errno = "open src" };
+    defer _ = c.close(sfd);
+    var source: c.struct_stat = undefined;
+    if (c.fstat(sfd, &source) != 0) return .{ .errno = "stat open source" };
+    if (!sameFile(&source, &src_st)) return .{ .err = "source changed before copy" };
+
+    var part_buf: [4096]u8 = undefined;
+    const prior = journal.recover(false, dst, allow_resume, &part_buf) catch return .{ .err = "cannot recover copy stage" };
+    const part = if (prior) |old| old.path else stages.fresh(dst, &part_buf) orelse return .{ .err = "cannot name copy stage" };
+    // A previous helper may have applied the final read-only mode just
+    // before dying. Change only the verified inode, never a pathname.
+    if (prior) |old| {
+        if (old.st.st_mode & 0o200 == 0) {
+            const fd = c.open(part, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK);
+            if (fd < 0) return .{ .errno = "open read-only copy stage" };
+            defer _ = c.close(fd);
+            var opened: c.struct_stat = undefined;
+            if (c.fstat(fd, &opened) != 0 or !sameFile(&opened, &old.st) or !safeStage(&opened, &source))
+                return .{ .err = "copy stage changed before resume" };
+            if (c.fchmod(fd, 0o600) != 0) return .{ .errno = "reopen copy stage for writing" };
         }
     }
+    const create: c_int = if (prior == null) c.O_CREAT | c.O_EXCL else 0;
+    const dfd = c.open(part, c.O_RDWR | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK | create, @as(c.mode_t, 0o600));
+    if (dfd < 0) return .{ .errno = "create copy stage" };
+    defer _ = c.close(dfd);
+    var pst: c.struct_stat = undefined;
+    if (c.fstat(dfd, &pst) != 0) return .{ .errno = "stat open stage" };
+    if (prior) |old| if (!sameFile(&pst, &old.st)) return .{ .err = "copy stage changed before resume" };
+    if (!safeStage(&pst, &source)) return .{ .err = "unsafe copy stage" };
+    var retain = false;
+    var installed = false;
+    defer if (!retain) {
+        if (installed or discardStage(part, &pst)) journal.forget(false, dst) catch {};
+    };
+    // Removing a user xattr after rename requires write permission.
+    const mark = journal.enabled() and src_st.st_mode & 0o200 != 0;
+    if (prior == null) journal.record(false, dst, part, &pst, mark) catch return .{ .err = "cannot journal copy stage" };
+    // Retryable I/O failures preserve an owned partial. A failed verification,
+    // size check or destination conflict must never publish or keep bad data.
+    retain = journal.enabled() and allow_resume;
+    var buf: [CHUNK]u8 = undefined;
+    var start: u64 = 0;
+    if (prior != null) {
+        if (pst.st_size > 0 and pst.st_size <= src_st.st_size) {
+            const len: u64 = @intCast(pst.st_size);
+            const expected = hashOpenPrefix(sfd, len, &buf) orelse return .{ .err = "cannot verify source prefix" };
+            const actual = hashOpenPrefix(dfd, len, &buf) orelse return .{ .err = "cannot verify copy prefix" };
+            if (std.mem.eql(u8, &expected, &actual)) start = len;
+        }
+    } else if (allow_resume) start = seedPrefix(sfd, dst, &source, dfd, &buf);
     // Cumulative, not assigned: inside a tree copy `done` already
     // carries every earlier file (assigning here made the panel's
     // percentage restart from zero on every file of a tree).
@@ -153,73 +276,48 @@ fn copyOneFile(src: []const u8, dst: []const u8, src_st: c.struct_stat, allow_re
         return .{ .err = "copy progress overflow" };
     progress.setFile(src);
 
-    var zs: [4096]u8 = undefined;
-    const sp = pathz.pathZ(&zs, src) catch return .{ .err = "path too long" };
-    const sfd = c.open(sp, c.O_RDONLY | c.O_CLOEXEC);
-    if (sfd < 0) return .{ .errno = "open src" };
-    defer _ = c.close(sfd);
-
-    var zd: [4096]u8 = undefined;
-    const pp = pathz.pathZ(&zd, part) catch return .{ .err = "path too long" };
-    const dflags: c_int = if (start > 0) c.O_WRONLY | c.O_CLOEXEC else c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC;
-    const dfd = c.open(pp, dflags, @as(c.mode_t, 0o600));
-    if (dfd < 0) return .{ .errno = "open dst" };
-    defer _ = c.close(dfd);
     if (start > 0) {
         if (c.lseek(dfd, @intCast(start), c.SEEK_SET) < 0) return .{ .errno = "seek dst" };
         if (c.lseek(sfd, @intCast(start), c.SEEK_SET) < 0) return .{ .errno = "seek src" };
+    } else if (allow_resume) {
+        if (c.ftruncate(dfd, 0) != 0 or c.lseek(dfd, 0, c.SEEK_SET) < 0) return .{ .errno = "reset copy stage" };
     }
 
-    var buf: [CHUNK]u8 = undefined;
+    const before = progress.done;
     while (true) {
         const n = c.read(sfd, &buf, buf.len);
         if (n < 0 and std.posix.errno(n) == .INTR) continue;
         if (n < 0) return .{ .errno = "read src" };
         if (n == 0) break;
-        var off: usize = 0;
-        while (off < @as(usize, @intCast(n))) {
-            const w = c.write(dfd, buf[off..].ptr, @as(usize, @intCast(n)) - off);
-            if (w < 0 and std.posix.errno(w) == .INTR) continue;
-            if (w <= 0) return .{ .errno = "write dst" };
-            off += @intCast(w);
-        }
+        if (!writeChunk(dfd, buf[0..@intCast(n)])) return .{ .errno = "write dst" };
         if (!progress.add(@intCast(n))) return .{ .err = "copy progress overflow" };
     }
 
+    if (start > src_size or progress.done - before != src_size - start) {
+        retain = false;
+        return .{ .err = "copy size mismatch" };
+    }
     if (c.fsync(dfd) != 0) return .{ .errno = "fsync" };
-    _ = c.fchmod(dfd, src_st.st_mode & 0o7777);
     // Verify-after-copy: the staged bytes must hash like the source
     // BEFORE the rename installs them; a mismatch leaves the
     // destination untouched and discards the stage.
     if (verify) {
-        const part_h = hashPrefix(part, src_size, null);
-        const src_h = hashPrefix(src, src_size, null);
-        if (part_h == null or src_h == null or !std.mem.eql(u8, &part_h.?, &src_h.?)) {
-            _ = c.unlink(pp);
+        const part_h = hashOpenPrefix(dfd, src_size, &buf) orelse return .{ .err = "cannot verify copy stage" };
+        const src_h = hashOpenPrefix(sfd, src_size, &buf) orelse return .{ .err = "cannot verify copy source" };
+        if (!std.mem.eql(u8, &part_h, &src_h)) {
+            retain = false;
             return .{ .err = "copy verification failed (checksum mismatch)" };
         }
     }
-    var zr: [4096]u8 = undefined;
-    const dp = pathz.pathZ(&zr, dst) catch return .{ .err = "path too long" };
-    if (no_replace) {
-        switch (platform.renameNoReplace(pp, dp)) {
-            .ok => {},
-            .exists => {
-                _ = c.unlink(pp);
-                return .{ .err = "destination exists" };
-            },
-            .cross_device => {
-                _ = c.unlink(pp);
-                return .{ .err = "install destination crossed filesystems" };
-            },
-            .failed => {
-                _ = c.unlink(pp);
-                return .{ .err = "install destination failed" };
-            },
-        }
-    } else if (c.rename(pp, dp) != 0) return .{ .errno = "rename" };
-    if (!fsyncParent(dst)) return .{ .errno = "fsync destination parent" };
-    return .ok;
+    retain = false;
+    var named: c.struct_stat = undefined;
+    if (c.lstat(part, &named) != 0 or !sameFile(&named, &pst) or !safeStage(&named, &source))
+        return .{ .err = "copy stage changed during copy" };
+    if (named.st_size != src_st.st_size) return .{ .err = "copy size mismatch" };
+    if (c.fchmod(dfd, src_st.st_mode & 0o7777) != 0) return .{ .errno = "set copy mode" };
+    const result = installStage(part, dst, no_replace, if (mark) &pst else null);
+    installed = result == .ok;
+    return result;
 }
 
 /// Recursive tree copy. Pass 1 sizes the job (progress totals);
@@ -403,27 +501,10 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
                 else => |r| return r,
             }
         } else if (std.mem.eql(u8, e.kind, "link")) {
-            var zt: [4096]u8 = undefined;
-            var zl: [4096]u8 = undefined;
-            var ztmp: [4096]u8 = undefined;
-            const tgt = pathz.pathZ(&zt, e.target orelse return .{ .err = "symlink target missing" }) catch
-                return .{ .err = "path too long" };
-            const lp = pathz.pathZ(&zl, dpath) catch return .{ .err = "path too long" };
-            var temp_buf: [4096]u8 = undefined;
-            const temp = std.fmt.bufPrint(&temp_buf, "{s}" ++ LINK_PART_SUFFIX ++ "-{d}", .{ dpath, c.getpid() }) catch return .{ .err = "path too long" };
-            const temp_z = pathz.pathZ(&ztmp, temp) catch return .{ .err = "path too long" };
-            _ = c.unlink(temp_z);
-            if (c.symlink(tgt, temp_z) != 0) return .{ .errno = "create symlink" };
-            if (c.rename(temp_z, lp) != 0) {
-                _ = c.unlink(temp_z);
-                return .{ .errno = "replace symlink" };
+            switch (copyLink(opts.journal, e.target orelse return .{ .err = "symlink target missing" }, dpath, false)) {
+                .ok => {},
+                else => |r| return r,
             }
-            const parent = std.fs.path.dirname(dpath) orelse dst_dir;
-            var zd: [4096]u8 = undefined;
-            const dfd = c.open(pathz.pathZ(&zd, parent) catch return .{ .err = "path too long" }, c.O_RDONLY | c.O_DIRECTORY);
-            if (dfd < 0) return .{ .errno = "open symlink parent" };
-            defer _ = c.close(dfd);
-            if (c.fsync(dfd) != 0) return .{ .errno = "fsync symlink parent" };
         } else if (std.mem.eql(u8, e.kind, "file")) {
             progress.setFile(spath);
             if (opts.allow_resume) {
@@ -446,7 +527,7 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
             if (!statOf(spath, &fst, true)) return .{ .errno = "stat source file" };
             // Only regular files are counted: `entries_total` comes
             // from sizeTree, which counts exactly those.
-            switch (copyOneFile(spath, dpath, fst, opts.allow_resume, opts.verify, false, progress)) {
+            switch (copyOneFile(opts.journal, spath, dpath, fst, opts.allow_resume, opts.verify, false, progress)) {
                 .ok => if (!progress.entryDone()) return .{ .err = "file-count overflow" },
                 else => |r| return r,
             }
@@ -535,11 +616,14 @@ test "copyOneFile resumes only on matching prefix hash" {
     // pipe. Emitting into it corrupts the protocol and wedges the
     // run -- the "test runner hangs" this file caused for a while.
     var progress = Progress{ .total = data.len, .quiet = true };
-    switch (copyOneFile(src, dst, st, true, false, false, &progress)) {
+    switch (copyOneFile(.{}, src, dst, st, true, false, false, &progress)) {
         .ok => {},
         else => return error.TestUnexpectedResult,
     }
     try t.expectEqual(@as(u64, 256 * 1024), progress.resumed);
+    try t.expect(statOf(part, &st, false));
+    try t.expectEqual(256 * 1024, st.st_size);
+    try t.expect(statOf(src, &st, true));
     const out_h = hashPrefix(dst, data.len, null).?;
     var expect_h: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(data, &expect_h, .{});
@@ -554,11 +638,309 @@ test "copyOneFile resumes only on matching prefix hash" {
         try t.expect(c.fwrite(&junk, 1, junk.len, f) == junk.len);
     }
     var progress2 = Progress{ .total = data.len, .quiet = true };
-    switch (copyOneFile(src, dst, st, true, false, false, &progress2)) {
+    switch (copyOneFile(.{}, src, dst, st, true, false, false, &progress2)) {
         .ok => {},
         else => return error.TestUnexpectedResult,
     }
     try t.expectEqual(@as(u64, 0), progress2.resumed);
     const out_h2 = hashPrefix(dst, data.len, null).?;
     try t.expectEqualSlices(u8, &expect_h, &out_h2);
+    try t.expect(statOf(part, &st, false));
+    try t.expectEqual(1024, st.st_size);
+}
+
+test "copyOneFile can copy a source named like a legacy stage without consuming it" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-source") orelse return error.SkipZigTest;
+    defer td.remove();
+    var db: [4096]u8 = undefined;
+    var sb: [4096]u8 = undefined;
+    const dst = try std.fmt.bufPrintSentinel(&db, "{s}/file", .{td.path()}, 0);
+    const src = try std.fmt.bufPrintSentinel(&sb, "{s}" ++ PART_SUFFIX, .{dst}, 0);
+    try seedCopyFile(src, "original");
+    var st: c.struct_stat = undefined;
+    try t.expect(statOf(src, &st, false));
+    for ([_]bool{ false, true }) |resume_copy| {
+        var progress = Progress{ .quiet = true };
+        const result = copyOneFile(.{}, src, dst, st, resume_copy, false, false, &progress);
+        try t.expect(result == .ok);
+        try t.expectEqual(hashPrefix(src, 8, null).?, hashPrefix(dst, 8, null).?);
+        try t.expectEqual(0, progress.resumed);
+    }
+}
+
+fn seedCopyFile(path: [:0]const u8, data: []const u8) !void {
+    const f = c.fopen(path, "wb") orelse return error.TestUnexpectedResult;
+    defer _ = c.fclose(f);
+    try std.testing.expectEqual(data.len, c.fwrite(data.ptr, 1, data.len, f));
+}
+
+test "copyOneFile no_replace preserves a destination linked to the stage" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-linked") orelse return error.SkipZigTest;
+    defer td.remove();
+    var db: [4096]u8 = undefined;
+    var sb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const dst = try std.fmt.bufPrintSentinel(&db, "{s}/file", .{td.path()}, 0);
+    const src = try std.fmt.bufPrintSentinel(&sb, "{s}/src", .{td.path()}, 0);
+    const part = try std.fmt.bufPrintSentinel(&pb, "{s}" ++ PART_SUFFIX, .{dst}, 0);
+    try seedCopyFile(src, "prefix plus more");
+    try seedCopyFile(dst, "prefix");
+    var st: c.struct_stat = undefined;
+    try t.expect(statOf(src, &st, false));
+    for ([_]bool{ false, true }) |hard| {
+        try t.expect((if (hard) c.link(dst, part) else c.symlink(dst, part)) == 0);
+        defer _ = c.unlink(part);
+        for ([_]bool{ true, false }) |resume_copy| {
+            var progress = Progress{ .quiet = true };
+            try t.expect(copyOneFile(.{}, src, dst, st, resume_copy, true, true, &progress) != .ok);
+            var after: c.struct_stat = undefined;
+            try t.expect(statOf(dst, &after, false));
+            try t.expectEqual(6, after.st_size);
+        }
+    }
+}
+
+test "copyOneFile refuses a short source before replacing the destination without verify" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-short") orelse return error.SkipZigTest;
+    defer td.remove();
+    var db: [4096]u8 = undefined;
+    var sb: [4096]u8 = undefined;
+    const dst = try std.fmt.bufPrintSentinel(&db, "{s}/file", .{td.path()}, 0);
+    const src = try std.fmt.bufPrintSentinel(&sb, "{s}/src", .{td.path()}, 0);
+    try seedCopyFile(dst, "original");
+    try seedCopyFile(src, "complete");
+    var st: c.struct_stat = undefined;
+    try t.expect(statOf(src, &st, false));
+    try seedCopyFile(src, "short");
+    var progress = Progress{ .quiet = true };
+    try t.expect(copyOneFile(.{}, src, dst, st, false, false, false, &progress) != .ok);
+    try t.expect(hashPrefix(dst, 8, null) != null);
+    try t.expectEqual(0, try countStages(td.path()));
+}
+
+fn countStages(dir: []const u8) !usize {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const listing = try fsserve.listDir(arena.allocator(), dir, 32);
+    var count: usize = 0;
+    for (listing.entries) |e| {
+        if (std.mem.startsWith(u8, e.name, ".sketerm-copy-")) count += 1;
+    }
+    return count;
+}
+
+test "copyOneFile parallel copy and cancellation leave other work and legacy files intact" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-parallel") orelse return error.SkipZigTest;
+    defer td.remove();
+    var paths: [4][256]u8 = undefined;
+    const src = try std.fmt.bufPrintSentinel(&paths[0], "{s}/src", .{td.path()}, 0);
+    const dst = try std.fmt.bufPrintSentinel(&paths[1], "{s}/file", .{td.path()}, 0);
+    const legacy = try std.fmt.bufPrintSentinel(&paths[2], "{s}" ++ PART_SUFFIX, .{dst}, 0);
+    const fifo = try std.fmt.bufPrintSentinel(&paths[3], "{s}/pipe", .{td.path()}, 0);
+    try seedCopyFile(src, "winner");
+    try seedCopyFile(legacy, "personal");
+    var original: c.struct_stat = undefined;
+    try t.expect(statOf(legacy, &original, false));
+    const digest = hashPrefix(legacy, 8, null).?;
+
+    // Hold the first real copy in read(2) until the daemon-style SIGKILL.
+    try t.expect(c.mkfifo(fifo, 0o600) == 0);
+    const hold = c.open(fifo, c.O_RDWR | c.O_NONBLOCK);
+    try t.expect(hold >= 0);
+    defer _ = c.close(hold);
+    try t.expect(writeChunk(hold, "in flight"));
+    var st: c.struct_stat = undefined;
+    try t.expect(statOf(fifo, &st, false));
+    const journal = Journal{ .dir = td.path(), .id = 17 };
+    const pid = c.fork();
+    if (pid == 0) {
+        if (c.setpgid(0, 0) != 0) c._exit(3);
+        _ = c.close(hold);
+        var progress = Progress{ .quiet = true };
+        _ = journal.lock() catch c._exit(2);
+        _ = copyOneFile(journal, fifo, dst, st, true, false, false, &progress);
+        c._exit(1);
+    }
+    try t.expect(pid > 0);
+    var reaped = false;
+    defer if (!reaped) {
+        _ = c.kill(pid, c.SIGKILL);
+        _ = c.waitpid(pid, null, 0);
+    };
+    {
+        for (0..2000) |_| {
+            var buf: [4096]u8 = undefined;
+            if (try journal.recover(false, dst, true, &buf)) |partial| {
+                if (partial.st.st_size == "in flight".len) break;
+            }
+            _ = c.usleep(1000);
+        } else return error.StageTimeout;
+        try t.expectError(error.CopyBusy, journal.lock());
+        const other = Journal{ .dir = td.path(), .id = 18 };
+        try t.expect(!statOf(dst, &st, false));
+        try t.expect(statOf(src, &st, false));
+        var progress = Progress{ .quiet = true };
+        try t.expect(copyOneFile(other, src, dst, st, false, true, true, &progress) == .ok);
+        try t.expectEqual(6, progress.done);
+        try t.expect(copyOneFile(other, src, dst, st, true, true, true, &progress) != .ok);
+        try t.expectEqual(1, try countStages(td.path()));
+    }
+    const daemon = @import("../daemon.zig");
+    const jobs = @import("../daemon_fsjobs.zig");
+    var empty: [0]u8 = .{};
+    var d = daemon.Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
+    defer d.fs_jobs.deinit(t.allocator);
+    var client = daemon.Client{ .allocator = t.allocator, .fd = -1, .id = 1 };
+    defer client.wbuf.deinit(t.allocator);
+    const job = jobs.restoredFsJob(&d, .{ .op = "copy", .id = journal.id, .src = fifo, .dst = dst, .pid = pid }, .copy, .running) orelse return error.OutOfMemory;
+    defer job.deinit(false);
+    job.out_fd = c.dup(hold);
+    try t.expect(job.out_fd >= 0);
+    jobs.fsJobOp(&d, &client, .{ .req = 1, .op = "job_cancel", .job = job.id });
+    try t.expect(job.state == .canceled and job.terminal_pending);
+    jobs.fsJobLine(&d, job, "{\"ev\":\"error\",\"message\":\"queued before cancellation\"}");
+    jobs.fsJobExited(&d, job);
+    reaped = true;
+    try t.expect(job.state == .canceled and !job.terminal_pending);
+    var receipt_buf: [4096]u8 = undefined;
+    try t.expect(try journal.recover(false, dst, true, &receipt_buf) == null);
+    try t.expectEqual(0, try countStages(td.path()));
+    try t.expectEqual(hashPrefix(src, 6, null).?, hashPrefix(dst, 6, null).?);
+    try t.expect(statOf(legacy, &st, false) and sameFile(&original, &st));
+    try t.expectEqual(digest, hashPrefix(legacy, 8, null).?);
+}
+
+test "copy cleanup leaves a replacement at the former stage name intact" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-replaced") orelse return error.SkipZigTest;
+    defer td.remove();
+    var paths: [2][256]u8 = undefined;
+    const journal = Journal{ .dir = td.path(), .id = 42 };
+    const guard = (try journal.lock()).?;
+    defer guard.release();
+    const other = try std.fmt.bufPrintSentinel(&paths[1], "{s}/other", .{td.path()}, 0);
+    const stage = stages.fresh(other, &paths[0]) orelse return error.NoStage;
+    try seedCopyFile(stage, "ours");
+    try seedCopyFile(other, "theirs");
+    var owned: c.struct_stat = undefined;
+    try t.expect(statOf(stage, &owned, false));
+    try journal.record(false, other, stage, &owned, true);
+    try t.expect(c.rename(other, stage) == 0);
+    try t.expect(discardStage(stage, &owned));
+    try journal.cleanup();
+    try t.expect(hashPrefix(stage, 6, null) != null);
+}
+
+test "copyLink preserves existing PID siblings and honors no_replace" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-link") orelse return error.SkipZigTest;
+    defer td.remove();
+    var paths: [2][256]u8 = undefined;
+    const dst = try std.fmt.bufPrintSentinel(&paths[0], "{s}/file", .{td.path()}, 0);
+    const legacy = try std.fmt.bufPrintSentinel(&paths[1], "{s}" ++ fsjob.LINK_PART_SUFFIX ++ "-{d}", .{ dst, c.getpid() }, 0);
+    try seedCopyFile(legacy, "personal");
+    try t.expect(copyLink(.{}, "first", dst, true) == .ok);
+    try t.expect(copyLink(.{}, "second", dst, true) != .ok);
+    var target: [32]u8 = undefined;
+    try t.expectEqual(5, c.readlink(dst, &target, target.len));
+    try t.expectEqualStrings("first", target[0..5]);
+    try t.expect(hashPrefix(legacy, 8, null) != null);
+    try t.expectEqual(0, try countStages(td.path()));
+}
+
+test "copyOneFile resumes interrupted and write-failed regular files only after prefix verification" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-interrupt") orelse return error.SkipZigTest;
+    defer td.remove();
+    var paths: [2][256]u8 = undefined;
+    const src = try std.fmt.bufPrintSentinel(&paths[0], "{s}/src", .{td.path()}, 0);
+    const dst = try std.fmt.bufPrintSentinel(&paths[1], "{s}/dst", .{td.path()}, 0);
+    const journal = Journal{ .dir = td.path(), .id = 41 };
+    const data = try t.allocator.alloc(u8, 512 * 1024);
+    defer t.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 37);
+    try seedCopyFile(src, data);
+    var st: c.struct_stat = undefined;
+    try t.expect(statOf(src, &st, false));
+    // Limit only the child. One run dies mid-write and one receives EFBIG.
+    // The GUI test root does not translate sys/resource.h (see fsserve).
+    const Limit = struct {
+        const Pair = extern struct { cur: u64, max: u64 };
+        extern "c" fn setrlimit(resource: c_int, limit: *const Pair) c_int;
+        fn interrupt(_: c_int) callconv(.c) void {
+            c._exit(73);
+        }
+    };
+    const prefix = 96 * 1024;
+    for ([_]bool{ true, false }) |interrupt| {
+        try seedCopyFile(dst, "original");
+        const pid = c.fork();
+        if (pid == 0) {
+            _ = c.signal(c.SIGXFSZ, if (interrupt) &Limit.interrupt else c.SIG_IGN);
+            if (Limit.setrlimit(1, &.{ .cur = prefix, .max = prefix }) != 0) c._exit(2);
+            _ = journal.lock() catch c._exit(3);
+            var progress = Progress{ .quiet = true };
+            const result = copyOneFile(journal, src, dst, st, true, true, false, &progress);
+            c._exit(if (result == .errno) 74 else 4);
+        }
+        try t.expect(pid > 0);
+        var status: c_int = 0;
+        try t.expectEqual(pid, c.waitpid(pid, &status, 0));
+        try t.expect(c.WIFEXITED(status));
+        try t.expectEqual(@as(c_int, if (interrupt) 73 else 74), c.WEXITSTATUS(status));
+        const guard = (try journal.lock()).?;
+        defer guard.release();
+        var buf: [4096]u8 = undefined;
+        const prior = (try journal.recover(false, dst, true, &buf)) orelse return error.NoPartial;
+        try t.expectEqual(prefix, prior.st.st_size);
+        try t.expectEqual(hashPrefix(src, prefix, null).?, hashPrefix(prior.path, prefix, null).?);
+        try t.expect(hashPrefix(dst, 9, null) == null);
+        // A different enumeration order visits another incomplete entry
+        // first. Completing that copy must leave this receipt recoverable.
+        var other_buf: [256]u8 = undefined;
+        const other = try std.fmt.bufPrintSentinel(&other_buf, "{s}/other", .{td.path()}, 0);
+        var earlier = Progress{ .quiet = true };
+        try t.expect(copyOneFile(journal, src, other, st, true, true, false, &earlier) == .ok);
+        var kept: c.struct_stat = undefined;
+        try t.expect(statOf(prior.path, &kept, false) and sameFile(&kept, &prior.st));
+        if (!interrupt) try seedCopyFile(prior.path, "bad prefix");
+        var progress = Progress{ .quiet = true };
+        try t.expect(copyOneFile(journal, src, dst, st, true, true, false, &progress) == .ok);
+        try t.expectEqual(@as(u64, if (interrupt) prefix else 0), progress.resumed);
+        try t.expectEqual(data.len, progress.done);
+        try t.expectEqual(hashPrefix(src, data.len, null).?, hashPrefix(dst, data.len, null).?);
+        try t.expectEqual(0, try countStages(td.path()));
+    }
+}
+
+test "copyOneFile resumes a stage interrupted after applying read-only source permissions" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-readonly") orelse return error.SkipZigTest;
+    defer td.remove();
+    const journal = Journal{ .dir = td.path(), .id = 43 };
+    const guard = (try journal.lock()).?;
+    defer guard.release();
+    var paths: [3][256]u8 = undefined;
+    const src = try std.fmt.bufPrintSentinel(&paths[0], "{s}/src", .{td.path()}, 0);
+    const dst = try std.fmt.bufPrintSentinel(&paths[1], "{s}/dst", .{td.path()}, 0);
+    const part = stages.fresh(dst, &paths[2]) orelse return error.NoStage;
+    try seedCopyFile(src, "complete");
+    try seedCopyFile(part, "complete");
+    try t.expect(c.chmod(src, 0o444) == 0);
+    var source: c.struct_stat = undefined;
+    var owned: c.struct_stat = undefined;
+    try t.expect(statOf(src, &source, false) and statOf(part, &owned, false));
+    try journal.record(false, dst, part, &owned, false);
+    try t.expect(c.chmod(part, 0o444) == 0);
+    var progress = Progress{ .quiet = true };
+    try t.expect(copyOneFile(journal, src, dst, source, true, true, true, &progress) == .ok);
+    try t.expectEqual(8, progress.resumed);
+    var installed: c.struct_stat = undefined;
+    try t.expect(statOf(dst, &installed, false) and sameFile(&installed, &owned));
+    try t.expectEqual(0o444, installed.st_mode & 0o7777);
+    try t.expectEqual(hashPrefix(src, 8, null).?, hashPrefix(dst, 8, null).?);
 }

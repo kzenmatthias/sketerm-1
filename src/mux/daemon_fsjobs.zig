@@ -9,6 +9,7 @@ const log = @import("log.zig");
 const wire = @import("wire.zig");
 const fsjournal = @import("fsjournal.zig");
 const fsjob = @import("fsjob.zig");
+const CopyJournal = @import("jobs/copy_stage.zig").Journal;
 const selfexec = @import("selfexec.zig");
 const pathZ = @import("../util/pathz.zig").pathZ;
 const dmod = @import("daemon.zig");
@@ -54,7 +55,7 @@ fn queueFsJobStartReply(self: *Daemon, cl: *Client, req: u32, job: *FsJob) void 
         .message = job.message[0..job.message_len],
         .kind = job.err_kind[0..job.err_kind_len],
     });
-    if (job.finished()) {
+    if (job.finished() and !job.terminal_pending) {
         fsJobEmit(self, job, switch (job.state) {
             .done => "done",
             .canceled => "canceled",
@@ -107,6 +108,11 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
         } else null;
         if (matched) |found| {
             var existing = found;
+            if (r.cancel_requested and existing.op == .copy) {
+                cancelCopy(self, existing) catch return fsReplyErr(cl, r.req, "cannot persist copy cancellation");
+                queueFsJobStartReply(self, cl, r.req, existing);
+                return;
+            }
             const same_attempt = std.mem.eql(u8, existing.client_token, r.client_token);
             if (!same_attempt and !existing.finished()) {
                 // A live job for this transfer: the "failure" the client
@@ -180,7 +186,7 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
                     return;
                 }
             }
-            if (existing.terminal_pending) {
+            if (existing.terminal_pending and existing.out_fd < 0) {
                 saveFsJob(self, existing) catch return fsReplyErr(cl, r.req, "cannot persist terminal job state");
                 existing.terminal_pending = false;
             }
@@ -643,10 +649,35 @@ pub fn saveFsJob(self: *Daemon, job: *FsJob) !void {
         .transfer_token = job.transfer_token,
         .acknowledged = job.acknowledged,
     });
+    // The helper cannot run defers after SIGKILL. Defer the terminal
+    // event until EOF and retry a busy detached helper through terminal_pending.
+    if (job.op == .copy and job.state == .canceled and job.out_fd < 0) {
+        const journal = CopyJournal{ .dir = self.fs_job_dir, .id = job.id };
+        const guard = try journal.lock();
+        defer if (guard) |held| held.release();
+        try journal.cleanup();
+    }
+}
+
+fn cancelCopy(self: *Daemon, job: *FsJob) !void {
+    if (job.state == .done or (job.state == .canceled and !job.terminal_pending)) return;
+    if (job.state == .canceled and job.out_fd >= 0) return error.CleanupPending;
+    // A failed job's recorded PID may already belong to another process.
+    if (!job.finished() and job.pid > 0) _ = c.kill(-job.pid, c.SIGKILL);
+    job.state = .canceled;
+    job.terminal_pending = true;
+    try saveFsJob(self, job);
+    job.terminal_pending = job.out_fd >= 0;
 }
 
 pub fn deleteFsJobJournal(self: *Daemon, id: u64) void {
     const guard = fsjournal.lockControl(self.fs_job_dir, id) catch return;
+    const journal = CopyJournal{ .dir = self.fs_job_dir, .id = id };
+    journal.cleanup() catch |err| {
+        guard.release();
+        log.warn("fs job {d}: retaining journal after stage cleanup failure ({s})", .{ id, @errorName(err) });
+        return;
+    };
     var path_buf: [4096:0]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/{d}.json", .{ self.fs_job_dir, id }, 0) catch {
         guard.release();
@@ -883,7 +914,10 @@ pub fn restoreFsJobs(self: *Daemon) void {
             .running;
         if (state == .done or state == .canceled) {
             _ = fsjournal.clearCancel(self.fs_job_dir, rec.id);
-            _ = restoredFsJob(self, rec, op, state);
+            const restored = restoredFsJob(self, rec, op, state) orelse continue;
+            if (op == .copy and state == .canceled) saveFsJob(self, restored) catch {
+                restored.terminal_pending = true;
+            };
             continue;
         }
         const safety_recovery = needsSafetyRecovery(self.fs_job_dir, rec);
@@ -1179,7 +1213,11 @@ pub fn fsJobOp(self: *Daemon, cl: *Client, r: FsOpReq) void {
         };
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "job_cancel")) {
-        if (!job.finished()) {
+        if (job.op == .copy) {
+            const already_settled = job.state == .canceled and !job.terminal_pending;
+            cancelCopy(self, job) catch return fsReplyErr(cl, r.req, "cannot persist copy cancellation");
+            if (!already_settled and job.state == .canceled and !job.terminal_pending) fsJobEmit(self, job, "canceled");
+        } else if (!job.finished()) {
             const durable_cancel = cancelNeedsDurableFence(job.op, job.delete_src, job.no_replace);
             if (durable_cancel) {
                 // A previously paused helper may have stopped while
@@ -1464,6 +1502,12 @@ pub fn fsJobLine(self: *Daemon, job: *FsJob, line: []const u8) void {
     }) catch return;
     defer parsed.deinit();
     const e = parsed.value;
+    // A buffered error must not turn a canceled copy into a resumable
+    // failure. A completion already in the pipe still wins the race.
+    if (job.op == .copy and job.state == .canceled) {
+        if (!std.mem.eql(u8, e.ev, "done")) return;
+        job.terminal_pending = false;
+    }
     if (std.mem.eql(u8, e.ev, "usage")) {
         if (job.owner) |owner| {
             if (!owner.dead) owner.queueJson(.fs_job, .{
@@ -1871,4 +1915,36 @@ test "cancel-marked failed no-replace copy still requires recovery" {
         .state = "failed",
         .no_replace = true,
     }));
+}
+
+test "copy cancellation retries journal and cleanup failures before acknowledging success" {
+    const t = std.testing;
+    const td = @import("../util/pathz.zig").TempDir.make("copy-cancel") orelse return error.SkipZigTest;
+    defer td.remove();
+    var empty: [0]u8 = .{};
+    var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
+    defer d.fs_jobs.deinit(t.allocator);
+    var cl = Client{ .allocator = t.allocator, .fd = -1, .id = 1 };
+    defer cl.wbuf.deinit(t.allocator);
+    const job = restoredFsJob(&d, .{ .op = "copy", .id = 12 }, .copy, .failed) orelse return error.OutOfMemory;
+    defer job.deinit(false);
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/12.json", .{td.path()}, 0);
+    try t.expect(c.mkdir(path, 0o700) == 0);
+    const request = FsOpReq{ .op = "job_cancel", .job = job.id, .req = 1 };
+    for (0..5) |attempt| {
+        // First the journal cannot be published, then the cleanup lock is busy.
+        if (attempt == 2) try t.expect(c.rmdir(path) == 0);
+        const guard = if (attempt == 2 or attempt == 3) try fsjournal.lockControl(td.path(), job.id) else null;
+        defer if (guard) |held| held.release();
+        cl.wbuf.clearRetainingCapacity();
+        fsJobOp(&d, &cl, request);
+        const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+        const expected: []const u8 = if (attempt == 4) "\"ok\":true" else "\"ok\":false";
+        try t.expect(std.mem.indexOf(u8, reply.frame.payload, expected) != null);
+        try t.expectEqual(attempt != 4, job.terminal_pending);
+    }
+    const saved = try fsjournal.load(t.allocator, path);
+    defer saved.deinit();
+    try t.expectEqualStrings("canceled", saved.value.state);
 }
