@@ -211,11 +211,7 @@ pub fn csiPublic(self: *Screen, params: Event.Csi) void {
             self.pending_wrap = false;
         },
         'H', 'f' => cursorPos(self, params.paramOrDefault(0, 1), params.paramOrDefault(1, 1)),
-        'd' => {
-            const r = params.paramOrDefault(0, 1);
-            self.row = if (r == 0) 0 else @min(@as(u16, @intCast(@min(r, 0xFFFF))) - 1, self.rows - 1);
-            self.pending_wrap = false;
-        },
+        'd' => cursorPos(self, params.paramOrDefault(0, 1), self.col + 1),
         's' => saveCursor(
             self,
         ),
@@ -385,7 +381,8 @@ pub fn dsr(self: *Screen, params: Event.Csi) void {
         5 => respond(self, "\x1b[0n"), // OK
         6 => {
             var resp_buf: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&resp_buf, "\x1b[{d};{d}R", .{ self.row + 1, self.col + 1 }) catch return;
+            const row = if (self.origin_mode) self.row -| self.scroll_top else self.row;
+            const s = std.fmt.bufPrint(&resp_buf, "\x1b[{d};{d}R", .{ row + 1, self.col + 1 }) catch return;
             respond(self, s);
         },
         else => {},
@@ -644,8 +641,8 @@ pub fn fullReset(self: *Screen) void {
     self.overstrike = false;
     // RIS clears the pen and every border, scrollback and the other
     // buffer included; a pen parked in DECSC must not come back either.
-    self.saved_style = 0;
-    self.saved_overstrike = false;
+    self.saved = .{};
+    self.alt_saved = null;
     dropAllBorders(self);
     self.scroll_top = 0;
     self.scroll_bot = if (self.rows > 0) self.rows - 1 else 0;
@@ -656,6 +653,7 @@ pub fn fullReset(self: *Screen) void {
     self.charset_g0 = .ascii;
     self.charset_g1 = .ascii;
     self.active_charset = .g0;
+    self.current_link_id = 0;
     self.app_cursor_keys = false;
     self.app_keypad = false;
     self.mouse_mode = 0;
@@ -671,6 +669,8 @@ pub fn fullReset(self: *Screen) void {
     self.kitty_kbd_other_flags = 0;
     self.kitty_kbd_other_depth = 0;
     self.last_print_cp = 0;
+    self.ph_pending = null;
+    self.ph_last = null;
     self.bell_at_us = 0;
     // OSC 8 link table — drop every URI string. Cells holding
     // link references were just zeroed by `l.clear()` above, so
@@ -737,8 +737,7 @@ pub fn cursorPos(self: *Screen, r: u32, c: u32) void {
     const c_idx: u16 = if (c == 0) 0 else @intCast(@min(c - 1, @as(u32, self.cols - 1)));
     // Origin-mode constrains within scroll region.
     if (self.origin_mode) {
-        self.row = self.scroll_top + r_idx;
-        if (self.row > self.scroll_bot) self.row = self.scroll_bot;
+        self.row = self.scroll_top + @min(r_idx, self.scroll_bot - self.scroll_top);
     } else {
         self.row = r_idx;
     }
@@ -747,30 +746,37 @@ pub fn cursorPos(self: *Screen, r: u32, c: u32) void {
 }
 
 pub fn saveCursor(self: *Screen) void {
-    self.saved_row = self.row;
-    self.saved_col = self.col;
-    self.saved_style = self.cur_style;
-    self.saved_origin = self.origin_mode;
-    self.saved_autowrap = self.autowrap;
-    self.saved_charset_g0 = self.charset_g0;
-    self.saved_charset_g1 = self.charset_g1;
-    self.saved_active_charset = self.active_charset;
-    self.saved_link_id = self.current_link_id;
-    self.saved_overstrike = self.overstrike;
+    const saved = Screen.SavedCursor{
+        .explicit = true,
+        .row = self.row,
+        .col = self.col,
+        .pending_wrap = self.pending_wrap,
+        .style = self.cur_style,
+        .origin = self.origin_mode,
+        .autowrap = self.autowrap,
+        .charset_g0 = self.charset_g0,
+        .charset_g1 = self.charset_g1,
+        .active_charset = self.active_charset,
+        .link_id = self.current_link_id,
+        .overstrike = self.overstrike,
+    };
+    if (self.use_alt) self.alt_saved = saved else self.saved = saved;
 }
 
 pub fn restoreCursor(self: *Screen) void {
-    self.row = @min(self.saved_row, if (self.rows > 0) self.rows - 1 else 0);
-    self.col = @min(self.saved_col, if (self.cols > 0) self.cols - 1 else 0);
-    self.cur_style = self.saved_style;
-    self.origin_mode = self.saved_origin;
-    self.autowrap = self.saved_autowrap;
-    self.charset_g0 = self.saved_charset_g0;
-    self.charset_g1 = self.saved_charset_g1;
-    self.active_charset = self.saved_active_charset;
-    self.current_link_id = self.saved_link_id;
-    self.overstrike = self.saved_overstrike;
-    self.pending_wrap = false;
+    const saved = if (self.use_alt) self.alt_saved orelse self.saved else self.saved;
+    self.row = @min(saved.row, self.rows -| 1);
+    self.col = @min(saved.col, self.cols -| 1);
+    self.cur_style = saved.style;
+    self.origin_mode = saved.origin;
+    if (self.origin_mode) self.row = @min(@max(self.row, self.scroll_top), self.scroll_bot);
+    self.autowrap = saved.autowrap;
+    self.charset_g0 = saved.charset_g0;
+    self.charset_g1 = saved.charset_g1;
+    self.active_charset = saved.active_charset;
+    self.current_link_id = saved.link_id;
+    self.overstrike = saved.overstrike;
+    self.pending_wrap = saved.pending_wrap;
 }
 
 pub fn reverseLineFeed(self: *Screen) void {
@@ -815,19 +821,8 @@ pub fn eraseDisplay(self: *Screen, mode: u32) void {
             for (lines) |*l| l.clearStyled(fill);
             self.viewport_epoch +%= 1;
         },
-        3 => {
-            // Mode 3 (xterm extension): clear screen + scrollback.
-            self.clearAllClusters();
-            for (lines) |*l| l.clear();
-            for (self.scrollback.items) |*l| l.deinit(self.allocator);
-            self.scrollback.clearRetainingCapacity();
-            // Reset ring head — without this, post-clear pushes
-            // wrap from a stale offset and eviction order goes
-            // wrong once the ring fills again.
-            self.scrollback_head = 0;
-            self.view_offset = 0;
-            self.viewport_epoch +%= 1;
-        },
+        // xterm ED 3 erases saved lines only, unlike ED 2.
+        3 => self.clearScrollbackOnly(),
         else => {},
     }
 }
@@ -911,10 +906,6 @@ pub fn scrollUp(self: *Screen, n: u32) void {
         }
     }
 
-    // No ownership changes or side-table invalidation happen until every
-    // allocation needed by the complete scroll has succeeded.
-    self.clearAllClusters();
-
     if (push_to_sb) {
         k = 0;
         while (k < move) : (k += 1) {
@@ -959,12 +950,12 @@ pub fn scrollUp(self: *Screen, n: u32) void {
             lines[i].scaling = .single;
         }
     }
+    self.shiftClusterRows(self.scroll_top, self.scroll_bot, -@as(i32, move), lines);
     var i: u16 = self.scroll_top;
     while (i <= self.scroll_bot) : (i += 1) lines[i].dirty = true;
 }
 
 pub fn scrollDown(self: *Screen, n: u32) void {
-    self.clearAllClusters();
     // See scrollUp: a one-row region still scrolls (`insertLines` on the
     // bottom margin row is exactly that case).
     if (self.rows == 0 or self.scroll_top > self.scroll_bot) return;
@@ -1015,6 +1006,7 @@ pub fn scrollDown(self: *Screen, n: u32) void {
             lines[i].scaling = .single;
         }
     }
+    self.shiftClusterRows(self.scroll_top, self.scroll_bot, move, lines);
     var i: u16 = self.scroll_top;
     while (i <= self.scroll_bot) : (i += 1) lines[i].dirty = true;
 }
@@ -1027,12 +1019,13 @@ pub fn insertChars(self: *Screen, n: u32) void {
     const max_n: u32 = @intCast(cells.len - col);
     const move: u16 = @intCast(@min(n, max_n));
     if (move == 0) return;
-    // Shifted cells change column; clusters are keyed by (row, col)
-    // and would point at the wrong cells afterwards.
-    if (self.clusters.count() > 0) self.clearClustersRange(self.row, col, self.cols);
-    self.shiftPlaceholderTiles(ln.id, col, move);
-    // A wide pair straddling the insertion point gets torn apart.
-    self.splitWidePair(ln, col);
+    // Split only across a boundary. A pair starting at the cursor
+    // moves intact; a pair straddling the right cutoff cannot move.
+    const cont = @import("cell.zig").FLAG_WIDE_CONT;
+    if (cells[col].flags & cont != 0) self.splitWidePair(ln, col);
+    const cutoff = self.cols - move;
+    if (cells[cutoff].flags & cont != 0) self.splitWidePair(ln, cutoff);
+    self.shiftCellMetadata(ln.id, col, move);
     // Shift cells right from col by `move`. Last cells fall off.
     var i: usize = cells.len;
     while (i > col + move) : (i -= 1) {
@@ -1053,14 +1046,11 @@ pub fn deleteChars(self: *Screen, n: u32) void {
     const max_n: u32 = @intCast(cells.len - col);
     const move: u16 = @intCast(@min(n, max_n));
     if (move == 0) return;
-    // Shifted cells change column; clusters are keyed by (row, col)
-    // and would point at the wrong cells afterwards.
-    if (self.clusters.count() > 0) self.clearClustersRange(self.row, col, self.cols);
-    self.shiftPlaceholderTiles(ln.id, col, -@as(i32, move));
     // Wide pairs straddling either edge of the deleted range get
     // torn apart — blank both halves before shifting.
     self.splitWidePair(ln, col);
     self.splitWidePair(ln, col + move - 1);
+    self.shiftCellMetadata(ln.id, col, -@as(i32, move));
     // Shift cells left from col+move into col. Last cells become blank.
     var i: usize = col;
     while (i + move < cells.len) : (i += 1) {
@@ -1269,6 +1259,8 @@ pub fn toggleAltScreen(self: *Screen, on: bool) void {
     // Same for the last-print cell used for cluster attachment.
     self.clearAllClusters();
     self.last_print_cp = 0;
+    self.ph_pending = null;
+    self.ph_last = null;
     if (fresh) |alt| self.alt = alt;
     if (on) {
         self.use_alt = true;
@@ -1546,7 +1538,7 @@ pub fn reclaimStyles(self: *Screen) bool {
 }
 
 /// Garbage-collect the interned style pool. Walks every live cell
-/// (active + alt + scrollback) plus `cur_style` / `saved_style`,
+/// (active + alt + scrollback) plus the live and both saved pens,
 /// keeps only the referenced entries (entry 0 / default always
 /// survives at slot 0), rewrites every `style_ref` to the
 /// compacted indices, then frees the border sets and layer lists no
@@ -1573,7 +1565,8 @@ pub fn compactStylePool(self: *Screen) void {
     }.f;
 
     markRef(used, self.cur_style);
-    markRef(used, self.saved_style);
+    markRef(used, self.saved.style);
+    if (self.alt_saved) |saved| markRef(used, saved.style);
     for (self.active) |ln| {
         for (ln.cells) |cell| markRef(used, cell.style_ref);
     }
@@ -1627,7 +1620,8 @@ fn remapStyleRefs(self: *Screen, remap: []const u16) void {
     }.f;
 
     self.cur_style = remapRef(remap, self.cur_style);
-    self.saved_style = remapRef(remap, self.saved_style);
+    self.saved.style = remapRef(remap, self.saved.style);
+    if (self.alt_saved) |*saved| saved.style = remapRef(remap, saved.style);
     for (self.active) |ln| {
         for (ln.cells) |*cell| cell.style_ref = remapRef(remap, cell.style_ref);
     }

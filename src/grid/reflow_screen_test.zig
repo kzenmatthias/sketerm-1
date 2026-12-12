@@ -231,6 +231,159 @@ test "reflow: cursor follows its logical position on narrow" {
     try h.expectCursor(1, 3);
 }
 
+test "resize: the next print stays after a full line through height and width changes" {
+    var h = try Harness.init(std.testing.allocator, 4, 3);
+    defer h.deinit();
+    h.arm();
+    h.feed("abcd");
+    try h.screen.resize(4, 4);
+    h.feed("e");
+    try h.expectLine(0, "abcd");
+    try h.expectLine(1, "e");
+    try h.screen.resize(5, 4);
+    h.feed("f");
+    try h.expectLine(0, "abcde");
+    try h.expectLine(1, "f");
+    try h.screen.resize(3, 4);
+    try h.screen.resize(8, 4);
+    h.feed("g");
+    try h.expectLine(0, "abcdefg");
+}
+
+test "resize: pending wrap stays after the last printed cell before a soft-wrapped suffix" {
+    var h = try Harness.init(std.testing.allocator, 4, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("abcdef\x1b[1;4HD");
+    try std.testing.expect(h.screen.pending_wrap);
+    try h.screen.resize(2, 4);
+    h.feed("\rX");
+    try h.expectLine(0, "ab");
+    try h.expectLine(1, "XD");
+    try h.expectLine(2, "ef");
+}
+
+test "resize: pending wrap follows a wide glyph even when collapsed to one column" {
+    var h = try Harness.init(std.testing.allocator, 4, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("abcdef\x1b[1;3H\u{754c}");
+    try h.screen.resize(2, 4);
+    try h.expectCursor(1, 1);
+    try std.testing.expect(h.screen.pending_wrap);
+    try h.screen.resize(1, 6);
+    try h.expectCursor(2, 0);
+    try std.testing.expect(h.screen.pending_wrap);
+    h.feed("!");
+    try h.expectLine(2, "\u{754c}");
+    try h.expectLine(3, "!");
+    try h.expectLine(4, "f");
+}
+
+test "resize: widening exposes space before a wide soft-wrapped suffix" {
+    var h = try Harness.init(std.testing.allocator, 4, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("abcd\u{754c}\x1b[1;4HD");
+    try h.screen.resize(5, 4);
+    try h.expectCursor(0, 4);
+    try std.testing.expect(!h.screen.pending_wrap);
+    h.feed("X");
+    try h.expectLine(0, "abcDX");
+    try h.expectLine(1, "\u{754c}");
+    try h.expectWidePairsWellFormed();
+}
+
+test "resize: widening a full alternate screen row exposes its insertion point" {
+    var h = try Harness.init(std.testing.allocator, 4, 3);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b[?1049hab\u{754c}");
+    try h.screen.resize(7, 3);
+    h.feed("!");
+    try h.expectLine(0, "ab\u{754c}!");
+    try h.expectWidePairsWellFormed();
+}
+
+test "resize: widening a full line ending in a wide character preserves its trailing half" {
+    var h = try Harness.init(std.testing.allocator, 4, 3);
+    defer h.deinit();
+    h.arm();
+    h.feed("ab\u{754c}");
+    try h.screen.resize(7, 3);
+    h.feed("!");
+    try h.expectLine(0, "ab\u{754c}!");
+    try h.expectWidePairsWellFormed();
+}
+
+test "resize: a cursor on a blank line after output never overwrites that output" {
+    var h = try Harness.init(std.testing.allocator, 6, 5);
+    defer h.deinit();
+    h.arm();
+    h.feed("hello\r\n\r\n  \r\x1b[3G");
+    try h.screen.resize(4, 5);
+    try h.expectCursor(3, 2);
+    h.feed("ok\r\n");
+    try h.screen.resize(10, 5);
+    h.feed("next");
+    try h.expectLine(0, "hello");
+    try h.expectLine(1, "");
+    try h.expectLine(2, "  ok");
+    try h.expectLine(3, "next");
+}
+
+test "1049 restores the main insertion point after widening and dropping rows" {
+    var h = try Harness.init(std.testing.allocator, 4, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b[3;1Hab\u{754c}\x1b[?1049hfoo");
+    try h.screen.resize(7, 3);
+    h.feed("\x1b[?1049l!");
+    try h.expectLine(1, "ab\u{754c}!");
+    try h.expectWidePairsWellFormed();
+}
+
+test "DECRC follows a saved insertion point through main reflow" {
+    var h = try Harness.init(std.testing.allocator, 8, 5);
+    defer h.deinit();
+    h.arm();
+    h.feed("abcdef\x1b7\r\nnext");
+    try h.screen.resize(3, 5);
+    h.feed("\x1b8!");
+    try h.expectLine(0, "abc");
+    try h.expectLine(1, "def");
+    try h.expectLine(2, "!ex");
+    try h.expectLine(3, "t");
+}
+
+test "DECRC follows a save through the viewport origin, but an unsaved cursor stays home" {
+    for ([_]bool{ true, false }) |save| {
+        var h = try Harness.init(std.testing.allocator, 8, 2);
+        defer h.deinit();
+        h.arm();
+        h.feed("abcdefghi\x1b[1;5H");
+        if (save) h.feed("\x1b7");
+        try h.screen.resize(4, 2);
+        try h.expectLine(0, "efgh");
+        try h.screen.resize(8, 2);
+        h.feed("\x1b8X");
+        try h.expectLine(0, if (save) "abcdXfgh" else "Xbcdefgh");
+        try h.expectLine(1, "i");
+    }
+}
+
+test "a saved cursor in trailing padding cannot push live text into history" {
+    var h = try Harness.init(std.testing.allocator, 8, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b[4;2H\x1b7\x1b[Habcdef");
+    try h.screen.resize(3, 4);
+    try h.expectLine(0, "abc");
+    try h.expectLine(1, "def");
+    h.feed("\x1b8");
+    try h.expectCursor(3, 1);
+}
+
 test "reflow: rows-only resize doesn't reflow content" {
     var h = try Harness.init(std.testing.allocator, 5, 4);
     defer h.deinit();

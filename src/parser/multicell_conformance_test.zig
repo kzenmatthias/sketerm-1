@@ -146,6 +146,9 @@ test "a wide glyph never leaves a wide-left without its continuation" {
     one.arm();
     one.feed("\xe4\xb8\xad\xe4\xb8\xad"); // 中中
     try one.expectWidePairsWellFormed();
+    try one.expectLine(0, "\u{4e2d}");
+    try one.expectLine(1, "\u{4e2d}");
+    try one.expectCursor(1, 0);
     try std.testing.expect(one.screen.cellAt(0, 0).flags & cell_mod.FLAG_WIDE_LEFT == 0);
 
     // Two columns: the pair fits, so it IS flagged, and wrapping,
@@ -157,4 +160,83 @@ test "a wide glyph never leaves a wide-left without its continuation" {
     try two.expectWidePairsWellFormed();
     try std.testing.expect(two.screen.cellAt(0, 0).flags & cell_mod.FLAG_WIDE_LEFT != 0);
     try std.testing.expect(two.screen.cellAt(0, 1).flags & cell_mod.FLAG_WIDE_CONT != 0);
+}
+
+test "ICH and insert mode move complete wide glyphs and discard only clipped halves" {
+    for ([_][]const u8{ "\x1b[@", "\x1b[4h " }) |insert| {
+        var h = try Harness.init(std.testing.allocator, 6, 2);
+        defer h.deinit();
+        h.arm();
+        h.feed("\u{754c}ab\u{754c}\r");
+        h.feed(insert);
+        try h.expectWidePairsWellFormed();
+        try h.expectLine(0, " \u{754c}ab");
+        h.feed("\x1b[3G");
+        h.feed(insert);
+        try h.expectWidePairsWellFormed();
+        try h.expectLine(0, "    ab");
+    }
+}
+
+test "an alternate screen resize cannot leave a clipped wide glyph" {
+    var h = try Harness.init(std.testing.allocator, 4, 2);
+    defer h.deinit();
+    h.arm();
+    h.feed("ab\u{754c}\x1b[?1049h\x1b[Hxy\u{754c}");
+    try h.screen.resize(3, 2);
+    try h.expectWidePairsWellFormed();
+    try h.expectLine(0, "xy");
+    h.feed("\x1b[?1049l");
+    try h.expectWidePairsWellFormed();
+    try h.expectLine(0, "ab");
+}
+
+test "inserting and deleting columns keeps combining marks with their bases" {
+    var h = try Harness.init(std.testing.allocator, 8, 2);
+    defer h.deinit();
+    h.arm();
+    h.feed("ae\u{301}o\u{302}\r\x1b[@\x1b[4hX\x1b[4l");
+    h.select(0, 0, 0, 5);
+    try h.expectSelection("X ae\u{301}o\u{302}");
+    h.feed("\x1b[3P");
+    h.select(0, 0, 0, 2);
+    try h.expectSelection("Xo\u{302}");
+}
+
+test "double-clicking either cell of a wide character selects the whole word" {
+    var h = try Harness.init(std.testing.allocator, 12, 2);
+    defer h.deinit();
+    h.arm();
+    h.feed(" a\u{4e2d}\u{6587}b !");
+    for (2..6) |col| {
+        h.screen.selectWordAt(0, @intCast(col));
+        try h.expectSelection("a\u{4e2d}\u{6587}b");
+    }
+}
+
+test "scrolling a region and resizing keep marks on surviving cells" {
+    var h = try Harness.init(std.testing.allocator, 6, 5);
+    defer h.deinit();
+    h.arm();
+    h.feed("a\u{301}\r\nb\u{302}\r\nc\u{303}\r\nd\u{304}\r\ne\u{305}");
+    h.feed("\x1b[2;4r\x1b[S\x1b[T");
+    try std.testing.expectEqual(@as(usize, 4), h.screen.clusters.count());
+    h.select(0, 0, 4, 1);
+    try h.expectSelection("a\u{301}\n\nc\u{303}\nd\u{304}\ne\u{305}");
+    try h.screen.resize(6, 3);
+    h.select(0, 0, 2, 1);
+    try h.expectSelection("c\u{303}\nd\u{304}\ne\u{305}");
+}
+
+test "a combining mark arriving after a resize follows the last printed base" {
+    var h = try Harness.init(std.testing.allocator, 6, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("abcde");
+    try h.screen.resize(4, 4);
+    h.feed("\u{301}\r\x1b[@\u{302}");
+    try h.expectLine(1, " e");
+    try std.testing.expectEqualSlices(u32, &.{ 0x301, 0x302 }, h.screen.clusterAt(1, 1));
+    h.feed("\x1b[S\u{303}");
+    try std.testing.expectEqualSlices(u32, &.{ 0x301, 0x302, 0x303 }, h.screen.clusterAt(0, 1));
 }

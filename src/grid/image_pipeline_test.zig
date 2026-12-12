@@ -602,6 +602,37 @@ test "kitty unicode placeholder auto-increments the column" {
     try std.testing.expectEqual(@as(u16, 0), runs.items[0].img_col);
 }
 
+test "pending placeholder and its auto-increment source follow reflow together" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, 10, 3);
+    defer h.deinit();
+    var seq = std.ArrayList(u8).empty;
+    defer seq.deinit(a);
+    try seq.appendSlice(a, "abcdef\x1b[38;5;6m");
+    try appendPlaceholder(&seq, a, 1, 0);
+    try appendCp(&seq, a, kitty_ph.PLACEHOLDER);
+    h.feed(seq.items);
+    try h.screen.resize(5, 3);
+    seq.clearRetainingCapacity();
+    try appendCp(&seq, a, @intCast(kitty_ph.diacritics[1]));
+    try seq.append(a, '\r');
+    h.feed(seq.items);
+    const ln = &h.screen.active[1];
+    try std.testing.expectEqual(@as(u16, 0), h.screen.placeholderTileAt(ln, 1).?.img_col);
+    const tile = h.screen.placeholderTileAt(ln, 2).?;
+    try std.testing.expectEqual(@as(u16, 1), tile.img_col);
+    try std.testing.expectEqual(@as(u16, 1), tile.img_row);
+    try std.testing.expectEqualSlices(u32, &.{kitty_ph.diacritics[1]}, h.screen.clusterAt(1, 2));
+
+    // Replacing the left neighbor with text breaks auto-increment.
+    seq.clearRetainingCapacity();
+    try seq.appendSlice(a, "\x1b[3GX");
+    try appendCp(&seq, a, kitty_ph.PLACEHOLDER);
+    try seq.append(a, '\r');
+    h.feed(seq.items);
+    try std.testing.expectEqual(@as(u16, 0), h.screen.placeholderTileAt(ln, 3).?.img_col);
+}
+
 // The order opencode's TUI uses: the frame's cells (with placeholders)
 // are written BEFORE the upload and the U=1 placement. The tile must
 // resolve once the image arrives, without the cells being printed again

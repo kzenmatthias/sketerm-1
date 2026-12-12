@@ -710,3 +710,63 @@ test "a scroll offset left over on the alt screen does not shift the dump or ima
     try std.testing.expect(std.mem.startsWith(u8, text, "z"));
     try std.testing.expect(std.mem.indexOfScalar(u8, text, 'a') == null);
 }
+
+test "DECRC distinguishes a pending wrap from positioning on the last column" {
+    var h = try Harness.init(std.testing.allocator, 4, 3);
+    defer h.deinit();
+    h.arm();
+    h.feed("abcd\x1b7\x1b[H\x1b8!");
+    try h.expectLine(0, "abcd");
+    try h.expectLine(1, "!");
+    h.feed("\x1b[1;4H\x1b7\x1b[H\x1b8X");
+    try h.expectLine(0, "abcX");
+}
+
+test "DECRC restoring origin mode respects changed scrolling margins" {
+    var h = try Harness.init(std.testing.allocator, 8, 6);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b[?6h\x1b[6;2H\x1b7\x1b[?6l\x1b[2;4r\x1b8");
+    try h.expectCursor(3, 1);
+    h.feed("\x1b[H\x1b7\x1b[4;6r\x1b8");
+    try h.expectCursor(3, 0);
+}
+
+test "RIS retires saved cursor, charset and link state" {
+    var h = try Harness.init(std.testing.allocator, 8, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b[3;4H\x1b(0\x1b]8;;https://example.org\x1b\\\x1b7\x1bc\x1b8q");
+    try h.expectLine(0, "q");
+    try std.testing.expectEqual(@as(u8, 0), h.screen.current_link_id);
+}
+
+test "DECSC and 1048 on the alternate buffer leave the 1049 return position intact" {
+    for ([_][]const u8{ "\x1b7", "\x1b[?1048h", "\x1b[s" }) |save| {
+        var h = try Harness.init(std.testing.allocator, 8, 4);
+        defer h.deinit();
+        h.arm();
+        h.feed("main\x1b[?1049h\x1b[3;2H");
+        h.feed(save);
+        h.feed("\x1b[H\x1b8");
+        try h.expectCursor(2, 1);
+        h.feed("\x1b[?1049l!");
+        try h.expectLine(0, "main!");
+    }
+}
+
+test "saved cursors resize with their own buffers and RIS clears both" {
+    var h = try Harness.init(std.testing.allocator, 4, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b[2;1Hmain\x1b[?1049h\x1b[4;1Haway\x1b7\x1b[H");
+    try h.screen.resize(6, 3);
+    h.feed("\x1b[?1048l!");
+    try h.expectLine(2, "away!");
+    h.feed("\x1b[?1049l!");
+    try h.expectLine(0, "main!");
+    h.feed("\x1b[?47h\x1bc\x1b8");
+    try h.expectCursor(0, 0);
+    h.feed("\x1b[?47l\x1b8");
+    try h.expectCursor(0, 0);
+}

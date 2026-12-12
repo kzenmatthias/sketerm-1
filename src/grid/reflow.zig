@@ -141,6 +141,11 @@ pub fn build(
 /// pushes real content into scrollback as the empty logicals consume
 /// active rows.
 pub fn trim(logicals: *std.ArrayList(Logical), allocator: std.mem.Allocator, pool: *const Pool) void {
+    trimKeeping(logicals, allocator, pool, 0);
+}
+
+/// A blank line under the cursor is part of the terminal, even at the end of the buffer.
+pub fn trimKeeping(logicals: *std.ArrayList(Logical), allocator: std.mem.Allocator, pool: *const Pool, min_lines: usize) void {
     for (logicals.items) |*ll| {
         repairMalformedWideCells(ll.cells.items);
         var hi = ll.cells.items.len;
@@ -151,7 +156,7 @@ pub fn trim(logicals: *std.ArrayList(Logical), allocator: std.mem.Allocator, poo
         ll.cells.shrinkRetainingCapacity(hi);
     }
     // Drop trailing empty logical lines.
-    while (logicals.items.len > 0 and
+    while (logicals.items.len > min_lines and
         logicals.items[logicals.items.len - 1].cells.items.len == 0)
     {
         var ll = logicals.pop().?;
@@ -231,12 +236,14 @@ pub fn rechunk(
     return try rows.toOwnedSlice(allocator);
 }
 
+const LogicalPosition = struct { idx: usize, col: u32 };
+
 /// Compute the (logical_index, col_within_logical) of a position
 /// (row, col) in the original buffer.
 /// `row` indexes scrollback + active together, so it is `usize`: a large
 /// `scrollback` setting puts it past 65535 and a `u16` counter would wrap
 /// into an infinite loop.
-pub fn positionInLogicals(rows: []const Line, row: usize, col: u16, pool: *const Pool) struct { idx: usize, col: u32 } {
+pub fn positionInLogicals(rows: []const Line, row: usize, col: u16, pool: *const Pool) LogicalPosition {
     var idx: usize = 0;
     var col_in: u32 = 0;
     var r: usize = 0;
@@ -255,7 +262,22 @@ pub fn positionInLogicals(rows: []const Line, row: usize, col: u16, pool: *const
     return .{ .idx = idx, .col = col_in };
 }
 
-pub const Position = struct { row: usize, col: u16 };
+pub const Position = struct {
+    row: usize,
+    col: u16,
+    /// An insertion point just beyond the right margin shares the last cell's coordinates.
+    pending_wrap: bool = false,
+};
+
+/// A pending cursor follows the trailing edge of the mapped margin cell.
+pub fn cursorAfterRechunk(logicals: []const Logical, rows: []const Line, source: LogicalPosition, pending: bool, width: u16) Position {
+    var pos = positionAfterRechunk(logicals, rows, source.idx, source.col, width);
+    if (pending) {
+        pos.pending_wrap = pos.col + 1 >= width;
+        if (!pos.pending_wrap) pos.col += 1;
+    }
+    return pos;
+}
 
 /// Map a logical position to its rewrapped row and column.
 pub fn positionAfterRechunk(
@@ -343,7 +365,7 @@ pub const PositionCursor = struct {
 
         const beyond = target_col -| @as(u32, @intCast(cells.len));
         const end_col = if (col >= width) width - 1 else @min(width - 1, col + @as(usize, beyond));
-        return .{ .row = @min(row, row_count - 1), .col = @intCast(end_col) };
+        return .{ .row = @min(row, row_count - 1), .col = @intCast(end_col), .pending_wrap = col == width and beyond == 0 };
     }
 };
 

@@ -212,4 +212,21 @@ test "wezterm csi.rs test_ed_erase_scrollback: CSI 3 J wipes scrollback" {
     try std.testing.expect(h.screen.scrollbackCount() > 0);
     h.feed("\x1b[3J");
     try std.testing.expectEqual(@as(u32, 0), h.screen.scrollbackCount());
+    try h.expectLine(0, "e");
+    try h.expectLine(1, "f");
+    try h.expectCursor(1, 1);
+}
+
+test "VPA honors the origin and margins without moving the column" {
+    var h = try Harness.init(std.testing.allocator, 8, 6);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b[3;5r\x1b[?6h\x1b[4G\x1b[2d");
+    try h.expectCursor(3, 3);
+    h.feed("\x1b[6n");
+    try std.testing.expectEqualStrings("\x1b[2;4R", h.wtc.items);
+    h.feed("\x1b[65535d");
+    try h.expectCursor(4, 3);
+    h.feed("\x1b[d");
+    try h.expectCursor(2, 3);
 }

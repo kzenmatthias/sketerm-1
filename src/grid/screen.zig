@@ -175,20 +175,9 @@ pub const Screen = struct {
     row: u16 = 0,
     col: u16 = 0,
 
-    /// Saved cursor (DECSC / DECRC).
-    saved_row: u16 = 0,
-    saved_col: u16 = 0,
-    saved_style: u16 = 0,
-    saved_origin: bool = false,
-    saved_autowrap: bool = true,
-    saved_charset_g0: Charset = .ascii,
-    saved_charset_g1: Charset = .ascii,
-    saved_active_charset: ActiveCharset = .g0,
-    /// Saved OSC 8 link state. Apps that nest OSC 8 across DECSC/DECRC
-    /// boundaries get the right link reapplied on restore.
-    saved_link_id: u8 = 0,
-    /// Saved overstrike flag; DECSC saves it with the rendition.
-    saved_overstrike: bool = false,
+    /// Until the first alt save, DECRC sees the main save as in single-slot snapshots.
+    saved: SavedCursor = .{},
+    alt_saved: ?SavedCursor = null,
 
     /// Current SGR-derived style index.
     cur_style: u16 = 0,
@@ -269,7 +258,7 @@ pub const Screen = struct {
     /// rendering layer when the shape is a blinking variant.
     cursor_blink_on: bool = true,
     /// Bumped whenever the whole viewport is replaced under the
-    /// cursor: a full erase (ED 2 / ED 3), an alternate-screen swap,
+    /// cursor: a full erase (ED 2), an alternate-screen swap,
     /// a resize, or a reattach snapshot. Purely advisory — the
     /// cursor trail watches it so it teleports instead of smearing a
     /// diagonal across content that no longer exists. Never
@@ -370,6 +359,7 @@ pub const Screen = struct {
     /// the cluster store to attach extending codepoints (combining
     /// marks, ZWJ continuations, skin-tone modifiers) to the right
     /// cell. row-encoded as (u32(row) << 16) | u32(col).
+    /// maxInt(u32) means the base is gone but REP can still repeat it.
     last_print_key: u32 = 0,
     /// Cluster store: `(row << 16) | col` → list of extending
     /// codepoints stamped onto that cell. Persists until the cell
@@ -547,6 +537,29 @@ pub const Screen = struct {
 
     pub const Charset = enum { ascii, dec_graphics };
     pub const ActiveCharset = enum { g0, g1 };
+
+    pub const SavedCursor = struct {
+        /// A real save can reflow through (0,0); the initial home position cannot.
+        explicit: bool = false,
+        row: u16 = 0,
+        col: u16 = 0,
+        pending_wrap: bool = false,
+        style: u16 = 0,
+        origin: bool = false,
+        autowrap: bool = true,
+        charset_g0: Charset = .ascii,
+        charset_g1: Charset = .ascii,
+        active_charset: ActiveCharset = .g0,
+        link_id: u8 = 0,
+        overstrike: bool = false,
+
+        fn resizeClipped(self: *SavedCursor, old_cols: u16, cols: u16, dropped: u16) void {
+            if (self.pending_wrap and self.row >= dropped and cols > old_cols) self.col = old_cols;
+            if (cols != old_cols or self.row < dropped) self.pending_wrap = false;
+            self.row -|= dropped;
+            self.col = @min(self.col, cols -| 1);
+        }
+    };
 
     /// SS2 (ESC N) and SS3 (ESC O) single-shift the next printable
     /// codepoint into G2 / G3 respectively. We don't model G2/G3
@@ -1117,6 +1130,26 @@ pub const Screen = struct {
         return (row << 16) | (col & 0xFFFF);
     }
 
+    /// Losing the base ends mark attachment but REP still needs its codepoint.
+    fn movePrintBase(self: *Screen, key: ?u32) void {
+        self.last_print_key = key orelse std.math.maxInt(u32);
+        if (self.ph_pending) |*pp| {
+            if (key) |k| {
+                pp.screen_row = @intCast(k >> 16);
+                pp.screen_col = @truncate(k);
+            } else self.ph_pending = null;
+        }
+    }
+
+    fn moveLastPlaceholder(self: *Screen, key: ?u32) void {
+        const k = key orelse {
+            self.ph_last = null;
+            return;
+        };
+        self.ph_last.?.screen_row = @intCast(k >> 16);
+        self.ph_last.?.screen_col = @truncate(k);
+    }
+
     /// Drop any cluster attached to (row, col). Called on cell
     /// overwrite + erase + line clear so stale clusters don't
     /// linger.
@@ -1162,13 +1195,8 @@ pub const Screen = struct {
         return &.{};
     }
 
-    /// Drop every cluster — called from coarse operations (scroll,
-    /// reset, resize, clearAndScrollback) where tracking shifts of
-    /// individual cells would be expensive.
+    /// Discard the active buffer's combining marks on erase, reset or buffer switch.
     pub fn clearAllClusters(self: *Screen) void {
-        // Fast path: empty cluster store is the common case (nobody
-        // typed combining marks). Called on every scrollUp; iterator
-        // setup adds nontrivial cost in the bench when called 60k×.
         if (self.clusters.count() == 0) return;
         var it = self.clusters.iterator();
         while (it.next()) |entry| {
@@ -1182,6 +1210,35 @@ pub const Screen = struct {
     pub fn clearClustersRange(self: *Screen, row: u16, lo: u16, hi: u16) void {
         var c = lo;
         while (c < hi) : (c += 1) self.clearClusterAt(row, c);
+    }
+
+    fn shiftedKey(key: u32, top: u16, bottom: u16, delta: i32, rows: []const Line) ?u32 {
+        const row = key >> 16;
+        if (row < top or row > bottom) return key;
+        const dest = @as(i32, @intCast(row)) + delta;
+        if (dest < top or dest > bottom or dest >= rows.len) return null;
+        const cells = rows[@intCast(dest)].cells;
+        const col: u16 = @truncate(key);
+        if (col >= cells.len or cells[col].rune == 0) return null;
+        return cellKey(@intCast(dest), col);
+    }
+
+    /// Move only live cluster entries; a scroll must not scan every cell in the grid.
+    pub fn shiftClusterRows(self: *Screen, top: u16, bottom: u16, delta: i32, rows: []const Line) void {
+        if (self.last_print_cp != 0) self.movePrintBase(shiftedKey(self.last_print_key, top, bottom, delta, rows));
+        if (self.ph_last) |last| self.moveLastPlaceholder(shiftedKey(cellKey(last.screen_row, last.screen_col), top, bottom, delta, rows));
+        if (self.clusters.count() == 0) return;
+        var it = self.clusters.iterator();
+        while (it.next()) |entry| {
+            if (shiftedKey(entry.key_ptr.*, top, bottom, delta, rows)) |key| {
+                entry.key_ptr.* = key;
+            } else {
+                entry.value_ptr.deinit(self.allocator);
+                self.clusters.removeByPtr(entry.key_ptr);
+            }
+        }
+        // No key lookup is valid between the in-place moves and this rebuild.
+        if (delta != 0) self.clusters.rehash();
     }
 
     /// Public wrapper for the wide-char predicate used by the
@@ -1219,8 +1276,8 @@ pub const Screen = struct {
 
     /// Word-class membership for double-click word selection.
     /// Shared with copy mode's w/b motions via word_motion.zig.
-    fn isWordChar(self: *const Screen, cp: u32) bool {
-        return @import("word_motion.zig").isWordChar(self.word_chars, cp);
+    fn isWordCell(self: *const Screen, cell: Cell) bool {
+        return @import("word_motion.zig").member(.word, self.word_chars, cell);
     }
 
     /// Set selection to the word containing (row, col). Used by
@@ -1230,7 +1287,7 @@ pub const Screen = struct {
         if (col < 0 or @as(usize, @intCast(col)) >= cells.len) return;
         const cidx: usize = @intCast(col);
         const here = cells[cidx];
-        if (!self.isWordChar(here.rune)) {
+        if (!self.isWordCell(here)) {
             // Non-word cell → select just this column.
             self.selection.start(row, col, .normal);
             self.selection.extend(row, col + 1);
@@ -1239,10 +1296,10 @@ pub const Screen = struct {
         }
         // Walk left.
         var lo: usize = cidx;
-        while (lo > 0 and self.isWordChar(cells[lo - 1].rune)) lo -= 1;
+        while (lo > 0 and self.isWordCell(cells[lo - 1])) lo -= 1;
         // Walk right.
         var hi: usize = cidx;
-        while (hi + 1 < cells.len and self.isWordChar(cells[hi + 1].rune)) hi += 1;
+        while (hi + 1 < cells.len and self.isWordCell(cells[hi + 1])) hi += 1;
         self.selection.start(row, @intCast(lo), .normal);
         self.selection.extend(row, @intCast(hi + 1));
         self.dirty = true;
@@ -1471,6 +1528,8 @@ pub const Screen = struct {
         self.scrollback.clearRetainingCapacity();
         self.scrollback_head = 0;
         self.clearAllClusters();
+        self.movePrintBase(null);
+        self.ph_last = null;
         self.ph_tiles.clearRetainingCapacity();
         self.row = 0;
         self.col = 0;
@@ -1579,14 +1638,14 @@ pub const Screen = struct {
                 return err;
             };
         } else {
-            // The truncate/pad path shifts cells to new (row, col)
-            // positions (column resize, and row-count changes move cells
-            // to new row indices). The cluster map is keyed by (row, col)
-            // in the CURRENT buffer, so drop it wholesale — same coarse
-            // approach reflowMain takes. The alt commit below must NOT
-            // repeat this: when reflowMain ran it just remapped those
-            // keys, and they describe the main buffer, not the alt one.
-            self.clearAllClusters();
+            const surviving = if (self.use_alt) staged_alt.?.rows else staged_active.?.rows;
+            const shift: i32 = self.rows -| new_rows;
+            self.shiftClusterRows(0, self.rows -| 1, -shift, surviving);
+            // A wider alt buffer exposes the insertion point that used to
+            // sit just past the margin. Keep the final glyph intact.
+            if (self.pending_wrap and self.row >= shift and new_cols > self.cols) self.col = self.cols;
+            if (cols_changed or self.row < shift) self.pending_wrap = false;
+            self.saved.resizeClipped(self.cols, new_cols, self.rows -| new_rows);
             // The shrink branch drops rows from the TOP and shifts
             // surviving content up — move the cursor with its line, or it
             // ends up pointing rows below the content it was on (the
@@ -1594,7 +1653,6 @@ pub const Screen = struct {
             if (new_rows < self.rows) {
                 const drop = self.rows - new_rows;
                 self.row -|= drop;
-                self.saved_row -|= drop;
             }
             // `self.active` is ALWAYS the main buffer: `toggleAltScreen`
             // flips `use_alt` and reads through `buf()`, it never swaps
@@ -1608,6 +1666,7 @@ pub const Screen = struct {
             staged_active = null;
         }
         if (staged_alt) |*staged| {
+            if (self.alt_saved) |*alt_saved| alt_saved.resizeClipped(self.cols, new_cols, self.rows -| new_rows);
             var alt_mut = self.alt.?;
             staged.commit(self, &alt_mut, false);
             self.alt = alt_mut;
@@ -1621,7 +1680,6 @@ pub const Screen = struct {
         self.scroll_bot = if (new_rows > 0) new_rows - 1 else 0;
         if (self.row >= new_rows) self.row = if (new_rows == 0) 0 else new_rows - 1;
         if (self.col >= new_cols) self.col = if (new_cols == 0) 0 else new_cols - 1;
-        self.pending_wrap = false;
         self.dirty = true;
         if (self.in_band_resize) self.sendResizeReport();
     }
@@ -1645,19 +1703,29 @@ pub const Screen = struct {
         }
         try combined.appendSlice(self.allocator, self.active);
 
+        // A pending wrap belongs to the trailing edge of the margin cell,
+        // not the leading edge of a possible soft-wrapped suffix. Map the
+        // last cell (the continuation for a wide glyph) before advancing.
         const cursor_pos = reflow.positionInLogicals(
             combined.items,
             @as(usize, sb_count) + self.row,
-            self.col,
+            if (self.pending_wrap) self.cols -| 1 else self.col,
             self.pool,
         );
+        const saved_wrap = self.saved.pending_wrap;
+        const saved_pos = if (self.saved.explicit) reflow.positionInLogicals(
+            combined.items,
+            @as(usize, sb_count) + self.saved.row,
+            self.saved.col,
+            self.pool,
+        ) else null;
 
         var logicals = try reflow.build(self.allocator, combined.items, false, self.pool);
         defer {
             for (logicals.items) |*ll| ll.cells.deinit(self.allocator);
             logicals.deinit(self.allocator);
         }
-        reflow.trim(&logicals, self.allocator, self.pool);
+        reflow.trimKeeping(&logicals, self.allocator, self.pool, cursor_pos.idx + 1);
 
         var all_rows = try reflow.rechunk(self.allocator, logicals.items, new_cols);
         defer {
@@ -1677,7 +1745,16 @@ pub const Screen = struct {
         }
 
         // Compute cursor's new (row, col) within all_rows.
-        const new_pos = reflow.positionAfterRechunk(logicals.items, all_rows, cursor_pos.idx, cursor_pos.col, new_cols);
+        const new_pos = reflow.cursorAfterRechunk(logicals.items, all_rows, cursor_pos, self.pending_wrap, new_cols);
+        // Saved positions in trailing padding follow the last real row,
+        // without forcing padding into the scrollback calculation.
+        const new_saved = if (saved_pos) |pos| blk: {
+            if (pos.idx >= logicals.items.len) break :blk reflow.Position{
+                .row = all_rows.len + (pos.idx - logicals.items.len),
+                .col = @min(self.saved.col, new_cols -| 1),
+            };
+            break :blk reflow.cursorAfterRechunk(logicals.items, all_rows, pos, saved_wrap, new_cols);
+        } else null;
 
         // The active screen is the bottom new_rows of all_rows; pad
         // with blank rows if there are fewer logical rows than fit.
@@ -1727,48 +1804,29 @@ pub const Screen = struct {
             ln.cells = &.{};
         }
 
-        // Plan active cluster moves without taking ownership from the old
-        // map. The carrier is the only allocation; the ArrayList values move
-        // into their new hash slots after every fallible step has succeeded.
-        const ClusterMove = struct {
-            key: ?u32,
-            value: std.ArrayList(u32),
-        };
-        var cluster_moves: std.ArrayList(ClusterMove) = .empty;
-        defer cluster_moves.deinit(self.allocator);
-        try cluster_moves.ensureTotalCapacity(self.allocator, self.clusters.count());
+        // Map all active metadata together, including a base whose first
+        // combining mark may arrive after resize. Never rescan history per mark.
+        const count: usize = self.clusters.count();
+        const probes = try self.allocator.alloc(ReflowProbe, count + 2);
+        defer self.allocator.free(probes);
+        const values = try self.allocator.alloc(std.ArrayList(u32), count);
+        defer self.allocator.free(values);
         var cluster_it = self.clusters.iterator();
-        while (cluster_it.next()) |entry| {
-            const old_key = entry.key_ptr.*;
-            const old_row: u16 = @intCast(old_key >> 16);
-            const old_col: u16 = @intCast(old_key & 0xFFFF);
-            var key: ?u32 = null;
-            if (old_row < self.rows and old_col < self.cols) {
-                const source = reflow.positionInLogicals(
-                    combined.items,
-                    @as(usize, sb_count) + old_row,
-                    old_col,
-                    self.pool,
-                );
-                const destination = reflow.positionAfterRechunk(
-                    logicals.items,
-                    all_rows,
-                    source.idx,
-                    source.col,
-                    new_cols,
-                );
-                if (destination.row >= sb_rows) {
-                    const active_row = destination.row - sb_rows;
-                    if (active_row < new_rows) {
-                        const cell = new_active[active_row].cells[destination.col];
-                        if (cell.rune != 0 and cell.flags & cell_mod.FLAG_WIDE_CONT == 0) {
-                            key = cellKey(@intCast(active_row), destination.col);
-                        }
-                    }
-                }
-            }
-            cluster_moves.appendAssumeCapacity(.{ .key = key, .value = entry.value_ptr.* });
+        for (probes[0..count], values) |*probe, *value| {
+            const entry = cluster_it.next().?;
+            probe.* = self.activeProbe(entry.key_ptr.*);
+            value.* = entry.value_ptr.*;
         }
+        var used = count;
+        if (self.last_print_cp != 0) {
+            probes[used] = self.activeProbe(self.last_print_key);
+            used += 1;
+        }
+        if (self.ph_last) |last| {
+            probes[used] = self.activeProbe(cellKey(last.screen_row, last.screen_col));
+            used += 1;
+        }
+        try mapReflowProbes(self.allocator, self.pool, combined.items, logicals.items, all_rows, new_cols, probes[0..used]);
 
         // Compute all replacement metadata before the allocation-free commit.
         var replacement_row: u16 = 0;
@@ -1794,23 +1852,35 @@ pub const Screen = struct {
         self.scrollback_head = 0;
         self.row = replacement_row;
         self.col = replacement_col;
+        self.pending_wrap = new_pos.row >= sb_rows and new_pos.pending_wrap and (self.autowrap or self.pending_wrap);
+        if (new_saved) |pos| {
+            self.saved.row = @intCast(@min(pos.row -| sb_rows, new_rows -| 1));
+            self.saved.col = if (pos.row < sb_rows) 0 else pos.col;
+            self.saved.pending_wrap = pos.row >= sb_rows and pos.pending_wrap and (self.saved.autowrap or saved_wrap);
+        }
+        if (self.last_print_cp != 0) self.movePrintBase(probes[count].activeKey(new_active, sb_rows));
+        if (self.ph_last != null) self.moveLastPlaceholder(probes[used - 1].activeKey(new_active, sb_rows));
         self.next_line_id = next_line_id;
 
-        if (cluster_moves.items.len > 0) {
+        if (count != 0) {
             self.clusters.clearRetainingCapacity();
-            for (cluster_moves.items) |move| {
-                if (move.key) |key| {
-                    self.clusters.putAssumeCapacityNoClobber(key, move.value);
-                } else {
-                    var value = move.value;
-                    value.deinit(self.allocator);
-                }
+            for (probes[0..count], values) |probe, *value| {
+                if (probe.activeKey(new_active, sb_rows)) |key| {
+                    self.clusters.putAssumeCapacityNoClobber(key, value.*);
+                } else value.deinit(self.allocator);
             }
         }
         for (old_active) |*ln| ln.deinit(self.allocator);
         self.allocator.free(old_active);
         for (old_scrollback.items) |*ln| ln.deinit(self.allocator);
         old_scrollback.deinit(self.allocator);
+    }
+
+    fn activeProbe(self: *const Screen, key: u32) ReflowProbe {
+        const row = key >> 16;
+        const col: u16 = @truncate(key);
+        const live = row < self.rows and col < self.cols and self.active[row].cells[col].rune != 0;
+        return .{ .line_id = if (live) self.active[row].id else 0, .col = col };
     }
 
     /// A cell position carried through `reflowMain`: (line id, column)
@@ -1821,6 +1891,14 @@ pub const Screen = struct {
         /// Null when the line was not part of the reflow.
         dest_row: ?usize = null,
         dest_col: u16 = 0,
+
+        fn activeKey(self: ReflowProbe, active: []const Line, sb_rows: usize) ?u32 {
+            const dest = self.dest_row orelse return null;
+            if (dest < sb_rows) return null;
+            const row = dest - sb_rows;
+            if (row >= active.len or active[row].cells[self.dest_col].rune == 0) return null;
+            return cellKey(@intCast(row), self.dest_col);
+        }
     };
 
     /// Map every probe through a rechunk. Touches nothing on the Screen,
@@ -1842,6 +1920,7 @@ pub const Screen = struct {
         for (probes) |p| {
             if (p.line_id != 0) try anchors.put(allocator, p.line_id, .{});
         }
+        if (anchors.count() == 0) return;
         var source: Source = .{ .idx = 0 };
         for (combined, 0..) |ln, row| {
             if (row > 0 and !ln.continues_above) {
@@ -1986,6 +2065,7 @@ pub const Screen = struct {
         @memset(cells, .{});
         const n = @min(src.len, @as(usize, new_cols));
         @memcpy(cells[0..n], src[0..n]);
+        if (n > 0 and n < src.len and cells[n - 1].flags & cell_mod.FLAG_WIDE_LEFT != 0) cells[n - 1] = .{};
         return cells;
     }
 
@@ -2641,7 +2721,7 @@ pub const Screen = struct {
         var width_map: std.ArrayList(u8) = .empty;
         defer width_map.deinit(allocator);
 
-        const sb_count = self.scrollbackCount();
+        const sb_count = self.viewableScrollback();
         var i: u32 = 0;
         while (i < sb_count) : (i += 1) {
             const row: i32 = @as(i32, @intCast(i)) - @as(i32, @intCast(sb_count));
@@ -2688,7 +2768,7 @@ pub const Screen = struct {
         defer width_map.deinit(allocator);
 
         // Scrollback: rows -1, -2, … walked from oldest (-sb_count) up.
-        const sb_count = self.scrollbackCount();
+        const sb_count = self.viewableScrollback();
         var i: u32 = 0;
         while (i < sb_count) : (i += 1) {
             const row: i32 = @as(i32, @intCast(i)) - @as(i32, @intCast(sb_count));
@@ -4441,7 +4521,7 @@ pub const Screen = struct {
         // for diacritics.
         if (self.ph_pending != null) self.flushPlaceholder();
 
-        const width: u8 = if (isWideCp(cp)) 2 else 1;
+        const width: u8 = if (self.cols >= 2 and isWideCp(cp)) 2 else 1;
 
         self.takePendingWrap();
         if (width == 2 and self.col + 1 >= self.cols) {
@@ -4454,18 +4534,8 @@ pub const Screen = struct {
 
         var ln = self.line(self.row);
 
-        // IRM (insert mode) — shift cells right by `width` before placing.
-        if (self.insert_mode and self.col < self.cols) {
-            // Shifted cells change column; clusters are keyed by (row, col)
-            // and would point at the wrong cells afterwards (matches the
-            // ICH/DCH clear-range approach).
-            if (self.clusters.count() > 0) self.clearClustersRange(self.row, self.col, self.cols);
-            self.shiftPlaceholderTiles(ln.id, self.col, width);
-            var k: u16 = self.cols;
-            while (k > self.col + width) : (k -= 1) {
-                ln.cells[k - 1] = ln.cells[k - 1 - width];
-            }
-        }
+        // IRM and ICH have the same shift and wide-pair boundaries.
+        if (self.insert_mode) self.insertChars(width);
 
         // Drop any cluster previously attached to this cell — the new
         // base codepoint replaces it. Cluster store is nearly always
@@ -4581,7 +4651,9 @@ pub const Screen = struct {
             if (self.ph_last) |last| {
                 if (last.image_id == image_id and
                     last.screen_row == pp.screen_row and
-                    last.screen_col +% 1 == pp.screen_col)
+                    last.screen_col +% 1 == pp.screen_col and
+                    last.screen_row < self.rows and last.screen_col < self.cols and
+                    self.line(last.screen_row).cells[last.screen_col].rune == kitty_ph.PLACEHOLDER)
                 {
                     if (pp.n_diac == 0) img_row = last.img_row;
                     img_col = last.img_col + 1;
@@ -4743,29 +4815,47 @@ pub const Screen = struct {
         }
     }
 
-    /// Move the recorded tiles of one line by `delta` columns from `from`
-    /// rightwards, as ICH/DCH/insert mode move its cells. Tiles of cells
-    /// that fall off the line or into a deleted range are dropped.
-    pub fn shiftPlaceholderTiles(self: *Screen, line_id: u64, from: u16, delta: i32) void {
-        if (self.ph_tiles.count() == 0 or delta == 0) return;
+    /// Move per-cell metadata in the same overlap-safe order as the cell shift.
+    pub fn shiftCellMetadata(self: *Screen, line_id: u64, from: u16, delta: i32) void {
+        if (self.last_print_cp != 0) self.movePrintBase(self.shiftedColumnKey(self.last_print_key, from, delta));
+        if (self.ph_last) |last| self.moveLastPlaceholder(self.shiftedColumnKey(cellKey(last.screen_row, last.screen_col), from, delta));
+        if ((self.ph_tiles.count() == 0 and self.clusters.count() == 0) or delta == 0) return;
         const cols: i32 = self.cols;
         if (delta > 0) {
             var col: i32 = cols - 1;
-            while (col >= from) : (col -= 1) self.movePlaceholderTile(line_id, col, col + delta, cols);
+            while (col >= from) : (col -= 1) self.moveCellMetadata(line_id, col, col + delta, cols);
         } else {
             var col: i32 = from;
             while (col < cols) : (col += 1) {
                 // Cells in [from, from - delta) are the deleted ones.
                 const dest = if (col < @as(i32, from) - delta) -1 else col + delta;
-                self.movePlaceholderTile(line_id, col, dest, cols);
+                self.moveCellMetadata(line_id, col, dest, cols);
             }
         }
     }
 
-    fn movePlaceholderTile(self: *Screen, line_id: u64, from: i32, to: i32, cols: i32) void {
+    fn shiftedColumnKey(self: *Screen, key: u32, from: u16, delta: i32) ?u32 {
+        if (key >> 16 != self.row) return key;
+        const col: u16 = @truncate(key);
+        if (col >= self.cols or self.line(self.row).cells[col].rune == 0) return null;
+        if (col < from) return key;
+        const dest = @as(i32, col) + delta;
+        if (dest < from or dest >= self.cols) return null;
+        return cellKey(self.row, @intCast(dest));
+    }
+
+    fn moveCellMetadata(self: *Screen, line_id: u64, from: i32, to: i32, cols: i32) void {
+        if (self.clusters.fetchRemove(cellKey(self.row, @intCast(from)))) |entry| {
+            if (to < 0 or to >= cols) {
+                var cluster = entry.value;
+                cluster.deinit(self.allocator);
+            } else {
+                self.clusters.putAssumeCapacityNoClobber(cellKey(self.row, @intCast(to)), entry.value);
+            }
+        }
         const kv = self.ph_tiles.fetchRemove(.{ .line_id = line_id, .col = @intCast(from) }) orelse return;
         if (to < 0 or to >= cols) return;
-        self.ph_tiles.put(.{ .line_id = line_id, .col = @intCast(to) }, kv.value) catch {};
+        self.ph_tiles.putAssumeCapacityNoClobber(.{ .line_id = line_id, .col = @intCast(to) }, kv.value);
     }
 
     /// Returns true if the codepoint is a "combining" or "extending"
@@ -5008,6 +5098,9 @@ pub const Screen = struct {
     }
 
     pub fn lineFeed(self: *Screen) void {
+        // A new line ends the previous grapheme, even if its base is
+        // still visible after scrolling. REP keeps the codepoint.
+        self.movePrintBase(null);
         if (self.row == self.scroll_bot) {
             self.scrollUp(1);
         } else if (self.row + 1 < self.rows) {
@@ -5117,13 +5210,16 @@ fn renderLineForSearch(
         const is_wide = (cell.flags & cell_mod.FLAG_WIDE_LEFT) != 0;
         const w: u8 = if (is_wide) 2 else 1;
         const cp: u32 = if (cell.rune == 0) ' ' else cell.rune;
-        var enc: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(@intCast(cp), &enc) catch 0;
-        var k: usize = 0;
-        while (k < n) : (k += 1) {
-            try line_buf.append(allocator, enc[k]);
-            try col_map.append(allocator, col);
-            try width_map.append(allocator, w);
+        const marks = if (row >= 0 and self.clusters.count() != 0) self.clusterAt(@intCast(row), @intCast(col)) else &.{};
+        // Every byte of a grapheme points back to its base cell.
+        for (0..marks.len + 1) |i| {
+            var enc: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(@intCast(if (i == 0) cp else marks[i - 1]), &enc) catch continue;
+            try line_buf.appendSlice(allocator, enc[0..n]);
+            for (0..n) |_| {
+                try col_map.append(allocator, col);
+                try width_map.append(allocator, w);
+            }
         }
     }
 }
@@ -5189,7 +5285,8 @@ fn findRegexMatches(
     var search_pos: usize = 0;
     while (search_pos < haystack.len) {
         var m: cre.regmatch_t = undefined;
-        const rc = cre.regexec(re, z.ptr + search_pos, 1, &m, 0);
+        const flags: c_int = if (search_pos == 0) 0 else cre.REG_NOTBOL;
+        const rc = cre.regexec(re, z.ptr + search_pos, 1, &m, flags);
         if (rc != 0) break;
         const so: usize = @intCast(m.rm_so);
         const eo: usize = @intCast(m.rm_eo);
@@ -5338,8 +5435,8 @@ const ReflowState = struct {
     rows: u16,
     row: u16,
     col: u16,
-    saved_row: u16,
-    saved_col: u16,
+    saved: Screen.SavedCursor,
+    alt_saved: ?Screen.SavedCursor,
     scroll_top: u16,
     scroll_bot: u16,
     next_line_id: u64,
@@ -5379,8 +5476,8 @@ const ReflowState = struct {
             .rows = screen.rows,
             .row = screen.row,
             .col = screen.col,
-            .saved_row = screen.saved_row,
-            .saved_col = screen.saved_col,
+            .saved = screen.saved,
+            .alt_saved = screen.alt_saved,
             .scroll_top = screen.scroll_top,
             .scroll_bot = screen.scroll_bot,
             .next_line_id = screen.next_line_id,
@@ -5423,8 +5520,8 @@ const ReflowState = struct {
         try std.testing.expectEqual(expected.rows, screen.rows);
         try std.testing.expectEqual(expected.row, screen.row);
         try std.testing.expectEqual(expected.col, screen.col);
-        try std.testing.expectEqual(expected.saved_row, screen.saved_row);
-        try std.testing.expectEqual(expected.saved_col, screen.saved_col);
+        try std.testing.expectEqual(expected.saved, screen.saved);
+        try std.testing.expectEqual(expected.alt_saved, screen.alt_saved);
         try std.testing.expectEqual(expected.scroll_top, screen.scroll_top);
         try std.testing.expectEqual(expected.scroll_bot, screen.scroll_bot);
         try std.testing.expectEqual(expected.next_line_id, screen.next_line_id);
@@ -5504,8 +5601,7 @@ fn prepareReflowFailureScreen(screen: *Screen, scenario: ReflowFailureScenario) 
     screen.appendCluster(1, 1, 0x200D);
     screen.row = 1;
     screen.col = if (scenario == .active_padding or scenario == .alt_allocated) 2 else 4;
-    screen.saved_row = 2;
-    screen.saved_col = 1;
+    screen.saved = .{ .explicit = true, .row = 2, .col = 1 };
     screen.scroll_top = 1;
     screen.scroll_bot = screen.rows - 1;
     screen.view_offset = @min(screen.scrollbackCount(), 1);
@@ -5546,9 +5642,8 @@ fn expectSuccessfulReflow(screen: *Screen, scenario: ReflowFailureScenario, old_
             }
         },
         .alt_active => {
-            // Truncate/pad invalidates (row, col) keys in the buffer the
-            // clusters describe, so they go wholesale.
-            try std.testing.expectEqual(@as(usize, 0), screen.clusters.count());
+            // The cluster follows the surviving cell in the alt buffer.
+            try std.testing.expectEqualSlices(u32, &.{ 0x0301, 0x200D }, screen.clusterAt(0, 1));
             try std.testing.expectEqual(old_next_line_id, screen.next_line_id);
             // Main buffer: top row shifted off, survivors truncated to 3
             // columns. The alt screen being up does not make the main
@@ -5740,7 +5835,9 @@ fn expectScreenRenderable(screen: *Screen) !void {
 }
 
 fn expectSuccessfulScroll(screen: *Screen, scenario: ScrollFailureScenario) !void {
-    try std.testing.expectEqual(@as(usize, 0), screen.clusters.count());
+    if (scenario == .pre_capacity) {
+        try std.testing.expectEqualSlices(u32, &.{0x0301}, screen.clusterAt(0, 1));
+    } else try std.testing.expectEqual(@as(usize, 0), screen.clusters.count());
     try std.testing.expectEqual(@as(usize, 1), screen.links.count());
     switch (scenario) {
         .pre_capacity => {
@@ -6238,14 +6335,14 @@ test "rows-only shrink keeps cursor on its content line" {
     var i: usize = 0;
     while (i < 4) : (i += 1) s.execute('\n');
     s.printCp('$');
-    s.saved_row = 4;
+    s.saved = .{ .explicit = true, .row = 4 };
     try std.testing.expectEqual(@as(u16, 4), s.row);
     // Height-only shrink: the top 2 rows drop into scrollback and the
     // '$' line shifts from row 4 to row 2 — the cursor must follow.
     try s.resize(4, 4);
     try std.testing.expectEqual(@as(u16, 2), s.row);
     try std.testing.expectEqual(@as(u16, 1), s.col);
-    try std.testing.expectEqual(@as(u16, 2), s.saved_row);
+    try std.testing.expectEqual(@as(u16, 2), s.saved.row);
     try std.testing.expectEqual(@as(u32, '$'), s.cellAt(2, 0).rune);
 }
 
@@ -8489,6 +8586,45 @@ test "search finds multibyte runes" {
     try std.testing.expectEqual(@as(u32, 1), matches[1].col);
 }
 
+test "regex search anchors only at the beginning of a row" {
+    const a = std.testing.allocator;
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    var s = try Screen.init(a, &pool, 8, 1);
+    defer s.deinit();
+    for ("aaa") |cp| s.printCp(cp);
+    const matches = try s.searchOptsRegex(a, "^a", false);
+    defer a.free(matches);
+    try std.testing.expectEqual(@as(usize, 1), matches.len);
+    try std.testing.expectEqual(@as(u32, 0), matches[0].col);
+}
+
+test "literal and regex search include combining marks and skip hidden main scrollback" {
+    const a = std.testing.allocator;
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    var s = try Screen.init(a, &pool, 8, 1);
+    defer s.deinit();
+    s.printCp('e');
+    s.lineFeed();
+    try std.testing.expectEqual(@as(u32, 1), s.scrollbackCount());
+    s.toggleAltScreen(true);
+    s.printCp('e');
+    s.printCp(0x301);
+    s.printCp(0x754c);
+    const needle = "e\u{301}\u{754c}";
+    for ([_]bool{ false, true }) |regex| {
+        const matches = if (regex) try s.searchOptsRegex(a, needle, false) else try s.search(a, needle);
+        defer a.free(matches);
+        try std.testing.expectEqual(@as(usize, 1), matches.len);
+        try std.testing.expectEqual(@as(u32, 3), matches[0].len);
+        const bases = if (regex) try s.searchOptsRegex(a, "e", false) else try s.search(a, "e");
+        defer a.free(bases);
+        try std.testing.expectEqual(@as(usize, 1), bases.len);
+        try std.testing.expectEqual(@as(i32, 0), bases[0].row);
+    }
+}
+
 test "search wide CJK match: visual width spans both cells" {
     var pool = try Pool.init(std.testing.allocator);
     defer pool.deinit();
@@ -9186,7 +9322,7 @@ test "scroll within region preserves DECDWL scaling of shifted lines" {
     try std.testing.expectEqual(@import("line.zig").Scaling.single, s.active[3].scaling);
 }
 
-test "DCH clears clusters on the shifted row" {
+test "DCH moves clusters on the shifted row" {
     var pool = try Pool.init(std.testing.allocator);
     defer pool.deinit();
     var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
@@ -9197,7 +9333,8 @@ test "DCH clears clusters on the shifted row" {
     try std.testing.expectEqual(@as(usize, 1), s.clusters.count());
     s.col = 0;
     s.deleteChars(1); // 'e' shifts to col 0; old cluster key is stale
-    try std.testing.expectEqual(@as(usize, 0), s.clusters.count());
+    try std.testing.expectEqualSlices(u32, &.{0x0301}, s.clusterAt(0, 0));
+    try std.testing.expectEqual(@as(usize, 0), s.clusterAt(0, 1).len);
 }
 
 test "SGR 58 semicolon truecolor sets underline color; 59 resets" {

@@ -53,7 +53,9 @@ const palette_default_256 = @import("../grid/palette.zig").default_256;
 /// v14: style entries also carry an overstrike layer-list ID, followed
 /// (after the border table) by the layer-list table and the overstrike
 /// and saved-overstrike flags. Older bodies restore with no layers.
-pub const SNAPSHOT_VERSION = 14;
+/// v15: the v8 slot remains the main return cursor. A tail adds its
+/// presence, pending wrap and the optional independent alternate-buffer save.
+pub const SNAPSHOT_VERSION = 15;
 pub const LEGACY_SNAPSHOT_VERSION = 3;
 
 /// What a `Screen` field means to a snapshot.
@@ -107,16 +109,8 @@ const field_policy = [_]struct { name: []const u8, class: FieldClass }{
     // Cursor, saved cursor, scroll region.
     .{ .name = "row", .class = .carried },
     .{ .name = "col", .class = .carried },
-    .{ .name = "saved_row", .class = .carried },
-    .{ .name = "saved_col", .class = .carried },
-    .{ .name = "saved_style", .class = .carried },
-    .{ .name = "saved_origin", .class = .carried },
-    .{ .name = "saved_autowrap", .class = .carried },
-    .{ .name = "saved_charset_g0", .class = .carried },
-    .{ .name = "saved_charset_g1", .class = .carried },
-    .{ .name = "saved_active_charset", .class = .carried },
-    .{ .name = "saved_link_id", .class = .carried },
-    .{ .name = "saved_overstrike", .class = .carried },
+    .{ .name = "saved", .class = .carried },
+    .{ .name = "alt_saved", .class = .carried },
     .{ .name = "cur_style", .class = .carried },
     .{ .name = "overstrike", .class = .carried },
     .{ .name = "scroll_top", .class = .carried },
@@ -394,6 +388,18 @@ const Sink = struct {
         for (v) |x| try self.int(u32, @bitCast(x));
     }
 
+    fn savedCursor(self: Sink, saved: Screen.SavedCursor) !void {
+        try self.int(u16, saved.row);
+        try self.int(u16, saved.col);
+        try self.int(u16, saved.style);
+        try self.boolean(saved.origin);
+        try self.boolean(saved.autowrap);
+        try self.byte(@intFromEnum(saved.charset_g0));
+        try self.byte(@intFromEnum(saved.charset_g1));
+        try self.byte(@intFromEnum(saved.active_charset));
+        try self.byte(saved.link_id);
+    }
+
     fn line(self: Sink, ln: *const Line) !void {
         try self.int(u64, ln.id);
         try self.boolean(ln.continues_above);
@@ -436,7 +442,7 @@ pub fn serializeVersion(screen: *const Screen, out: *std.ArrayList(u8), allocato
     if (version >= 14) {
         try writeOverlayLists(pool, s);
         try s.boolean(screen.overstrike);
-        try s.boolean(screen.saved_overstrike);
+        try s.boolean(screen.saved.overstrike);
     }
 
     // Grid: active, alt (optional), scrollback in logical order.
@@ -632,15 +638,7 @@ pub fn serializeVersion(screen: *const Screen, out: *std.ArrayList(u8), allocato
     // v8 tail: state consulted while applying later parser events. It
     // stays last so every historical body remains byte-for-byte stable.
     if (version >= 8) {
-        try s.int(u16, screen.saved_row);
-        try s.int(u16, screen.saved_col);
-        try s.int(u16, screen.saved_style);
-        try s.boolean(screen.saved_origin);
-        try s.boolean(screen.saved_autowrap);
-        try s.byte(@intFromEnum(screen.saved_charset_g0));
-        try s.byte(@intFromEnum(screen.saved_charset_g1));
-        try s.byte(@intFromEnum(screen.saved_active_charset));
-        try s.byte(screen.saved_link_id);
+        try s.savedCursor(screen.saved);
 
         try s.byte(@intFromEnum(screen.charset_g0));
         try s.byte(@intFromEnum(screen.charset_g1));
@@ -742,6 +740,16 @@ pub fn serializeVersion(screen: *const Screen, out: *std.ArrayList(u8), allocato
     }
 
     if (version >= 12) try writePlaceholderTail(screen, s, first_sb, retained_sent);
+    if (version >= 15) {
+        try s.boolean(screen.saved.explicit);
+        try s.boolean(screen.saved.pending_wrap);
+        try s.boolean(screen.alt_saved != null);
+        if (screen.alt_saved) |saved| {
+            try s.savedCursor(saved);
+            try s.boolean(saved.overstrike);
+            try s.boolean(saved.pending_wrap);
+        }
+    }
 }
 
 /// v13: the border-set table. Slot count (IDs are slot + 1 and must
@@ -936,6 +944,22 @@ const Src = struct {
         };
     }
 
+    fn savedCursor(self: *Src, n_styles: u16) Error!Screen.SavedCursor {
+        const saved = Screen.SavedCursor{
+            .row = try self.int(u16),
+            .col = try self.int(u16),
+            .style = try self.int(u16),
+            .origin = try self.strictBoolean(),
+            .autowrap = try self.strictBoolean(),
+            .charset_g0 = std.enums.fromInt(Screen.Charset, try self.byte()) orelse return error.BadSnapshot,
+            .charset_g1 = std.enums.fromInt(Screen.Charset, try self.byte()) orelse return error.BadSnapshot,
+            .active_charset = std.enums.fromInt(Screen.ActiveCharset, try self.byte()) orelse return error.BadSnapshot,
+            .link_id = try self.byte(),
+        };
+        if (saved.style >= n_styles) return error.BadSnapshot;
+        return saved;
+    }
+
     fn color(self: *Src) Error!style_pool.Color {
         return switch (try self.byte()) {
             0 => .default,
@@ -1031,8 +1055,10 @@ fn readOverlayLists(src: *Src, allocator: std.mem.Allocator) Src.Error!std.Array
 fn validateLinkState(screen: *const Screen) !void {
     if (screen.current_link_id != 0 and !screen.links.contains(screen.current_link_id))
         return error.BadSnapshot;
-    if (screen.saved_link_id != 0 and !screen.links.contains(screen.saved_link_id))
-        return error.BadSnapshot;
+    if (screen.saved.link_id != 0 and !screen.links.contains(screen.saved.link_id)) return error.BadSnapshot;
+    if (screen.alt_saved) |saved| {
+        if (saved.link_id != 0 and !screen.links.contains(saved.link_id)) return error.BadSnapshot;
+    }
 }
 
 /// Hand a viewer's configured colours to a screen fresh out of a
@@ -1161,7 +1187,6 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
     const screen = try Screen.init(allocator, replacement_pool, cols, rows);
     errdefer screen.deinit();
     screen.overstrike = overstrike;
-    screen.saved_overstrike = saved_overstrike;
 
     // Active rows: swap each freshly-built line for the snapshot one.
     for (screen.active) |*ln| {
@@ -1358,16 +1383,15 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
     // v8 tail: older snapshots intentionally keep Screen.init defaults
     // (and the derived prompt-ring head above).
     if (version >= 8) {
-        screen.saved_row = try src.int(u16);
-        screen.saved_col = try src.int(u16);
-        screen.saved_style = try src.int(u16);
-        if (screen.saved_style >= n_styles) return error.BadSnapshot;
-        screen.saved_origin = try src.strictBoolean();
-        screen.saved_autowrap = try src.strictBoolean();
-        screen.saved_charset_g0 = std.enums.fromInt(Screen.Charset, try src.byte()) orelse return error.BadSnapshot;
-        screen.saved_charset_g1 = std.enums.fromInt(Screen.Charset, try src.byte()) orelse return error.BadSnapshot;
-        screen.saved_active_charset = std.enums.fromInt(Screen.ActiveCharset, try src.byte()) orelse return error.BadSnapshot;
-        screen.saved_link_id = try src.byte();
+        screen.saved = try src.savedCursor(n_styles);
+        screen.saved.overstrike = saved_overstrike;
+        // Historical writers could leave a pre-resize position out of bounds.
+        if (version < 15) {
+            screen.saved.row = @min(screen.saved.row, rows - 1);
+            screen.saved.col = @min(screen.saved.col, cols - 1);
+            // Older bodies cannot distinguish an explicit default save from reset.
+            screen.saved.explicit = !std.meta.eql(screen.saved, Screen.SavedCursor{});
+        }
 
         screen.charset_g0 = std.enums.fromInt(Screen.Charset, try src.byte()) orelse return error.BadSnapshot;
         screen.charset_g1 = std.enums.fromInt(Screen.Charset, try src.byte()) orelse return error.BadSnapshot;
@@ -1529,6 +1553,24 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
         }
     }
 
+    if (version >= 15) {
+        screen.saved.explicit = try src.strictBoolean();
+        screen.saved.pending_wrap = try src.strictBoolean();
+        if (!screen.saved.explicit and !std.meta.eql(screen.saved, Screen.SavedCursor{})) return error.BadSnapshot;
+        if (try src.strictBoolean()) {
+            if (screen.alt == null) return error.BadSnapshot;
+            var saved = try src.savedCursor(n_styles);
+            saved.explicit = true;
+            saved.overstrike = try src.strictBoolean();
+            saved.pending_wrap = try src.strictBoolean();
+            screen.alt_saved = saved;
+        }
+        for ([_]?Screen.SavedCursor{ screen.saved, screen.alt_saved }) |slot| {
+            const saved = slot orelse continue;
+            if (saved.row >= rows or saved.col >= cols or (saved.pending_wrap and saved.col != cols - 1))
+                return error.BadSnapshot;
+        }
+    }
     if (version >= 8) try validateLinkState(screen);
     if (version >= 8 and src.pos != src.bytes.len) return error.BadSnapshot;
 
@@ -1626,16 +1668,8 @@ fn expectScreensEqual(expected: *const Screen, actual: *const Screen) !void {
 
     try testing.expectEqual(expected.row, actual.row);
     try testing.expectEqual(expected.col, actual.col);
-    try testing.expectEqual(expected.saved_row, actual.saved_row);
-    try testing.expectEqual(expected.saved_col, actual.saved_col);
-    try testing.expectEqual(expected.saved_style, actual.saved_style);
-    try testing.expectEqual(expected.saved_origin, actual.saved_origin);
-    try testing.expectEqual(expected.saved_autowrap, actual.saved_autowrap);
-    try testing.expectEqual(expected.saved_charset_g0, actual.saved_charset_g0);
-    try testing.expectEqual(expected.saved_charset_g1, actual.saved_charset_g1);
-    try testing.expectEqual(expected.saved_active_charset, actual.saved_active_charset);
-    try testing.expectEqual(expected.saved_link_id, actual.saved_link_id);
-    try testing.expectEqual(expected.saved_overstrike, actual.saved_overstrike);
+    try testing.expectEqual(expected.saved, actual.saved);
+    try testing.expectEqual(expected.alt_saved, actual.alt_saved);
     try testing.expectEqual(expected.cur_style, actual.cur_style);
     try testing.expectEqual(expected.overstrike, actual.overstrike);
     try testing.expectEqual(expected.scroll_top, actual.scroll_top);
@@ -2232,10 +2266,10 @@ test "snapshot: v8 interpreter state stays aligned after attach" {
     try testing.expectEqual(@as(u8, 3), h.screen.kitty_kbd_flags);
     try testing.expectEqual(@as(u8, 5), h.screen.kitty_kbd_other_flags);
     try testing.expectEqual(@as(u16, 1), h.screen.prompt_marks_head);
-    const main_row = h.screen.saved_row;
-    const main_col = h.screen.saved_col;
-    const main_style = h.screen.saved_style;
-    const main_link = h.screen.saved_link_id;
+    const main_row = h.screen.saved.row;
+    const main_col = h.screen.saved.col;
+    const main_style = h.screen.saved.style;
+    const main_link = h.screen.saved.link_id;
     const alt_style = h.screen.cur_style;
     const alt_link = h.screen.current_link_id;
 
@@ -2553,15 +2587,16 @@ test "snapshot: v7 interpreter omissions restore documented defaults" {
     h.feed("\x1b[31mX\x1b]8;;https://saved.invalid\x07");
     h.feed("\x1b]0;outer\x07\x1b[22t\x1b]0;inner\x07\x1b]133;A\x07");
 
-    h.screen.saved_row = 2;
-    h.screen.saved_col = 10;
-    h.screen.saved_style = h.screen.cur_style;
-    h.screen.saved_origin = true;
-    h.screen.saved_autowrap = false;
-    h.screen.saved_charset_g0 = .dec_graphics;
-    h.screen.saved_charset_g1 = .dec_graphics;
-    h.screen.saved_active_charset = .g1;
-    h.screen.saved_link_id = h.screen.current_link_id;
+    h.screen.saved.explicit = true;
+    h.screen.saved.row = 2;
+    h.screen.saved.col = 10;
+    h.screen.saved.style = h.screen.cur_style;
+    h.screen.saved.origin = true;
+    h.screen.saved.autowrap = false;
+    h.screen.saved.charset_g0 = .dec_graphics;
+    h.screen.saved.charset_g1 = .dec_graphics;
+    h.screen.saved.active_charset = .g1;
+    h.screen.saved.link_id = h.screen.current_link_id;
     h.screen.charset_g0 = .dec_graphics;
     h.screen.charset_g1 = .dec_graphics;
     h.screen.active_charset = .g1;
@@ -2591,15 +2626,15 @@ test "snapshot: v7 interpreter omissions restore documented defaults" {
     const restored = try restore(a, &pool, body.items);
     defer restored.deinit();
 
-    try testing.expectEqual(@as(u16, 0), restored.saved_row);
-    try testing.expectEqual(@as(u16, 0), restored.saved_col);
-    try testing.expectEqual(@as(u16, 0), restored.saved_style);
-    try testing.expect(!restored.saved_origin);
-    try testing.expect(restored.saved_autowrap);
-    try testing.expectEqual(Screen.Charset.ascii, restored.saved_charset_g0);
-    try testing.expectEqual(Screen.Charset.ascii, restored.saved_charset_g1);
-    try testing.expectEqual(Screen.ActiveCharset.g0, restored.saved_active_charset);
-    try testing.expectEqual(@as(u8, 0), restored.saved_link_id);
+    try testing.expectEqual(@as(u16, 0), restored.saved.row);
+    try testing.expectEqual(@as(u16, 0), restored.saved.col);
+    try testing.expectEqual(@as(u16, 0), restored.saved.style);
+    try testing.expect(!restored.saved.origin);
+    try testing.expect(restored.saved.autowrap);
+    try testing.expectEqual(Screen.Charset.ascii, restored.saved.charset_g0);
+    try testing.expectEqual(Screen.Charset.ascii, restored.saved.charset_g1);
+    try testing.expectEqual(Screen.ActiveCharset.g0, restored.saved.active_charset);
+    try testing.expectEqual(@as(u8, 0), restored.saved.link_id);
     try testing.expectEqual(Screen.Charset.ascii, restored.charset_g0);
     try testing.expectEqual(Screen.Charset.ascii, restored.charset_g1);
     try testing.expectEqual(Screen.ActiveCharset.g0, restored.active_charset);
@@ -2891,6 +2926,107 @@ test "snapshot: alt screen state survives" {
         defer a.free(txt);
         try testing.expect(std.mem.indexOf(u8, txt, "altscreen") != null);
     }
+}
+
+test "snapshot: alt DECRC and 1049 restore distinct saved cursors after attach" {
+    const a = testing.allocator;
+    var h = try Harness.init(a, 4, 4);
+    defer h.deinit();
+    h.feed("main\x1b[31m\x1b]8;;https://main.invalid\x07\x1b[?1049h");
+    h.feed("\x1b[3;1Haway\x1b[35m\x1b[32m\x1b]8;;https://alt.invalid\x07\x1b(0\x1b[?20h\x1b7");
+    h.feed("\x1b[H\x1b[m\x1b(B\x1b]8;;\x07");
+    h.screen.compactStylePool();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try serialize(h.screen, &body, a);
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    const client = try restore(a, &pool, body.items);
+    defer client.deinit();
+    try expectScreensEqual(h.screen, client);
+    var pair = PairFeeder.init(a, h.screen, client);
+    defer pair.deinit();
+    pair.feed("\x1b8");
+    try expectScreensEqual(h.screen, client);
+    try testing.expect(client.pending_wrap and client.overstrike);
+    try testing.expectEqual(@as(u16, 2), client.row);
+    try testing.expectEqual(Screen.Charset.dec_graphics, client.charset_g0);
+    try testing.expectEqual(@as(u8, 2), pool.get(client.cur_style).fg.palette);
+    try testing.expectEqualStrings("https://alt.invalid", client.linkUri(client.current_link_id).?);
+    pair.feed("\x1b[?1049l");
+    try expectScreensEqual(h.screen, client);
+    try testing.expect(client.pending_wrap and !client.overstrike);
+    try testing.expectEqual(@as(u16, 0), client.row);
+    try testing.expectEqual(Screen.Charset.ascii, client.charset_g0);
+    try testing.expectEqual(@as(u8, 1), pool.get(client.cur_style).fg.palette);
+    try testing.expectEqualStrings("https://main.invalid", client.linkUri(client.current_link_id).?);
+    pair.feed("!");
+    try expectScreensEqual(h.screen, client);
+    try testing.expectEqual(@as(u32, '!'), client.active[1].cells[0].rune);
+}
+
+test "snapshot: a saved viewport origin still tracks its text after attach" {
+    const a = testing.allocator;
+    var h = try Harness.init(a, 8, 2);
+    defer h.deinit();
+    h.feed("abcdefghi\x1b[1;5H\x1b7");
+    try h.screen.resize(4, 2);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try serialize(h.screen, &body, a);
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    const client = try restore(a, &pool, body.items);
+    defer client.deinit();
+    try h.screen.resize(8, 2);
+    try client.resize(8, 2);
+    var pair = PairFeeder.init(a, h.screen, client);
+    defer pair.deinit();
+    pair.feed("\x1b8X");
+    try expectScreensEqual(h.screen, client);
+    try testing.expectEqual(@as(u32, 'X'), client.active[0].cells[4].rune);
+}
+
+test "snapshot: v14 receives only the main save and v15 validates the extra slot" {
+    const a = testing.allocator;
+    var h = try Harness.init(a, 8, 4);
+    defer h.deinit();
+    h.feed("main\x1b[?1049h\x1b[3;2H\x1b7\x1b[H");
+    var old: std.ArrayList(u8) = .empty;
+    defer old.deinit(a);
+    try serializeVersion(h.screen, &old, a, negotiateVersion(6, 14, true));
+    try testing.expectEqual(@as(u32, 14), std.mem.readInt(u32, old.items[0..4], .little));
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    const legacy = try restore(a, &pool, old.items);
+    defer legacy.deinit();
+    try testing.expect(legacy.alt_saved == null);
+    try testing.expectEqual(h.screen.saved, legacy.saved);
+    var pair = PairFeeder.init(a, h.screen, legacy);
+    defer pair.deinit();
+    pair.feed("\x1b8");
+    try testing.expectEqual(@as(u16, 2), h.screen.row);
+    try testing.expectEqual(@as(u16, 0), legacy.row);
+    try testing.expectEqual(@as(u16, 4), legacy.col);
+    pair.feed("\x1b[H");
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try serializeVersion(h.screen, &body, a, 15);
+    const tail = old.items.len;
+    try testing.expectEqualSlices(u8, old.items[4..], body.items[4..tail]);
+    try testing.expectEqual(tail + 17, body.items.len);
+    try testing.expectError(error.Truncated, restore(a, &pool, body.items[0 .. tail + 16]));
+    // Presence, row, style, charset, link, overstrike and wrap must be valid.
+    for ([_]usize{ 0, 2, 3, 7, 11, 14, 15, 16 }) |offset| {
+        const byte = &body.items[tail + offset];
+        const original = byte.*;
+        defer byte.* = original;
+        byte.* = 255;
+        try testing.expectError(error.BadSnapshot, restore(a, &pool, body.items));
+    }
+    pair.feed("\x1b[?1049l!");
+    try testing.expectEqual(@as(u32, '!'), legacy.active[0].cells[4].rune);
 }
 
 test "snapshot: corrupt input errors cleanly" {
@@ -3490,7 +3626,7 @@ fn expectSameOverlays(expected: *const Screen, actual: *const Screen) !void {
         }
     }
     try testing.expectEqual(expected.overstrike, actual.overstrike);
-    try testing.expectEqual(expected.saved_overstrike, actual.saved_overstrike);
+    try testing.expectEqual(expected.saved.overstrike, actual.saved.overstrike);
 }
 
 /// Red `AB`, overstruck with green `//` via SGR 8:7, a blue `x` via
@@ -3514,7 +3650,7 @@ test "snapshot: overstrike layers and flags reach a mirror through the wire and 
     try testing.expect(daemon_pool.hasOverlays());
     try testing.expectEqual(@as(u21, '/'), daemon_pool.overlaysOf(daemon.active[0].cells[1].style_ref)[0].cp);
     try testing.expectEqual(@as(u21, 'x'), daemon_pool.overlaysOf(daemon.active[0].cells[3].style_ref)[0].cp);
-    try testing.expect(!daemon.overstrike and daemon.saved_overstrike);
+    try testing.expect(!daemon.overstrike and daemon.saved.overstrike);
     try expectSameOverlays(daemon, mirror);
     // The flag itself crosses too (sub-parameter and private mode).
     feeder.feed("\x1b[8:7m");
@@ -3549,7 +3685,7 @@ test "snapshot: a pre-overstrike body restores with no layers" {
         const old = try restore(a, &pool, old_body.items);
         defer old.deinit();
         try testing.expect(!pool.hasOverlays());
-        try testing.expect(!old.overstrike and !old.saved_overstrike);
+        try testing.expect(!old.overstrike and !old.saved.overstrike);
         try testing.expectEqual(@as(u32, 'A'), old.active[0].cells[0].rune);
     }
 }
