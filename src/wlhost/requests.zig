@@ -830,8 +830,13 @@ pub fn request(self: *Compositor, hdr: wire.Header, body: []const u8) Error!void
         },
         2 => { // destroy
             if (hdr.object == self.host_drag.offer) self.host_drag.free(self.allocator);
-            if (hdr.object == self.drag.offer) self.drag.offer = 0;
-            if (self.drag.dropped and !self.drag.active) self.drag = .{};
+            if (hdr.object == self.drag.offer) {
+                if (self.drag.dropped) {
+                    self.drag = .{};
+                } else {
+                    self.drag.retireOffer();
+                }
+            }
             try self.destroyObject(hdr.object);
         },
         3 => { // finish — dnd transfer complete
@@ -857,6 +862,9 @@ pub fn request(self: *Compositor, hdr: wire.Header, body: []const u8) Error!void
                     2 // move
                 else
                     0;
+                // GTK renegotiates in response to offer.action. Echoing an
+                // unchanged result would keep that exchange alive forever.
+                if (self.drag.action == chosen) return;
                 self.drag.action = chosen;
                 var obuf: [16]u8 = undefined;
                 var ob = wire.Builder.init(&obuf, hdr.object, 2); // action
@@ -1275,6 +1283,7 @@ pub fn surfaceRequest(self: *Compositor, hdr: wire.Header, it: *wire.ArgIter) Er
     const surf = self.surfaces.getPtr(hdr.object) orelse return Error.Protocol;
     switch (hdr.opcode) {
         0 => { // destroy
+            try self.deactivateConstraints(hdr.object, true);
             if (surf.toplevel != 0) self.notifyGone(hdr.object);
             if (surf.popup != 0) {
                 if (self.grabbed_popup == hdr.object) self.grabbed_popup = 0;
@@ -1297,17 +1306,10 @@ pub fn surfaceRequest(self: *Compositor, hdr: wire.Header, it: *wire.ArgIter) Er
                 if (parent != 0 and self.surfaces.contains(parent))
                     self.keyboardEnter(parent) catch {};
             }
-            // Constraints on a dead surface are defunct (their
-            // objects survive until the client destroys them).
-            var cit = self.constraints.valueIterator();
-            while (cit.next()) |con| {
-                if (con.sid == hdr.object) con.active = false;
-            }
             if (self.drag.active and
                 (self.drag.focus == hdr.object or self.drag.origin == hdr.object))
             {
-                self.drag.focus = 0;
-                try self.dragDrop(); // cancels (focus is gone)
+                try self.cancelDrag();
             }
             surf.freeOwned(self.allocator);
             _ = self.surfaces.remove(hdr.object);

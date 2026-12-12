@@ -347,8 +347,14 @@ const Drag = struct {
     /// Server-created wl_data_offer mirroring the drag source.
     offer: u32 = 0,
     accepted: bool = false,
-    /// Negotiated dnd action (1 copy, 2 move, 4 ask; 0 = none yet).
-    action: u32 = 0,
+    /// Null until this offer's first negotiation; zero is an announced rejection.
+    action: ?u32 = null,
+
+    pub fn retireOffer(self: *Drag) void {
+        self.offer = 0;
+        self.accepted = false;
+        self.action = null;
+    }
 };
 
 /// What we advertise — deliberately low versions: nothing here
@@ -1005,7 +1011,7 @@ pub const Compositor = struct {
     pub fn pointerLeave(self: *Compositor) Error!void {
         if (self.drag.active) return self.dragLeave();
         if (self.pointer_focus == 0) return;
-        try self.deactivateConstraints(self.pointer_focus);
+        try self.deactivateConstraints(self.pointer_focus, false);
         const serial = self.nextSerial();
         for (self.pointers.items) |p| {
             var buf: [16]u8 = undefined;
@@ -1177,16 +1183,16 @@ pub const Compositor = struct {
         }
     }
 
-    /// Pointer focus left `sid`: deactivate; oneshot constraints
-    /// become defunct (removed from the map, object id stays alive
-    /// until the client destroys it).
-    fn deactivateConstraints(self: *Compositor, sid: u32) Error!void {
-        var defunct: [8]u32 = undefined;
-        var n_defunct: usize = 0;
+    /// Persistent constraints survive a leave, but never surface id reuse.
+    pub fn deactivateConstraints(self: *Compositor, sid: u32, destroyed: bool) Error!void {
         var it = self.constraints.iterator();
         while (it.next()) |e| {
             const con = e.value_ptr;
-            if (con.sid != sid or !con.active) continue;
+            if (con.sid != sid) continue;
+            // Defunct objects still accept destroy via the object table.
+            const defunct = destroyed or (con.active and con.lifetime == 1);
+            defer if (defunct) self.constraints.removeByPtr(e.key_ptr);
+            if (!con.active) continue;
             con.active = false;
             var buf: [8]u8 = undefined;
             var b = wire.Builder.init(&buf, e.key_ptr.*, 1); // unlocked / unconfined
@@ -1194,12 +1200,7 @@ pub const Compositor = struct {
             if (con.kind == 0) {
                 if (self.view.pointer_locked) |cb| cb(self.view.ctx, sid, false);
             }
-            if (con.lifetime == 1 and n_defunct < defunct.len) {
-                defunct[n_defunct] = e.key_ptr.*;
-                n_defunct += 1;
-            }
         }
-        for (defunct[0..n_defunct]) |id| _ = self.constraints.remove(id);
     }
 
     pub fn keyboardEnter(self: *Compositor, sid: u32) Error!void {
@@ -1484,10 +1485,8 @@ pub const Compositor = struct {
             try self.send(try b.finish());
         }
         self.drag.focus = 0;
-        self.drag.accepted = false;
-        self.drag.action = 0;
         // The offer is defunct once left; the client destroys it.
-        self.drag.offer = 0;
+        self.drag.retireOffer();
     }
 
     fn dragMotion(self: *Compositor, x: f64, y: f64) Error!void {
@@ -1508,7 +1507,7 @@ pub const Compositor = struct {
     /// (and, at ddm v3, an action was negotiated), else cancel.
     pub fn dragDrop(self: *Compositor) Error!void {
         const can_drop = self.drag.focus != 0 and self.drag.accepted and
-            (self.ddm_version < 3 or self.drag.action != 0);
+            (self.ddm_version < 3 or (self.drag.action orelse 0) != 0);
         if (can_drop) {
             for (self.data_devices.items) |dev| {
                 var buf: [8]u8 = undefined;
@@ -1536,18 +1535,21 @@ pub const Compositor = struct {
             }
             self.drag.focus = 0;
             self.drag.accepted = false;
-            self.drag.action = 0;
             self.drag.active = false;
             self.drag.dropped = true; // receive/finish still route
         } else {
-            try self.dragLeave();
-            if (self.drag.source != 0) {
-                var buf: [8]u8 = undefined;
-                var b = wire.Builder.init(&buf, self.drag.source, 2); // cancelled
-                try self.send(try b.finish());
-            }
-            self.drag = .{};
+            try self.cancelDrag();
         }
+    }
+
+    pub fn cancelDrag(self: *Compositor) Error!void {
+        try self.dragLeave();
+        if (self.drag.source != 0) {
+            var buf: [8]u8 = undefined;
+            var b = wire.Builder.init(&buf, self.drag.source, 2); // cancelled
+            try self.send(try b.finish());
+        }
+        self.drag = .{};
     }
 
     /// View → client: the user dropped host data onto surface `sid`
@@ -2940,7 +2942,7 @@ pub const Compositor = struct {
         try putU32(&out, a, self.drag.focus);
         try putU32(&out, a, self.drag.offer);
         try putU8(&out, a, @intFromBool(self.drag.accepted));
-        try putU32(&out, a, self.drag.action);
+        try putU32(&out, a, self.drag.action orelse 0);
 
         try putU32(&out, a, @intCast(self.rel_pointers.items.len));
         for (self.rel_pointers.items) |rp| {
@@ -3246,7 +3248,10 @@ pub const Compositor = struct {
             self.drag.focus = try r.u32v();
             self.drag.offer = try r.u32v();
             self.drag.accepted = try r.u8v() != 0;
-            self.drag.action = try r.u32v();
+            // State sync predates the distinction between unnegotiated and
+            // rejected. Allow one fresh rejection after restoring zero.
+            const action = try r.u32v();
+            self.drag.action = if (action == 0) null else action;
 
             const n_rel = try r.u32v();
             for (0..n_rel) |_| {
@@ -6060,6 +6065,25 @@ test "relative pointer + pointer lock: locked suppresses absolute motion" {
         .{ 8, 1 }, .{ 8, 5 }, // leave + frame
     };
     try t.expectEqualSlices([2]u32, &leave_expect, evs.items);
+
+    // The persistent lock object can outlive its surface, but must
+    // neither keep the cursor hidden nor follow a recycled surface id.
+    try comp.pointerEnter(7, 5, 5);
+    try t.expect(tv.locked);
+    var destroy = wire.Builder.init(&buf, 7, 0);
+    try req(&comp, try destroy.finish());
+    try t.expect(!tv.locked);
+    var create = wire.Builder.init(&buf, 4, 0);
+    create.putNewId(7);
+    try req(&comp, try create.finish());
+    comp.clearOut();
+    try comp.pointerEnter(7, 1, 1);
+    try comp.pointerMotion(2, 2);
+    evs.clearRetainingCapacity();
+    try drainEvents(&comp, &evs);
+    try t.expectEqualSlices([2]u32, &.{ .{ 8, 0 }, .{ 8, 5 }, .{ 8, 2 }, .{ 9, 0 }, .{ 8, 5 } }, evs.items);
+    var unlock = wire.Builder.init(&buf, 10, 0);
+    try req(&comp, try unlock.finish());
 }
 
 test "primary selection: offer both ways + receive routing" {
@@ -6171,6 +6195,50 @@ test "text-input v3: enable/commit gates IM, commit_string + done" {
     try t.expectEqual(@as(usize, 2), tv.text_flips);
 }
 
+test "destroying an accepted offer before release cancels instead of dropping" {
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    try comp.data_devices.append(t.allocator, 6);
+    comp.drag = .{ .active = true, .origin = 4, .source = 7 };
+    try comp.dragEnter(5, 1, 1);
+    comp.drag.accepted = true;
+    comp.drag.action = 1;
+    comp.clearOut();
+    var buf: [8]u8 = undefined;
+    var destroy = wire.Builder.init(&buf, comp.drag.offer, 2);
+    try req(&comp, try destroy.finish());
+    try comp.pointerButton(0x110, false);
+    var evs: std.ArrayList([2]u32) = .empty;
+    defer evs.deinit(t.allocator);
+    try drainEvents(&comp, &evs);
+    try t.expectEqualSlices([2]u32, &.{ .{ 6, 2 }, .{ 7, 2 } }, evs.items);
+}
+
+test "destroying a drag origin leaves the live destination before cancelling" {
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    var buf: [32]u8 = undefined;
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
+    for ([_]u32{ 4, 5 }) |sid| {
+        var create = wire.Builder.init(&buf, 3, 0);
+        create.putNewId(sid);
+        try req(&comp, try create.finish());
+    }
+    try comp.data_devices.append(t.allocator, 6);
+    comp.drag = .{ .active = true, .origin = 4, .focus = 5, .source = 7, .accepted = true, .action = 1 };
+    comp.clearOut();
+    var destroy = wire.Builder.init(&buf, 4, 0);
+    try req(&comp, try destroy.finish());
+    var evs: std.ArrayList([2]u32) = .empty;
+    defer evs.deinit(t.allocator);
+    try drainEvents(&comp, &evs);
+    try t.expectEqualSlices([2]u32, &.{ .{ 6, 2 }, .{ 7, 2 }, .{ 1, 1 } }, evs.items);
+    try t.expect(!comp.drag.active and !comp.drag.dropped);
+}
+
 test "within-app dnd: start_drag through drop, transfer, finish" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
@@ -6215,7 +6283,7 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
         try req(&comp, try b.finish());
     }
     try t.expect(comp.drag.active);
-    const offer_id = comp.drag.offer;
+    var offer_id = comp.drag.offer;
     try t.expect(offer_id != 0);
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
@@ -6235,11 +6303,46 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
     try drainEvents(&comp, &evs);
     try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 8, 3 }}, evs.items);
 
+    // GTK answers action events with set_actions again. Only the first
+    // result (even NONE) and real transitions may notify either endpoint.
+    const negotiation = struct { mask: u32, preferred: u32, announce: ?u32 };
+    for ([_]negotiation{
+        .{ .mask = 0, .preferred = 0, .announce = 0 },
+        .{ .mask = 0, .preferred = 0, .announce = null },
+        .{ .mask = 3, .preferred = 2, .announce = 2 },
+        .{ .mask = 3, .preferred = 2, .announce = null },
+        .{ .mask = 2, .preferred = 0, .announce = null },
+        .{ .mask = 3, .preferred = 1, .announce = 1 },
+        .{ .mask = 0, .preferred = 0, .announce = 0 },
+        .{ .mask = 1, .preferred = 1, .announce = 1 },
+    }) |step| {
+        var b = wire.Builder.init(&buf, offer_id, 4);
+        b.putUint(step.mask);
+        b.putUint(step.preferred);
+        try req(&comp, try b.finish());
+        if (step.announce) |action| {
+            try expectEventWords(&comp, offer_id, 2, &.{action});
+            try expectEventWords(&comp, 7, 5, &.{action});
+            evs.clearRetainingCapacity();
+            try drainEvents(&comp, &evs);
+            try t.expectEqual(@as(usize, 2), evs.items.len);
+        } else try t.expectEqual(@as(usize, 0), comp.takeOut().len);
+    }
+
+    // The same COPY is a first announcement again on a new offer.
+    try comp.dragLeave();
+    const retired_offer = offer_id;
+    try comp.dragEnter(6, 10, 10);
+    try t.expect(comp.drag.offer != 0 and comp.drag.offer != offer_id);
+    offer_id = comp.drag.offer;
+    comp.clearOut();
     { // target negotiates: set_actions + accept
         var b = wire.Builder.init(&buf, offer_id, 4); // set_actions(copy, copy)
         b.putUint(1);
         b.putUint(1);
         try req(&comp, try b.finish());
+        try expectEventWords(&comp, offer_id, 2, &.{1});
+        try expectEventWords(&comp, 7, 5, &.{1});
         var b2 = wire.Builder.init(&buf, offer_id, 0); // accept
         b2.putUint(99);
         b2.putString("text/uri-list");
@@ -6269,6 +6372,10 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
         .{ 8, 2 }, // dd leave
     };
     try t.expectEqualSlices([2]u32, &drop_expect, evs.items);
+
+    // A delayed destroy from the previous enter must not sever this transfer.
+    var retire = wire.Builder.init(&buf, retired_offer, 2);
+    try req(&comp, try retire.finish());
 
     { // receive routes to the SOURCE via a dnd_send unit
         var b = wire.Builder.init(&buf, offer_id, 1);
