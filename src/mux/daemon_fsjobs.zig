@@ -194,6 +194,18 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
             return;
         }
     }
+    // Stages are journaled per job id, so a resumable copy that names only
+    // its paths (MCP file_copy, fsdrive callers without a transfer_token)
+    // would otherwise mint a fresh job and restart from zero, leaving the
+    // failed attempt's hidden stage behind until that job is pruned.
+    if (op == .copy and r.@"resume" and !r.cancel_requested) {
+        if (failedCopyFor(self.fs_jobs.items, r.path, r.to, r.no_replace)) |failed| {
+            if (restartFsJobFromJournal(self, cl, failed, r.client_token)) |replacement| {
+                queueFsJobStartReply(self, cl, r.req, replacement);
+                return;
+            }
+        }
+    }
     if (r.cancel_requested)
         return fsReplyErr(cl, r.req, "canceled transfer has no durable coordinator job to recover");
     var source_owner: ?*FsJob = null;
@@ -241,6 +253,18 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
     }
     self.next_fs_job_id = job.id +| 1;
     cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .job = job.id });
+}
+
+/// The newest failed resumable copy of exactly `src` to `dst`, whose journal owns the retained stage.
+fn failedCopyFor(jobs: []const *FsJob, src: []const u8, dst: []const u8, no_replace: bool) ?*FsJob {
+    var found: ?*FsJob = null;
+    for (jobs) |job| {
+        if (job.ephemeral or job.op != .copy or job.state != .failed or !job.resumable) continue;
+        if (job.no_replace != no_replace) continue;
+        if (!std.mem.eql(u8, job.src, src) or !std.mem.eql(u8, job.dst, dst)) continue;
+        if (found == null or job.id > found.?.id) found = job;
+    }
+    return found;
 }
 
 /// Respawn a terminally-failed transfer job from its journal, keeping
@@ -1947,4 +1971,29 @@ test "copy cancellation retries journal and cleanup failures before acknowledgin
     const saved = try fsjournal.load(t.allocator, path);
     defer saved.deinit();
     try t.expectEqualStrings("canceled", saved.value.state);
+}
+
+test "a path-only resumable copy finds the newest failed attempt that owns its stage" {
+    const t = std.testing;
+    var empty: [0]u8 = .{};
+    var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = &empty };
+    defer {
+        for (d.fs_jobs.items) |job| job.deinit(false);
+        d.fs_jobs.deinit(t.allocator);
+    }
+    const Case = struct { id: u64, dst: []const u8, state: FsJob.State, @"resume": bool = true, no_replace: bool = false };
+    for ([_]Case{
+        .{ .id = 3, .dst = "/d/big", .state = .failed },
+        .{ .id = 5, .dst = "/d/big", .state = .failed },
+        .{ .id = 6, .dst = "/d/big", .state = .failed, .@"resume" = false },
+        .{ .id = 7, .dst = "/d/big", .state = .failed, .no_replace = true },
+        .{ .id = 8, .dst = "/d/big", .state = .done },
+        .{ .id = 9, .dst = "/d/other", .state = .failed },
+    }) |case| {
+        _ = restoredFsJob(&d, .{ .op = "copy", .id = case.id, .src = "/s/big", .dst = case.dst, .@"resume" = case.@"resume", .no_replace = case.no_replace }, .copy, case.state) orelse return error.OutOfMemory;
+    }
+    try t.expectEqual(@as(u64, 5), failedCopyFor(d.fs_jobs.items, "/s/big", "/d/big", false).?.id);
+    try t.expectEqual(@as(u64, 7), failedCopyFor(d.fs_jobs.items, "/s/big", "/d/big", true).?.id);
+    try t.expect(failedCopyFor(d.fs_jobs.items, "/s/big", "/d/none", false) == null);
+    try t.expect(failedCopyFor(d.fs_jobs.items, "/s/other", "/d/big", false) == null);
 }

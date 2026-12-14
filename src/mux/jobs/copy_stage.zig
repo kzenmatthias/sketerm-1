@@ -90,7 +90,9 @@ pub const Journal = struct {
         const root = try self.directory(&buf);
         const rc = c.mkdir(root, 0o700);
         if (rc != 0 and std.posix.errno(rc) != .EXIST) return error.CreateReceipts;
-        try atomicwrite.writeFileExact(try self.path(link, dst, &buf), writer.buffered(), 0o600);
+        // Not durable: power loss can only orphan an unsynced stage, and two
+        // extra fsyncs per file doubled the cost of small-file tree copies.
+        try atomicwrite.writeCacheFile(try self.path(link, dst, &buf), writer.buffered(), 0o600);
     }
 
     /// Never adopt or remove a name that no longer identifies our stage.
