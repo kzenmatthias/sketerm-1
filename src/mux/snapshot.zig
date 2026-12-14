@@ -1556,7 +1556,9 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
     if (version >= 15) {
         screen.saved.explicit = try src.strictBoolean();
         screen.saved.pending_wrap = try src.strictBoolean();
-        if (!screen.saved.explicit and !std.meta.eql(screen.saved, Screen.SavedCursor{})) return error.BadSnapshot;
+        // Cross-field invariants are normalised, not rejected: a producer bug
+        // must cost a slightly wrong DECRC, never a session that cannot attach.
+        if (!screen.saved.explicit) screen.saved = .{};
         if (try src.strictBoolean()) {
             if (screen.alt == null) return error.BadSnapshot;
             var saved = try src.savedCursor(n_styles);
@@ -1565,11 +1567,8 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
             saved.pending_wrap = try src.strictBoolean();
             screen.alt_saved = saved;
         }
-        for ([_]?Screen.SavedCursor{ screen.saved, screen.alt_saved }) |slot| {
-            const saved = slot orelse continue;
-            if (saved.row >= rows or saved.col >= cols or (saved.pending_wrap and saved.col != cols - 1))
-                return error.BadSnapshot;
-        }
+        try normaliseSaved(&screen.saved, rows, cols);
+        if (screen.alt_saved) |*saved| try normaliseSaved(saved, rows, cols);
     }
     if (version >= 8) try validateLinkState(screen);
     if (version >= 8 and src.pos != src.bytes.len) return error.BadSnapshot;
@@ -1581,6 +1580,12 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
         .target_pool = pool,
         .pool_allocator = pool.allocator,
     };
+}
+
+/// An out-of-grid saved cursor is corrupt; a pending wrap off the last column is only dropped.
+fn normaliseSaved(saved: *Screen.SavedCursor, rows: u16, cols: u16) error{BadSnapshot}!void {
+    if (saved.row >= rows or saved.col >= cols) return error.BadSnapshot;
+    if (saved.col != cols - 1) saved.pending_wrap = false;
 }
 
 /// Restores a snapshot into a new Screen and replaces `pool` on success.
