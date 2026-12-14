@@ -1126,9 +1126,17 @@ pub const ToastGate = struct {
 
 fn reportConfigPersistError(self: *Window, err: anyerror) void {
     self.config.save_failed = true;
+    // Sidebar widths and web filters persist too; only name Preferences when it is open.
+    const prefs_open = @import("prefs.zig").isOpenForWindow(@ptrCast(self));
     const notice: ?[:0]const u8 = switch (err) {
-        error.ConfigChanged => "Config changed on disk. Edits are active but unsaved. Note your changes, close Preferences, reload config and reapply them.",
-        error.ConfigUnreadable, error.ConfigNotLoaded => "Could not read the config. Edits are active but unsaved. Note your changes, restore access, close Preferences, reload config and reapply them.",
+        error.ConfigChanged => if (prefs_open)
+            "Config changed on disk. Edits are active but unsaved. Note your changes, close Preferences, reload config and reapply them."
+        else
+            "Config changed on disk, so a setting change was applied but not saved. Reload config to pick up the file, then reapply it.",
+        error.ConfigUnreadable, error.ConfigNotLoaded => if (prefs_open)
+            "Could not read the config. Edits are active but unsaved. Note your changes, restore access, close Preferences, reload config and reapply them."
+        else
+            "Could not read the config, so a setting change was applied but not saved. Restore access, reload config, then reapply it.",
         else => null,
     };
     std.debug.print("sketerm: prefs persist failed: {s}\n", .{notice orelse @errorName(err)});

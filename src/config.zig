@@ -1662,7 +1662,12 @@ pub const Config = struct {
 
     /// Read and parse one config file, env overrides included.
     ///
-    /// The watcher must ignore a temporary deletion during an editor save.
+    /// Unlike `loadWithOverride` an unreadable file is an ERROR, not
+    /// "use defaults": a LIVE reload that raced an editor's rename would
+    /// otherwise silently reset every setting, so the watcher must ignore a
+    /// temporary deletion. A file over `MAX_FILE_BYTES` is refused the same
+    /// way rather than parsed in part: a truncated file changes meaning
+    /// silently, and `save` could never have written one.
     pub fn loadFromPath(allocator: std.mem.Allocator, path: []const u8) LoadError!Config {
         const bytes = readfile.cappedAlloc(allocator, path, MAX_FILE_BYTES) catch |err| switch (err) {
             error.PathTooLong => return error.PathTooLong,

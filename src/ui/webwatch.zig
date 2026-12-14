@@ -76,7 +76,7 @@ pub const Watch = struct {
         face: *webface.WebFace,
     };
 
-    // Keep an existing destination viewer first for ordinary Watch actions.
+    /// Keep an existing destination viewer first for ordinary Watch actions.
     fn register(self: *Watch, win: *Window) void {
         self.win = win;
         var link = &win.web_watches;
@@ -94,7 +94,7 @@ pub const Watch = struct {
             }
             link = &w.next;
         }
-        unreachable;
+        std.debug.print("sketerm: web watch was not registered on its window\n", .{});
     }
 
     fn pageByView(self: *Watch, view: u32) ?*Page {
@@ -284,7 +284,7 @@ pub const Watch = struct {
 /// Called after severFaces, while panes still exist; an empty helper never created a face.
 pub fn deinitWindow(win: *Window) void {
     while (win.web_watches) |w| {
-        std.debug.assert(w.pages.items.len == 0);
+        if (w.pages.items.len != 0) std.debug.print("sketerm: web watch torn down with {d} live pages\n", .{w.pages.items.len});
         w.teardown();
     }
 }

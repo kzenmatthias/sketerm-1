@@ -58,8 +58,16 @@ pub const DrainHandle = enum(usize) {
         live = null;
     }
 
+    /// A stale or doubly retired handle is logged, never undefined behaviour.
     pub fn retire(self: DrainHandle) void {
-        if (!live.?.remove(self)) unreachable;
+        const registry = if (live) |*map| map else {
+            std.debug.print("sketerm: DrainHandle {d} retired with no registry\n", .{@intFromEnum(self)});
+            return;
+        };
+        if (!registry.remove(self)) {
+            std.debug.print("sketerm: DrainHandle {d} retired twice\n", .{@intFromEnum(self)});
+            return;
+        }
         freeIfEmpty();
     }
 
