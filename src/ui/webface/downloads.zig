@@ -840,6 +840,18 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
     }
     if (ev.done != 0) {
         if (d.canceled) {
+            // A cancel that lost the race: the engine renamed its finished
+            // file over our placeholder, so rebind the pins to that inode or
+            // the discard in free() refuses it and a hidden stage stays behind.
+            var buf: [4608]u8 = undefined;
+            if (d.local_stage.fd >= 0) {
+                if (std.fmt.bufPrintSentinel(&buf, "{s}", .{d.path}, 0)) |tmp| {
+                    _ = d.local_stage.complete(tmp.ptr, ev.received);
+                } else |_| {}
+            }
+            if (d.auto_save) |*save| {
+                if (save.stage) |tmp| _ = save.pin.complete(tmp.ptr, ev.received);
+            }
             self.removeDownload(d);
             return;
         }

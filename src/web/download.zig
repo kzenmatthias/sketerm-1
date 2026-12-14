@@ -331,3 +331,26 @@ test "unfinished and completed auto-save cleanup removes only the owned file" {
         try t.expect(c.access(tmp.ptr, c.F_OK) != 0 and c.access(dest.ptr, c.F_OK) != 0);
     }
 }
+
+test "a canceled auto-save the engine finished anyway is removed once its pin is rebound" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("dl-cancel-race") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
+    var save: AutoSave = .{};
+    try save.begin(t.allocator, dest);
+    defer save.discard(t.allocator);
+    const tmp = try t.allocator.dupeSentinel(u8, save.stage.?, 0);
+    defer t.allocator.free(tmp);
+    // Chromium renames its finished file over the empty reservation.
+    var engine_buf: [512]u8 = undefined;
+    const engine = try std.fmt.bufPrintSentinel(&engine_buf, "{s}/save.bin.crdownload", .{td.path()}, 0);
+    const data = c.fopen(engine.ptr, "wb") orelse return error.CreateFailed;
+    try t.expect(c.fwrite("DATA", 1, 4, data) == 4);
+    try t.expect(c.fclose(data) == 0);
+    try t.expect(c.rename(engine.ptr, tmp.ptr) == 0);
+    try t.expect(save.pin.complete(tmp.ptr, 4));
+    save.discard(t.allocator);
+    try t.expect(c.access(tmp.ptr, c.F_OK) != 0 and c.access(dest.ptr, c.F_OK) != 0);
+}
