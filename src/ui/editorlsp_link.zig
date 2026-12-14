@@ -424,10 +424,15 @@ test "editorlsp link: Save As admits the new open before the old reply and rejec
     tab.spec = @constCast("box:/new/b.zig");
     try t.expectEqual(@as(?u32, 2), link.beginOpen(&tab));
     try t.expect(link.beginOpen(&tab) == null);
-    mgr.onSaved(&tab, "saved");
+    // The pending open has no TabState yet; the save must still snapshot.
+    tab.save_as_spec = null;
+    const snapshot = editorlsp.saveSnapshot(&tab, a) orelse return error.TestUnexpectedResult;
+    defer a.free(snapshot);
+    mgr.onSaved(&tab, snapshot);
+    try t.expect(tab.lsp.?.pending_save != null);
     link.onLspReply("{\"req\":1,\"ok\":true,\"chan\":71,\"name\":\"test\",\"root\":\"/new\"}");
     try t.expect(tab.lsp.?.conn == null);
-    try t.expectEqualStrings("saved", tab.lsp.?.pending_save.?);
+    try t.expectEqualStrings(snapshot, tab.lsp.?.pending_save.?);
     link.onLspReply("{\"req\":2,\"ok\":true,\"chan\":72,\"name\":\"test\",\"root\":\"/new\"}");
     try t.expectEqual(&dest, tab.lsp.?.conn.?);
     try t.expectEqualStrings("file:///new/b.zig", tab.lsp.?.sync.uri);

@@ -129,12 +129,20 @@ pub fn saveSnapshot(tab: *const ETab, alloc: std.mem.Allocator) ?[]u8 {
     // Save As rebinds *after* the write; the old server's capabilities
     // say nothing about the destination's didSave contract.
     if (tab.save_as_spec == null) {
-        const st = tab.lsp orelse return null;
-        if (st.conn) |cn| {
-            if (cn.sess.state == .ready and !cn.sess.caps.save_include_text) return null;
-        } else if (st.pending_save == null) return null;
+        if (tab.lsp) |st| {
+            if (st.conn) |cn| {
+                if (cn.sess.state == .ready and !cn.sess.caps.save_include_text) return null;
+            } else if (st.pending_save == null) return null;
+        } else if (!remoteOpenPending(tab)) return null;
     }
     return tab.doc.textAlloc(alloc) catch null;
+}
+
+/// A remote open still in flight has no TabState yet, but its first didSave must survive.
+fn remoteOpenPending(tab: *const ETab) bool {
+    const host = paths.parseSpec(tab.spec orelse return false).host orelse return false;
+    const link = registry.findLink(host) orelse return false;
+    return link.hasOpen(tab);
 }
 
 pub const TabState = struct {
@@ -901,11 +909,7 @@ pub const Manager = struct {
     pub fn onSaved(self: *Manager, tab: *ETab, saved_text: ?[]const u8) void {
         const cn = if (tab.lsp) |st| st.conn else null;
         if (cn == null or cn.?.sess.state == .initializing or cn.?.sess.state == .idle) {
-            if (cn == null) {
-                const host = paths.parseSpec(tab.spec orelse return).host orelse return;
-                const link = registry.findLink(host) orelse return;
-                if (!link.hasOpen(tab)) return;
-            }
+            if (cn == null and !remoteOpenPending(tab)) return;
             const st = tab.lsp orelse TabState.create(self.alloc, tab) orelse return;
             tab.lsp = st;
             st.clearPendingSave();
