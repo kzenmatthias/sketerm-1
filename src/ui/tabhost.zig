@@ -62,12 +62,12 @@ pub const TabLabel = struct {
         else
             std.fmt.bufPrintSentinel(&buf, "{s}", .{t}, 0) catch return;
         c.gtk_label_set_text(self.label, txt.ptr);
-        self.nameTab();
     }
 
     /// Name the tab for a screen reader: since GTK 4.24 one whose label is
     /// not a plain GtkLabel is announced as "Page N", given to every tab
-    /// again when one comes or goes (`onTabsRenumbered`).
+    /// again when one comes or goes (`onTabsRenumbered`). Follows the
+    /// label's text, which the file browser sets directly.
     fn nameTab(self: *TabLabel) void {
         const tab = c.gtk_widget_get_parent(self.box) orelse return;
         c.gtk_accessible_update_property(@ptrCast(tab), c.GTK_ACCESSIBLE_PROPERTY_LABEL, c.gtk_label_get_text(self.label), @as(c_int, -1));
@@ -150,6 +150,10 @@ pub const TabHost = struct {
         return .{ .allocator = allocator, .notebook = @ptrCast(@alignCast(notebook)) };
     }
 
+    fn onLabelText(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
+        cast.userData(TabLabel, user).nameTab();
+    }
+
     fn onTabsRenumbered(nb: *c.GtkNotebook, _: *c.GtkWidget, _: c_uint, _: ?*anyopaque) callconv(.c) void {
         var i: c_int = 0;
         while (c.gtk_notebook_get_nth_page(nb, i)) |page| : (i += 1) {
@@ -203,6 +207,7 @@ pub const TabHost = struct {
         // "on a tab" from "on the strip's empty space".
         c.g_object_set_data(@ptrCast(@alignCast(label_box)), "sketerm-tablabel", @ptrCast(label_box));
 
+        _ = c.g_signal_connect_data(label, "notify::label", @ptrCast(&onLabelText), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(close_btn, "clicked", @ptrCast(&onCloseClicked), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
 
         const mclick = c.gtk_gesture_click_new();
