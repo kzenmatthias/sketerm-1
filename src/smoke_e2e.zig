@@ -17197,6 +17197,12 @@ fn editorPaneCloseStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
 
     if (!paneCmdOk(allocator, sock_path, "split", pane, "\"direction\":\"h\"")) return "pane close: split failed";
     pumpFor(app, 1_000);
+    const shell = blk: {
+        const l = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return "pane close: list roundtrip";
+        defer allocator.free(l);
+        break :blk otherPaneInSelectedTab(l, pane);
+    };
+    if (shell == 0) return "pane close: the split's new pane is not in the selected tab";
 
     if (!paneCmdOk(allocator, sock_path, "send-text", pane, "\"data\":\"kept words\"")) return "pane close: typing failed";
     if (closeAsks(allocator, app, sock_path, pane)) |why| return why;
@@ -17210,6 +17216,12 @@ fn editorPaneCloseStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     if (!dialogKeys(app, &.{ "shift+tab", "return" })) return "pane close: the question ignored Shift+Tab and Return";
     if (!waitPaneGone(allocator, sock_path, pane, 5_000)) return "pane close: Discard and Close left the pane open";
     if (!waitFileIs(app, path, "kept words")) return "pane close: discarding wrote the file";
+    // The next stage counts panes.
+    var close_buf: [96]u8 = undefined;
+    const close = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{shell}) catch return "pane close: fmt";
+    const closed = roundtrip(allocator, sock_path, close) orelse return "pane close: closing the other half";
+    allocator.free(closed);
+    if (!waitPaneGone(allocator, sock_path, shell, 5_000)) return "pane close: the other half stayed open";
     return null;
 }
 
