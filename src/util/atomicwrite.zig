@@ -119,6 +119,12 @@ pub fn writeFileExact(path: []const u8, bytes: []const u8, mode: u32) Error!void
     return writeFileWithOps(&ops, path, bytes, mode, .durable, .exact);
 }
 
+/// `writeFileExact` of the concatenated `parts`, sparing the caller a joined copy.
+pub fn writePartsExact(path: []const u8, parts: []const []const u8, mode: u32) Error!void {
+    var ops: PosixOps = .{};
+    return writePartsWithOps(&ops, path, parts, mode, .durable, .exact);
+}
+
 /// JSON-serialize `value` and atomically replace `path` with exactly
 /// `mode`, creating the parent directories first.
 ///
@@ -227,6 +233,17 @@ fn writeFileWithOps(
     sync_policy: SyncPolicy,
     mode_policy: ModePolicy,
 ) Error!void {
+    return writePartsWithOps(ops, path, &.{bytes}, create_mode, sync_policy, mode_policy);
+}
+
+fn writePartsWithOps(
+    ops: anytype,
+    path: []const u8,
+    parts: []const []const u8,
+    create_mode: u32,
+    sync_policy: SyncPolicy,
+    mode_policy: ModePolicy,
+) Error!void {
     if (path.len == 0 or path.len >= MAX_PATH) return error.NameTooLong;
 
     var dst_buf: [MAX_PATH:0]u8 = undefined;
@@ -287,16 +304,18 @@ fn writeFileWithOps(
     if (ops.fchmod(fd, install_mode) != 0)
         return syscallError(error.PermissionFailed);
 
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = ops.write(fd, bytes.ptr + off, bytes.len - off);
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
-        if (n < 0) return syscallError(error.WriteFailed);
-        // A zero-length write is not an error, so errno still holds
-        // whatever an earlier call left there; classifying it would
-        // invent a NotFound/PermissionDenied that never happened.
-        if (n == 0) return error.WriteFailed;
-        off += @intCast(n);
+    for (parts) |bytes| {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = ops.write(fd, bytes.ptr + off, bytes.len - off);
+            if (n < 0 and std.c._errno().* == c.EINTR) continue;
+            if (n < 0) return syscallError(error.WriteFailed);
+            // A zero-length write is not an error, so errno still holds
+            // whatever an earlier call left there; classifying it would
+            // invent a NotFound/PermissionDenied that never happened.
+            if (n == 0) return error.WriteFailed;
+            off += @intCast(n);
+        }
     }
     // A signal during fsync must not discard a fully written stage.
     if (sync_policy == .durable) {
@@ -761,6 +780,16 @@ test "writeFile creates restrictive files and preserves replacement mode" {
     try std.testing.expectEqual(@as(c.mode_t, 0o640), @as(c.mode_t, @intCast(st.st_mode & 0o777)));
     var got: [64]u8 = undefined;
     try std.testing.expectEqualStrings("second-and-longer", try readTestFile(path, &got));
+}
+
+test "writePartsExact writes the parts in order through short writes" {
+    var tmp: TempFile = undefined;
+    try tmp.init("atomic-parts", "file");
+    defer tmp.deinit();
+    var ops = FaultOps{ .short_write = 3 };
+    try writePartsWithOps(&ops, tmp.path, &.{ "{\"v\":1}", "\n", "", "the content" }, 0o600, .durable, .exact);
+    var got: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"v\":1}\nthe content", try readTestFile(tmp.path, &got));
 }
 
 test "writeFileExact replaces an existing file with the requested mode" {

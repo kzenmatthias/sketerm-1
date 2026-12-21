@@ -379,13 +379,7 @@ pub const Snapshot = struct {
         // make the content start in the wrong place.
         std.debug.assert(std.mem.indexOfScalar(u8, header_json, '\n') == null);
 
-        const blob = try self.alloc.alloc(u8, header_json.len + 1 + self.content.len);
-        defer self.alloc.free(blob);
-        @memcpy(blob[0..header_json.len], header_json);
-        blob[header_json.len] = '\n';
-        @memcpy(blob[header_json.len + 1 ..], self.content);
-
-        try writeFileAtomic(self.rec_path, blob);
+        try writeRecord(self.rec_path, &.{ header_json, "\n", self.content });
     }
 };
 
@@ -441,8 +435,8 @@ fn lockRecord(alloc: Allocator, dir: []const u8, key: []u8) !Handle {
 /// corrupted each other) and it opens `O_EXCL|O_NOFOLLOW`, where `fopen`
 /// followed a symlink planted in the journal directory. It also syncs the
 /// parent, so a crash cannot resurrect the OLD snapshot as recovered work.
-fn writeFileAtomic(path: []const u8, bytes: []const u8) !void {
-    atomicwrite.writeFileExact(path, bytes, 0o600) catch return Error.WriteFailed;
+fn writeRecord(path: []const u8, parts: []const []const u8) !void {
+    atomicwrite.writePartsExact(path, parts, 0o600) catch return Error.WriteFailed;
 }
 
 // ---- reading ----------------------------------------------------------
@@ -1125,7 +1119,7 @@ test "journal: a symlink at the old fixed stage name cannot be written through" 
     var bait_buf: [4096]u8 = undefined;
     try testing.expect(c.symlink(victim_z, try pathz.pathZ(&bait_buf, bait)) == 0);
 
-    try writeFileAtomic(rec_path, "{\"version\":1,\"spec\":\"/tmp/x\"}\nbody");
+    try writeRecord(rec_path, &.{"{\"version\":1,\"spec\":\"/tmp/x\"}\nbody"});
 
     const vfd2 = c.open(victim_z, c.O_RDONLY | c.O_CLOEXEC);
     try testing.expect(vfd2 >= 0);
@@ -1146,9 +1140,9 @@ test "journal: a record from a NEWER sketerm is left alone" {
     try ensureDir(dir);
     const rec_path = try std.fmt.allocPrint(alloc, "{s}/ffffffffffffffff-1.rec", .{dir});
     defer alloc.free(rec_path);
-    try writeFileAtomic(
+    try writeRecord(
         rec_path,
-        "{\"version\":999,\"spec\":\"/tmp/x\",\"revision\":2,\"saved_revision\":1}\nbody",
+        &.{"{\"version\":999,\"spec\":\"/tmp/x\",\"revision\":2,\"saved_revision\":1}\nbody"},
     );
 
     const entries = try list(alloc);
@@ -1176,9 +1170,9 @@ test "journal: a NEWER record whose header does not even parse is left alone" {
     const rec_path = try std.fmt.allocPrint(alloc, "{s}/eeeeeeeeeeeeeeee-1.rec", .{dir});
     defer alloc.free(rec_path);
     // `cursor` became an object in this imaginary future version.
-    try writeFileAtomic(
+    try writeRecord(
         rec_path,
-        "{\"version\":999,\"spec\":\"/tmp/x\",\"cursor\":{\"line\":1,\"col\":2}}\nbody",
+        &.{"{\"version\":999,\"spec\":\"/tmp/x\",\"cursor\":{\"line\":1,\"col\":2}}\nbody"},
     );
 
     const entries = try list(alloc);
@@ -1200,7 +1194,7 @@ test "journal: genuine debris is still swept" {
     try ensureDir(dir);
     const rec_path = try std.fmt.allocPrint(alloc, "{s}/dddddddddddddddd-1.rec", .{dir});
     defer alloc.free(rec_path);
-    try writeFileAtomic(rec_path, "not json at all\nbody");
+    try writeRecord(rec_path, &.{"not json at all\nbody"});
 
     const entries = try list(alloc);
     defer freeEntries(alloc, entries);
