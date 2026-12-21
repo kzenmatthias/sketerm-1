@@ -1696,10 +1696,8 @@ fn detailParts(arena: std.mem.Allocator, out: *std.ArrayList([]const u8), msg: [
             try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ key, @tagName(value) })),
         .pointer => |p| if (p.size == .slice and p.child == u8) {
             if (value.len == 0 or std.mem.indexOf(u8, msg, value) != null) return;
-            var n = @min(value.len, DETAIL_TEXT_MAX);
-            // Never split a UTF-8 sequence: the line is JSON-encoded next.
-            while (n < value.len and n > 0 and (value[n] & 0xC0) == 0x80) n -= 1;
-            try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s}{s}", .{ key, value[0..n], if (n < value.len) "..." else "" }));
+            const shown = strz.clipUtf8(value, DETAIL_TEXT_MAX);
+            try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s}{s}", .{ key, shown, if (shown.len < value.len) "..." else "" }));
         },
         else => {},
     }

@@ -7524,9 +7524,7 @@ fn captureBodyResult(
         const buf = try arena.alloc(u8, enc.calcSize(raw_len));
         out = enc.encode(buf, shown.bytes[0..raw_len]);
     } else if (out.len > inline_max) {
-        var n = inline_max;
-        while (n > 0 and (out[n] & 0xC0) == 0x80) n -= 1;
-        out = out[0..n];
+        out = strz.clipUtf8(out, inline_max);
         cut = true;
     }
     try res.fact("bytes", shown.bytes.len);

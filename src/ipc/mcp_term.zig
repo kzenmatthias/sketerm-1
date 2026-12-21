@@ -32,6 +32,7 @@ const transport_mod = @import("transport.zig");
 const filesync = @import("filesync.zig");
 const filehash = @import("../util/filehash.zig");
 const pathz = @import("../util/pathz.zig");
+const strz = @import("../util/strz.zig");
 const readfile = @import("../util/readfile.zig");
 
 // ── headless terminal tools (shell sessions on the private daemon) ─
@@ -74,11 +75,7 @@ pub fn termLastLine(arena: std.mem.Allocator, t: *termdrive.Term) []const u8 {
     while (it.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \r\t");
         if (trimmed.len == 0) continue;
-        // Cut on a character start: half a UTF-8 sequence made the
-        // whole term_list reply invalid JSON text for the client.
-        var cap = @min(trimmed.len, 160);
-        while (cap < trimmed.len and cap > 0 and (trimmed[cap] & 0xC0) == 0x80) cap -= 1;
-        return arena.dupe(u8, trimmed[0..cap]) catch "";
+        return arena.dupe(u8, strz.clipUtf8(trimmed, 160)) catch "";
     }
     return "";
 }
