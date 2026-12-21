@@ -20,7 +20,9 @@
 //! after the discard and offered as unsaved work next launch. So the
 //! slot is heap memory the in-flight job co-owns: `release` and `onClean`
 //! only MARK it, set `abandon` (the worker then unlinks what it just
-//! wrote), and the handback finishes the discard or the clear.
+//! wrote), and the handback finishes the discard or the clear. A quit
+//! nobody confirmed (`keep_unsaved`) is the exception: no handback will
+//! run, so `keep` waits for the worker and writes the newest text itself.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -47,11 +49,21 @@ const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// must not each open the same records.
 var recovery_offered: bool = false;
 
+/// Set by main around the teardown of windows nobody agreed to close (a signal, the primary window closing under
+/// the others): what their dirty tabs hold is then kept for the next launch, as after a crash.
+pub var keep_unsaved: bool = false;
+/// How long such a quit waits for a snapshot already on its way to disk.
+const QUIT_WAIT_MS: i64 = 5000;
+
 /// One tab's journal record, co-owned by an in-flight write.
 pub const Slot = struct {
     handle: journal.Handle,
     /// A write is on a worker; the handback finishes what is pending.
     in_flight: bool = false,
+    /// The worker has not finished with the record file. Clears before `in_flight`, which needs the main loop.
+    writing: std.atomic.Value(bool) = .init(false),
+    /// `keep` took the handle; the handback only frees the slot.
+    kept: bool = false,
     /// The tab went away (or recovery was switched off) mid-write.
     discard_pending: bool = false,
     /// The buffer went clean mid-write.
@@ -85,6 +97,7 @@ fn writeThread(job: *WriteJob) void {
         job.ok = true;
         if (job.slot.abandon.load(.acquire)) pathz.unlinkPath(job.snap.rec_path);
     } else |_| {}
+    job.slot.writing.store(false, .release);
     _ = c.g_idle_add(@ptrCast(&writeIdle), @ptrCast(job));
 }
 
@@ -94,6 +107,10 @@ fn writeIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     defer job.destroy();
     const slot = job.slot;
     slot.in_flight = false;
+    if (slot.kept) {
+        slot.destroy();
+        return 0;
+    }
     if (slot.discard_pending) {
         slot.handle.discard();
         slot.destroy();
@@ -152,28 +169,17 @@ pub fn tick(view: *EditorView, tab: *ETab) bool {
     // must not keep the timer spinning either.
     if (tab.journal_off) return false;
     if (tab.loading) return true;
-    const slot = tab.journal orelse blk: {
-        const s = std.heap.c_allocator.create(Slot) catch return true;
-        s.* = .{ .handle = journal.open(view.allocator, tab.spec orelse "") catch {
-            std.heap.c_allocator.destroy(s);
-            tab.journal_off = true;
-            return false;
-        } };
-        tab.journal = s;
-        break :blk s;
+    const slot = slotOf(tab) catch |err| {
+        if (err == error.OutOfMemory) return true;
+        tab.journal_off = true;
+        return false;
     };
     // One write at a time per slot; the next tick takes the newest state.
     if (slot.in_flight) return true;
     const state = tab.doc.state();
     if (!slot.handle.shouldWrite(state)) return true;
 
-    var hdr = journal.Header{
-        .spec = tab.spec orelse "",
-        .remote = if (tab.spec) |s| paths.parseSpec(s).host != null else false,
-        .cursor = @intCast(tab.sels.primary().head),
-    };
-    hdr.setBaseline(tab.disk);
-    const snap = slot.handle.snapshot(std.heap.c_allocator, &tab.doc, hdr) catch |e| {
+    const snap = snapshotOf(slot, tab) catch |e| {
         if (e == journal.Error.BufferTooLarge) {
             tab.journal_off = true;
             view.setStatusText("Buffer too large for crash recovery \u{2014} save often.");
@@ -189,13 +195,35 @@ pub fn tick(view: *EditorView, tab: *ETab) bool {
     job.* = .{ .slot = slot, .snap = snap, .state = state };
     slot.outdated = false;
     slot.in_flight = true;
+    slot.writing.store(true, .release);
     const thread = std.Thread.spawn(.{}, writeThread, .{job}) catch {
         slot.in_flight = false;
+        slot.writing.store(false, .release);
         job.destroy();
         return true;
     };
     thread.detach();
     return true;
+}
+
+/// The tab's slot, opened on first use.
+fn slotOf(tab: *ETab) !*Slot {
+    if (tab.journal) |slot| return slot;
+    const slot = try std.heap.c_allocator.create(Slot);
+    errdefer slot.destroy();
+    slot.* = .{ .handle = try journal.open(tab.view.allocator, tab.spec orelse "") };
+    tab.journal = slot;
+    return slot;
+}
+
+fn snapshotOf(slot: *Slot, tab: *ETab) !journal.Snapshot {
+    var hdr = journal.Header{
+        .spec = tab.spec orelse "",
+        .remote = if (tab.spec) |s| paths.parseSpec(s).host != null else false,
+        .cursor = @intCast(tab.sels.primary().head),
+    };
+    hdr.setBaseline(tab.disk);
+    return slot.handle.snapshot(std.heap.c_allocator, &tab.doc, hdr);
 }
 
 /// A racing edit may already be journaled against the previous path or disk baseline.
@@ -225,8 +253,9 @@ pub fn onClean(view: *EditorView, tab: *ETab) void {
 
 /// The tab is going away (a close, a clean quit, recovery switched off):
 /// the record and the lock go. Closing is exactly the "no crash
-/// happened" case.
+/// happened" case, unless nobody was asked (`keep_unsaved`).
 pub fn release(tab: *ETab) void {
+    if (keep_unsaved and tab.view.crash_recovery and tab.isDirty()) return keep(tab);
     const slot = tab.journal orelse return;
     tab.journal = null;
     if (slot.in_flight) {
@@ -236,6 +265,25 @@ pub fn release(tab: *ETab) void {
     }
     slot.handle.discard();
     slot.destroy();
+}
+
+/// Leave the tab's newest text on disk, unlocked, for the next launch to offer. Synchronous: the process is
+/// about to exit and no handback will run.
+fn keep(tab: *ETab) void {
+    const slot = slotOf(tab) catch return;
+    tab.journal = null;
+    const deadline = clock.nowMs() + QUIT_WAIT_MS;
+    while (slot.writing.load(.acquire) and clock.nowMs() < deadline) _ = c.usleep(1000);
+    // Still busy after that: its snapshot is at most a tick old, and writing beside it could leave either.
+    if (!slot.writing.load(.acquire)) {
+        if (snapshotOf(slot, tab)) |taken| {
+            var snap = taken;
+            defer snap.deinit();
+            snap.write() catch |err| std.debug.print("sketerm: unsaved text of {s} not kept: {s}\n", .{ tab.title(), @errorName(err) });
+        } else |err| std.debug.print("sketerm: unsaved text of {s} not kept: {s}\n", .{ tab.title(), @errorName(err) });
+    }
+    slot.handle.release();
+    if (slot.in_flight) slot.kept = true else slot.destroy();
 }
 
 // ======================================================================
@@ -534,4 +582,125 @@ test "editorjournal: the offer names buffers and says roughly when" {
     try t.expectEqualStrings("over a day ago", agoText(30 * 3_600_000, 0));
     try t.expectEqualStrings("Untitled", recoveryName(""));
     try t.expectEqualStrings("main.zig", recoveryName("box:/src/main.zig"));
+}
+
+const QuitFixture = struct {
+    view: EditorView,
+    tab: ETab,
+    td: pathz.TempDir,
+    env: @import("../util/env.zig").Saved = .{},
+
+    fn init(self: *QuitFixture) !void {
+        const a = std.testing.allocator;
+        self.env = .{};
+        self.td = pathz.TempDir.make("quit") orelse return error.SkipZigTest;
+        try self.env.override("XDG_STATE_HOME", self.td.pathZ());
+        self.view = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+        self.view.crash_recovery = true;
+        self.tab = .{
+            .view = &self.view,
+            .id = 1,
+            .page = undefined,
+            .handle = undefined,
+            .doc = try Document.initFromBytes(a, "old"),
+            .sels = try .initSingle(a, Selection.caret(0)),
+            .layout = undefined,
+            .rows = undefined,
+            .language = undefined,
+            .folds = undefined,
+            .sel_stack = undefined,
+            .git = undefined,
+            .outline = undefined,
+        };
+        self.tab.spec = @constCast("/tmp/quit.txt");
+    }
+
+    fn deinit(self: *QuitFixture) void {
+        keep_unsaved = false;
+        self.tab.sels.deinit(std.testing.allocator);
+        self.tab.doc.deinit();
+        self.env.restore();
+        self.td.remove();
+    }
+
+    fn edit(self: *QuitFixture, text: []const u8) !void {
+        const a = std.testing.allocator;
+        var tx = @import("../editor/transaction.zig").Transaction.init(self.tab.doc.revision);
+        defer tx.deinit(a);
+        try tx.addInsert(a, self.tab.doc.rope.len(), text);
+        _ = try self.tab.doc.applyTransaction(&tx);
+    }
+
+    /// The text the next launch would offer, "" when it would offer nothing.
+    fn expectOffered(want: []const u8) !void {
+        const a = std.testing.allocator;
+        const entries = try journal.list(a);
+        defer journal.freeEntries(a, entries);
+        if (want.len == 0) return std.testing.expectEqual(@as(usize, 0), entries.len);
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        var rec = try journal.read(a, entries[0].key);
+        defer rec.deinit(a);
+        try std.testing.expectEqualStrings(want, rec.content);
+    }
+
+    /// `writeThread` on a slow disk, without the handback.
+    fn slowWrite(job: *WriteJob) void {
+        _ = c.usleep(50_000);
+        job.snap.write() catch {};
+        job.slot.writing.store(false, .release);
+    }
+};
+
+test "editorjournal: a quit nobody confirmed keeps the newest text" {
+    var fx: QuitFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    keep_unsaved = true;
+    // Typed so recently that no tick has opened a slot yet.
+    try fx.edit(" new");
+    release(&fx.tab);
+    try std.testing.expect(fx.tab.journal == null);
+    try QuitFixture.expectOffered("old new");
+}
+
+test "editorjournal: an unconfirmed quit outlasts the snapshot already being written" {
+    const a = std.testing.allocator;
+    var fx: QuitFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    keep_unsaved = true;
+    try fx.edit(" new");
+    const slot = try std.heap.c_allocator.create(Slot);
+    slot.* = .{ .handle = try journal.open(a, "/tmp/quit.txt"), .in_flight = true, .writing = .init(true) };
+    fx.tab.journal = slot;
+    const job = try std.heap.c_allocator.create(WriteJob);
+    job.* = .{
+        .slot = slot,
+        .snap = try slot.handle.snapshot(std.heap.c_allocator, &fx.tab.doc, .{ .spec = "/tmp/quit.txt" }),
+        .state = fx.tab.doc.state(),
+    };
+    const worker = try std.Thread.spawn(.{}, QuitFixture.slowWrite, .{job});
+    try fx.edit("er");
+    release(&fx.tab);
+    worker.join();
+    try QuitFixture.expectOffered("old newer");
+    // The handback, should the main loop still run it, only frees the slot.
+    _ = writeIdle(@ptrCast(job));
+    try QuitFixture.expectOffered("old newer");
+}
+
+test "editorjournal: a confirmed close and a clean buffer leave no record behind" {
+    var fx: QuitFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    for ([_]bool{ false, true }) |clean| {
+        if (clean) fx.tab.doc.markSaved() else try fx.edit("x");
+        keep_unsaved = clean;
+        const slot = try std.heap.c_allocator.create(Slot);
+        slot.* = .{ .handle = try journal.open(std.testing.allocator, "/tmp/quit.txt") };
+        try slot.handle.write(.{ .spec = "/tmp/quit.txt", .revision = 9 }, "discarded");
+        fx.tab.journal = slot;
+        release(&fx.tab);
+        try QuitFixture.expectOffered("");
+    }
 }

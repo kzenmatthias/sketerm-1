@@ -63,7 +63,9 @@
 //!   * once the buffer is clean again (a save, a reload, an undo back to
 //!     the saved text): `h.clear()` (keeps the lock, drops the
 //!     snapshot). On tab close or a clean quit: `h.discard()`. Both wait
-//!     for an in-flight write rather than racing its rename.
+//!     for an in-flight write rather than racing its rename. A quit
+//!     nobody confirmed (a signal) writes a last snapshot and only
+//!     `release`s, so the next launch offers it.
 //!   * at startup, once per process: `journal.prune` then `journal.list`,
 //!     offered in an inline banner (`journal.noteOffered`); the records the user takes are read
 //!     with `journal.read`, built with `Document.initVerbatim` (never

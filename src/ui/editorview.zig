@@ -414,7 +414,8 @@ pub const ETab = struct {
         self.outline.deinit();
         if (self.restored_project) |rp| a.free(rp);
         // Closing a tab (or a clean quit, which destroys every tab) is
-        // exactly the "no crash happened" case: drop the record.
+        // exactly the "no crash happened" case: drop the record. A quit
+        // nobody confirmed writes it out instead.
         editorjournal.release(self);
         // Normally `Manager.detachTab` has already run (closeTabForce);
         // this is the last-resort free for a tab destroyed on an error

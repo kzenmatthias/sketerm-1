@@ -1316,6 +1316,9 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     if (g_app.web_request) |*req| req.deinit();
     g_app.web_request = null;
     const gtk_app: ?*c.GtkApplication = @ptrCast(@alignCast(app));
+    const journal = @import("ui/editorjournal.zig");
+    // A window still up here was never asked about its unsaved files.
+    journal.keep_unsaved = true;
     // SIGTERM quits the application without closing its standalone
     // windows. Their destroy and finalize handlers own all view state.
     if (g_app.mode == .editor or g_app.mode == .viewer) {
@@ -1348,10 +1351,14 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
             if (w == closed_primary) closed_primary = null;
             shutdownWindow(w);
         }
+        // Closed by its user, dirty files included.
+        journal.keep_unsaved = false;
         if (closed_primary) |w| w.deinit();
     } else |_| {
         if (g_app.primary) |w| {
+            journal.keep_unsaved = !w.destroying;
             if (w.destroying) w.deinit() else shutdownWindow(w);
+            journal.keep_unsaved = false;
         }
     }
     g_app.primary = null;

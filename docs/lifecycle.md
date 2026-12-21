@@ -533,7 +533,7 @@ GUI (`src/main.zig`, `src/util/crashlog.zig`):
 
 | Signal | Handler |
 | --- | --- |
-| `SIGTERM`, `SIGHUP`, `SIGINT` | `g_unix_signal_add` -> `g_application_quit`, so the "shutdown" handler runs and the layout is saved |
+| `SIGTERM`, `SIGHUP`, `SIGINT` | `g_unix_signal_add` -> `g_application_quit`, so the "shutdown" handler runs, the layout is saved and unsaved editor text is written out for recovery (nobody was asked about it) |
 | `SIGUSR1` | Reload config from disk in every live window (`kill -USR1` from a script) |
 | `SIGPIPE` | Neutered with a no-op handler, NOT `SIG_IGN` (the `SIG_IGN` macro translates to a bogus fn pointer here) |
 | `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGTRAP` | Post-mortem record, then re-raise with the default disposition so the core dump still happens |
