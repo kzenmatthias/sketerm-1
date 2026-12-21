@@ -759,6 +759,8 @@ pub const WorkerPush = struct {
     audio: bool = false,
     audio_hash: u64 = 0,
     last_push_ms: i64 = 0,
+    /// The channel was full, so the change since the last push is still untold.
+    refused: bool = false,
 };
 
 /// The refusal a watcher (`Client.actsOnSession` false) gets.
@@ -3356,6 +3358,9 @@ pub const Daemon = struct {
     /// Worker only: an attached client's rename forwarded to the broker (the
     /// routing authority), awaiting its result.
     worker_rename_request: ?WorkerRenameRequest = null,
+    /// Worker: the end report a full control channel refused; sent when the
+    /// run loop is over, with no session left to keep waiting.
+    unsent_end: ?tombstones.End = null,
     next_worker_rename_request: u64 = 1,
     /// Worker only: last metadata signature pushed to the broker, so
     /// `maybePushMeta` only sends on a real change (and throttles activity).
@@ -3646,6 +3651,7 @@ pub const Daemon = struct {
         // (sad-face). Drain the small tail before deinit closes the fds; the
         // kernel still delivers it after we close.
         self.flushClientsFinal();
+        self.flushUnsentEnd();
     }
 
     /// Best-effort final drain of every client's outbound queues before teardown. The
@@ -6892,13 +6898,26 @@ pub const Daemon = struct {
 
     /// Worker: tell the broker why our session ends, for its tombstone.
     /// Sent before the session goes, so it precedes the control EOF.
-    fn reportEnd(self: *Daemon, end: tombstones.End) void {
+    pub fn reportEnd(self: *Daemon, end: tombstones.End) void {
         if (!self.isWorker() or self.control_fd < 0) return;
         var buf: [160]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        w.writeByte('T') catch return;
-        std.json.Stringify.value(end, .{ .emit_null_optional_fields = false }, &w) catch return;
-        _ = daemon_control.controlSend(self.control_fd, w.buffered(), -1);
+        const msg = endDatagram(&buf, end) orelse return;
+        self.unsent_end = if (daemon_control.controlTrySend(self.control_fd, msg)) null else end;
+    }
+
+    pub fn flushUnsentEnd(self: *Daemon) void {
+        const end = self.unsent_end orelse return;
+        self.unsent_end = null;
+        var buf: [160]u8 = undefined;
+        const msg = endDatagram(&buf, end) orelse return;
+        _ = daemon_control.controlSend(self.control_fd, msg, -1);
+    }
+
+    fn endDatagram(buf: []u8, end: tombstones.End) ?[]const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeByte('T') catch return null;
+        std.json.Stringify.value(end, .{ .emit_null_optional_fields = false }, &w) catch return null;
+        return w.buffered();
     }
 
     /// Broker: why session `name` (or exactly lifetime `origin_id`) ended,

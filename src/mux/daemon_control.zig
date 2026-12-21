@@ -130,7 +130,7 @@ pub fn workerRequestRename(self: *Daemon, cl: *Client, new_name: []const u8) voi
     msg[0] = 'N';
     std.mem.writeInt(u64, msg[1..9], request_id, .little);
     @memcpy(msg[9..][0..new_name.len], new_name);
-    if (!controlSend(self.control_fd, msg[0 .. 9 + new_name.len], -1)) {
+    if (!controlTrySend(self.control_fd, msg[0 .. 9 + new_name.len])) {
         cl.queueErr("session rename could not reach the broker");
         return;
     }
@@ -704,9 +704,11 @@ pub fn replyPendingSpawn(self: *Daemon, w: *Worker, ok: bool) void {
 
 /// Worker side: push current session metadata to the broker if it changed
 /// since the last push. Structural changes go immediately; activity-only
-/// advances are rate-limited to ~5/s.
+/// advances, and retries of a push the full channel refused, are
+/// rate-limited to ~5/s.
 pub fn maybePushMeta(self: *Daemon) void {
-    if (self.sessions.items.len == 0) return;
+    // An orphan has nobody to tell; adoption resets `wpush`.
+    if (self.sessions.items.len == 0 or self.control_fd < 0) return;
     const s = self.sessions.items[0];
     var n_clients: u32 = 0;
     for (self.clients.items) |cl| {
@@ -743,7 +745,8 @@ pub fn maybePushMeta(self: *Daemon) void {
         audio_hash != self.wpush.audio_hash;
     const activity_moved = s.last_activity_ms != self.wpush.activity;
     const now = nowMs();
-    if (!structural and !(activity_moved and now - self.wpush.last_push_ms >= 200)) return;
+    if (!structural and !activity_moved) return;
+    if ((!structural or self.wpush.refused) and now - self.wpush.last_push_ms < 200) return;
 
     var cwd: []const u8 = "";
     var scratch: [4096]u8 = undefined;
@@ -782,7 +785,11 @@ pub fn maybePushMeta(self: *Daemon) void {
     defer aw.deinit();
     aw.writer.writeByte('M') catch return;
     std.json.Stringify.value(meta, .{}, &aw.writer) catch return;
-    _ = controlSend(self.control_fd, aw.written(), -1);
+    if (!controlTrySend(self.control_fd, aw.written())) {
+        self.wpush.refused = true;
+        self.wpush.last_push_ms = now;
+        return;
+    }
 
     self.wpush = .{
         .inited = true,
@@ -847,6 +854,17 @@ pub fn controlRecv(fd: c_int, buf: []u8, fd_out: *c_int) isize {
 /// the kernel refused it, which for the client-fd handoff is the one case the
 /// caller must report rather than swallow.
 pub fn controlSend(fd: c_int, bytes: []const u8, pass_fd: c_int) bool {
+    return sendDatagram(fd, bytes, pass_fd, 0);
+}
+
+/// `controlSend` that fails instead of waiting for room. For everything a
+/// worker sends while its session lives: a broker stuck on a dead mount
+/// must not stop the shell too.
+pub fn controlTrySend(fd: c_int, bytes: []const u8) bool {
+    return sendDatagram(fd, bytes, -1, c.MSG_DONTWAIT);
+}
+
+fn sendDatagram(fd: c_int, bytes: []const u8, pass_fd: c_int, extra_flags: c_int) bool {
     var iov = c.struct_iovec{ .iov_base = @constCast(bytes.ptr), .iov_len = bytes.len };
     var cbuf: [64]u8 align(@alignOf(c.struct_cmsghdr)) = std.mem.zeroes([64]u8);
     var mh = std.mem.zeroes(c.struct_msghdr);
@@ -856,7 +874,7 @@ pub fn controlSend(fd: c_int, bytes: []const u8, pass_fd: c_int) bool {
         mh.msg_control = &cbuf;
         mh.msg_controllen = @intCast(@import("../util/scmrights.zig").pack(&cbuf, &.{pass_fd}));
     }
-    var flags: c_int = 0;
+    var flags: c_int = extra_flags;
     if (comptime @hasDecl(c, "MSG_NOSIGNAL")) flags |= c.MSG_NOSIGNAL;
     return c.sendmsg(fd, &mh, flags) == @as(isize, @intCast(bytes.len));
 }
@@ -1104,6 +1122,55 @@ test "explicit shutdown survives a broker close with unread worker metadata" {
     try t.expectEqual(@as(isize, 1), controlRecv(pair[1], &buf, &passed));
     try t.expectEqual(@as(u8, 'K'), buf[0]);
     try t.expect(controlRecv(pair[1], &buf, &passed) <= 0);
+}
+
+test "a broker that stops reading never blocks its worker, and hears everything once it reads again" {
+    const t = std.testing;
+    const a = t.allocator;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
+    defer _ = c.close(pair[0]);
+    const worker = try initWorker(a, pair[1], "", "");
+    defer worker.deinit();
+    const s = try worker.spawnSession(.{ .name = "stalled", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
+    try worker.sessions.append(a, s);
+    // Bounds a blocking send, so a regression fails instead of hanging.
+    const guard = c.struct_timeval{ .tv_sec = 1, .tv_usec = 0 };
+    try t.expectEqual(@as(c_int, 0), c.setsockopt(pair[1], c.SOL_SOCKET, c.SO_SNDTIMEO, &guard, @sizeOf(c.struct_timeval)));
+
+    maybePushMeta(worker);
+    while (controlTrySend(pair[1], "Zfiller")) {}
+    try s.screen.resize(100, 30);
+    const before = nowMs();
+    maybePushMeta(worker);
+    worker.reportEnd(.{ .reason = .closed });
+    try t.expect(nowMs() - before < 500);
+
+    var buf: [WORKER_META_BUF]u8 = undefined;
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(a);
+    var cols: u16 = 0;
+    for (0..2) |round| {
+        var pfd = c.struct_pollfd{ .fd = pair[0], .events = c.POLLIN, .revents = 0 };
+        while (c.poll(&pfd, 1, 0) > 0) {
+            var passed: c_int = -1;
+            const n = controlRecv(pair[0], &buf, &passed);
+            try t.expect(n > 0);
+            if (buf[0] == 'Z') continue;
+            try seen.append(a, buf[0]);
+            if (buf[0] != 'M') continue;
+            const meta = try std.json.parseFromSlice(WorkerMeta, a, buf[1..@intCast(n)], .{ .ignore_unknown_fields = true });
+            defer meta.deinit();
+            cols = meta.value.cols;
+        }
+        if (round == 1) break;
+        worker.wpush.last_push_ms -= 1000;
+        maybePushMeta(worker);
+        worker.flushUnsentEnd();
+    }
+    // The first push, then the one the full channel refused, then the end.
+    try t.expectEqualStrings("MMT", seen.items);
+    try t.expectEqual(@as(u16, 100), cols);
 }
 
 test "control datagrams carry their bytes and at most one passed fd" {

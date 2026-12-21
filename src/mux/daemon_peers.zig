@@ -344,7 +344,7 @@ pub fn handleSubject(d: *Daemon, cl: *Client, payload: []const u8) void {
         var w: std.Io.Writer = .fixed(&buf);
         w.writeByte('P') catch return;
         std.json.Stringify.value(peermail.SubjectReq{ .subject = subject }, .{}, &w) catch return cl.queueErrFor("peer_subject: the subject does not fit", frame);
-        if (!daemon_control.controlSend(d.control_fd, w.buffered(), -1)) cl.queueErrFor("peer_subject could not reach the broker", frame);
+        if (!daemon_control.controlTrySend(d.control_fd, w.buffered())) cl.queueErrFor("peer_subject could not reach the broker", frame);
         return;
     }
     const s = storeFor(d, cl, frame) orelse return;
@@ -470,7 +470,7 @@ fn workerSweep(d: *Daemon) void {
     w.writeByte('W') catch return;
     std.json.Stringify.value(peermail.WorkReport{ .address = sp.address, .work = work }, .{}, &w) catch return;
     // A full control channel loses this report: read and report again.
-    if (!daemon_control.controlSend(d.control_fd, w.buffered(), -1)) d.peers.reader.retry();
+    if (!daemon_control.controlTrySend(d.control_fd, w.buffered())) d.peers.reader.retry();
 }
 
 /// Broker: control `'W'` from worker `w`. Taken only for the peer this
