@@ -42,15 +42,18 @@ pub fn sha256FileUntil(path: []const u8, deadline_ms: i64) ?Sha256 {
         return null;
     }
 
+    return .{ .hex = std.fmt.bytesToHex(hash.finalResult(), .lower), .size = size };
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256Hex(bytes: []const u8) [64]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    hash.final(&digest);
-    var hex: [64]u8 = undefined;
-    const digits = "0123456789abcdef";
-    for (digest, 0..) |byte, i| {
-        hex[i * 2] = digits[byte >> 4];
-        hex[i * 2 + 1] = digits[byte & 0x0f];
-    }
-    return .{ .hex = hex, .size = size };
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+test "sha256Hex is the standard digest" {
+    try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &sha256Hex("abc"));
 }
 
 test "sha256File hashes bytes and reports size" {

@@ -222,7 +222,7 @@ pub fn walkLocal(arena: Allocator, root: []const u8, ex: Exclude, hash: bool) !W
                     const n = c.readlink(try pathZ(&zbuf, abs), &lbuf, lbuf.len);
                     if (n < 0) return error.Unreadable;
                     e.link = try arena.dupe(u8, lbuf[0..@intCast(n)]);
-                    e.sha = hexSha(try std.fmt.allocPrint(arena, "{s}\n", .{e.link}));
+                    e.sha = filehash.sha256Hex(try std.fmt.allocPrint(arena, "{s}\n", .{e.link}));
                 },
                 .dir => try stack.append(arena, rel),
                 .other => unreachable,
@@ -233,12 +233,6 @@ pub fn walkLocal(arena: Allocator, root: []const u8, ex: Exclude, hash: bool) !W
     std.mem.sort(Entry, entries.items, {}, lessByRel);
     walk.entries = entries.items;
     return walk;
-}
-
-pub fn hexSha(bytes: []const u8) [64]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
 }
 
 // ── the remote manifest and its diff ──────────────────────────────
@@ -869,7 +863,7 @@ test "excludes follow rsync's component, anchored and directory rules" {
 }
 
 fn fakeEntry(rel: []const u8, kind: Kind, mtime: i64, content: []const u8) Entry {
-    return .{ .rel = rel, .kind = kind, .mtime = mtime, .size = content.len, .sha = if (kind == .dir) @splat('-') else hexSha(content) };
+    return .{ .rel = rel, .kind = kind, .mtime = mtime, .size = content.len, .sha = if (kind == .dir) @splat('-') else filehash.sha256Hex(content) };
 }
 
 test "the diff sends new and changed files, keeps newer ones, deletes only when asked and never excluded" {
@@ -885,8 +879,8 @@ test "the diff sends new and changed files, keeps newer ones, deletes only when 
     };
     const local: Walk = .{ .entries = &entries };
     var remote: std.StringHashMapUnmanaged(Remote) = .empty;
-    const same = hexSha("same");
-    const other = hexSha("other");
+    const same = filehash.sha256Hex("same");
+    const other = filehash.sha256Hex("other");
     try remote.put(ar, "a.txt", .{ .kind = .file, .mtime = 50, .sha = &same });
     try remote.put(ar, "b.txt", .{ .kind = .file, .mtime = 50, .sha = &other });
     try remote.put(ar, "c.txt", .{ .kind = .file, .mtime = 200, .sha = &other });
@@ -1009,7 +1003,7 @@ test "delete is scoped to the target: the control file only names relative paths
     e.mode = 0o640;
     const send = [_]*const Entry{&e};
     const ctl = try controlFile(ar, .{ .mkdirs = &.{"d"}, .send = &send, .deletes = &.{"old/x"} });
-    try t.expectEqualStrings(try std.fmt.allocPrint(ar, "D d\nV {s} 640 f.txt\nX old/x\n", .{&hexSha("x")}), ctl);
+    try t.expectEqualStrings(try std.fmt.allocPrint(ar, "D d\nV {s} 640 f.txt\nX old/x\n", .{&filehash.sha256Hex("x")}), ctl);
     const script = try applyScript(ar, "./docs", "0123abcd", true, try selfName(ar, "0123abcd"));
     try t.expect(std.mem.startsWith(u8, script, "rm -f ~/.sk_sync_0123abcd.sh\nP=./docs\nS=\"$P/.sketerm-sync-0123abcd\"\nK=1\n"));
     // Every destructive command works on "$P/..." only.
@@ -1095,7 +1089,7 @@ test "the apply script replaces a link to a directory, never writes through it" 
     const root = try std.fmt.allocPrint(ar, "{s}/src", .{td.path()});
     const w = try walkLocal(ar, root, .{}, true);
     var remote: std.StringHashMapUnmanaged(Remote) = .empty;
-    const other = hexSha("v1\n");
+    const other = filehash.sha256Hex("v1\n");
     try remote.put(ar, "latest", .{ .kind = .link, .mtime = 1, .sha = &other });
     try remote.put(ar, "cfg", .{ .kind = .link, .mtime = 1, .sha = &other });
     const plan = try diff(ar, w, &remote, .{}, false, false);

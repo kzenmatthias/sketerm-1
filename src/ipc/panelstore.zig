@@ -42,6 +42,7 @@
 
 const std = @import("std");
 const c = @import("../c.zig").c;
+const filehash = @import("../util/filehash.zig");
 const atomicwrite = @import("../util/atomicwrite.zig");
 const pathz = @import("../util/pathz.zig");
 const wire = @import("../mux/wire.zig");
@@ -312,12 +313,6 @@ pub fn sessionDir(allocator: std.mem.Allocator, session: ?[]const u8) Error![]u8
     return std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ root, BY_SESSION_DIR, enc }) catch Error.OutOfMemory;
 }
 
-fn originHash(origin: []const u8) [64]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(origin, &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
-}
-
 /// Directory for a complete persistence scope. Exact paths use the immutable
 /// lifetime ID, so session rename cannot change them.
 pub fn scopeDir(allocator: std.mem.Allocator, scope: Scope) Error![]u8 {
@@ -328,7 +323,7 @@ pub fn scopeDir(allocator: std.mem.Allocator, scope: Scope) Error![]u8 {
         .origin => |origin| blk: {
             const root = try panelsRoot(allocator);
             defer allocator.free(root);
-            const hash = originHash(origin.daemon_origin);
+            const hash = filehash.sha256Hex(origin.daemon_origin);
             break :blk std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}", .{
                 root, BY_ORIGIN_DIR, &hash, origin.origin_id,
             }) catch Error.OutOfMemory;
@@ -346,7 +341,7 @@ pub fn scopeDir(allocator: std.mem.Allocator, scope: Scope) Error![]u8 {
 fn noteOriginPath(allocator: std.mem.Allocator, origin: OriginScope) void {
     const root = panelsRoot(allocator) catch return;
     defer allocator.free(root);
-    const hash = originHash(origin.daemon_origin);
+    const hash = filehash.sha256Hex(origin.daemon_origin);
     const marker = std.fmt.allocPrint(allocator, "{s}/{s}/{s}/origin", .{
         root, BY_ORIGIN_DIR, &hash,
     }) catch return;
@@ -711,7 +706,6 @@ const Scratch = struct {
     }
 };
 
-
 test "panel names are validated; sessions are only length-checked" {
     try t.expect(validName("vsr-compare"));
     try t.expect(validName("a.b_C-9"));
@@ -1030,7 +1024,7 @@ test "origin-qualified stores isolate daemons and survive session rename" {
     // panels beside it, whatever umask the process happens to run under.
     const root = try panelsRoot(t.allocator);
     defer t.allocator.free(root);
-    const hash = originHash(origin_a.origin.daemon_origin);
+    const hash = filehash.sha256Hex(origin_a.origin.daemon_origin);
     const marker = try std.fmt.allocPrint(t.allocator, "{s}/{s}/{s}/origin", .{
         root, BY_ORIGIN_DIR, &hash,
     });

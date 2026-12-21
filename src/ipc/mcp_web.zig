@@ -3853,7 +3853,8 @@ fn readResult(arena: std.mem.Allocator, mode: Mode, v: View, r: ReadOut) ![]cons
     switch (r.mode) {
         .text, .raw => {
             const pg = webread.page(r.body, r.offset, r.max_chars);
-            const sha = webread.sha256Hex(r.body);
+            // Lets a caller paging a long body see whether it changed.
+            const sha = filehash.sha256Hex(r.body);
             try res.fact("offset", pg.offset);
             if (pg.next) |n| try res.fact("next_offset", n) else try res.raw("next_offset", "null");
             try res.fact("more", pg.next != null);

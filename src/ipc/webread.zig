@@ -161,14 +161,6 @@ pub const RegexOpts = struct {
 /// syntax so the caller can fix it.
 pub const BAD_PATTERN = "'pattern' is not a supported regex ({s}); the syntax is the editor find bar's: classes, groups, alternation, quantifiers, \\b, line anchors; no backreferences or lookaround";
 
-/// Lowercase hex SHA-256 of `s`: lets a caller paging a long body tell
-/// whether it changed between two pages.
-pub fn sha256Hex(s: []const u8) [64]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(s, &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
-}
-
 const t = std.testing;
 
 test "truncation stays on a codepoint" {
@@ -229,6 +221,4 @@ test "regex matches carry context, stop at the cap and keep counting" {
 test "web_fetch takes the body modes only" {
     try t.expect(Mode.text.fetchable() and Mode.raw.fetchable() and Mode.regex.fetchable());
     try t.expect(!Mode.links.fetchable() and !Mode.resources.fetchable());
-    const h = sha256Hex("abc");
-    try t.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &h);
 }
