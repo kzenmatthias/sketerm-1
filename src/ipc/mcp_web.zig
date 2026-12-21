@@ -2705,7 +2705,7 @@ pub fn head(res: *mcp.Res, arena: std.mem.Allocator, mode: Mode, v: View) !void 
     // "loading" reads as slow instead of stuck (a self-signed router
     // once cost a whole session of guessing).
     if (v.cert) |ce| {
-        try res.raw("cert", try certJson(arena, ce));
+        try res.fact("cert", ce);
         const subject = if (ce.subject.len > 0) ce.subject else "(unknown)";
         const issuer = if (ce.issuer.len > 0) ce.issuer else "(unknown)";
         const host = if (ce.host.len > 0) ce.host else ce.url;
@@ -2717,38 +2717,20 @@ pub fn head(res: *mcp.Res, arena: std.mem.Allocator, mode: Mode, v: View) !void 
             try res.textf("certificate REFUSED on {s}: {s}; issued to {s} by {s}; sha256 {s}. The load failed closed. To trust exactly this certificate, web_open again with accept_cert set to that fingerprint", .{ host, ce.msg, subject, issuer, if (ce.fingerprint.len > 0) ce.fingerprint else "(unavailable)" });
     }
     if (v.load_error) |le| {
-        try res.raw("load_error", try loadErrJson(arena, le));
+        try res.fact("load_error", le);
         try res.textf("load failed: {s} ({d}) for {s}", .{ le.msg, le.code, if (le.url.len > 0) le.url else v.url });
     }
     // Healed, not failed, but stated: a caller timing a load, or one
     // that saw a fetch reject at the same moment, needs to know the
     // local network blinked underneath the page.
     if (v.fedcm) |f| {
-        try res.raw("federated_signin", try fedcmJson(arena, f));
+        try res.fact("federated_signin", f);
         try res.textf("federated sign-in (FedCM) was DISMISSED on this page: a headless view has nobody to choose an account ({d} offered, waiting on {s}). The page was refused and nobody was signed in; use another sign-in method of the site, or the user's own browser", .{ f.accounts, f.kind });
     }
     if (v.load_retry) |lr| {
-        try res.raw("load_retry", try loadErrJson(arena, lr));
+        try res.fact("load_retry", lr);
         try res.textf("the browser reloaded {s} once after {s} ({d}): a local network interface came or went (a container starting, a VPN) and the engine abandoned the in-flight load; in-page fetches at that moment failed too", .{ if (lr.url.len > 0) lr.url else v.url, lr.msg, lr.code });
     }
-}
-
-fn certJson(arena: std.mem.Allocator, ce: CertState) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(ce, .{}, &aw.writer);
-    return aw.written();
-}
-
-fn fedcmJson(arena: std.mem.Allocator, f: FedcmState) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(f, .{}, &aw.writer);
-    return aw.written();
-}
-
-fn loadErrJson(arena: std.mem.Allocator, le: LoadErrState) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(le, .{}, &aw.writer);
-    return aw.written();
 }
 
 /// A payload block (`mcp.Res.section`).
@@ -2814,19 +2796,19 @@ fn tabsResult(arena: std.mem.Allocator, mode: Mode, vs: Views) ![]const u8 {
         try std.json.Stringify.value(routeOf(v), .{}, w);
         if (v.cert) |ce| {
             try w.writeAll(",\"cert\":");
-            try w.writeAll(try certJson(arena, ce));
+            try std.json.Stringify.value(ce, .{}, w);
         }
         if (v.load_error) |le| {
             try w.writeAll(",\"load_error\":");
-            try w.writeAll(try loadErrJson(arena, le));
+            try std.json.Stringify.value(le, .{}, w);
         }
         if (v.fedcm) |f| {
             try w.writeAll(",\"federated_signin\":");
-            try w.writeAll(try fedcmJson(arena, f));
+            try std.json.Stringify.value(f, .{}, w);
         }
         if (v.load_retry) |lr| {
             try w.writeAll(",\"load_retry\":");
-            try w.writeAll(try loadErrJson(arena, lr));
+            try std.json.Stringify.value(lr, .{}, w);
         }
         if (mode == .gui) try w.print(",\"focused\":{},\"visible\":{}", .{ v.focused, v.visible });
         if (v.label.len > 0) {
@@ -11929,7 +11911,7 @@ test "a dismissed federated sign-in is a fact of the view, in its state and in t
     var arena_state = testArena();
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const json = try fedcmJson(arena, .{ .kind = "accounts", .accounts = 2 });
+    const json = try std.json.Stringify.valueAlloc(arena, FedcmState{ .kind = "accounts", .accounts = 2 }, .{});
     try t.expectEqualStrings("{\"state\":\"dismissed\",\"kind\":\"accounts\",\"accounts\":2}", json);
 }
 
