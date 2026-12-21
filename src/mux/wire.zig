@@ -907,6 +907,12 @@ pub const EventFrameError = ReadError || error{
     SequenceOverflow,
 };
 
+/// EVENTS payload prefix: first sequence number (u64), event count (u32).
+pub const EVENTS_HEADER = 8 + 4;
+/// Serialized events one EVENTS frame may carry. Past `MAX_SEND_FRAME` an
+/// older client drops the connection, and past `MAX_FRAME` every client does.
+pub const MAX_EVENTS_BODY: usize = MAX_SEND_FRAME - header_size - EVENTS_HEADER;
+
 /// Decode and visit one sequence-stamped EVENTS payload.
 pub fn applyEventFrame(
     payload: []const u8,
@@ -1805,7 +1811,8 @@ test "frame header bytes are the frozen 5-byte layout" {
     try t.expectEqualSlices(u8, &.{
         0x03, 0x00, 0x00, 0x00, // u32 LE length, counting the type byte
         0x04, // FrameType.input
-        'h', 'i',
+        'h',
+        'i',
     }, out.items);
 
     // An empty payload is length 1, and peels back identically.

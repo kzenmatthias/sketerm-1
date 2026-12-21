@@ -7776,7 +7776,8 @@ pub const EventCollector = struct {
     screen: *Screen,
     writer: wire.Writer,
     count: u32 = 0,
-    /// The current batch cannot be represented as a contiguous event stream.
+    /// The current batch cannot be represented as a contiguous event stream,
+    /// or not in one frame every peer reads; a snapshot replaces it.
     serialization_failed: bool = false,
     /// Session log ring to feed (escape-free lines); null = don't.
     ring: ?*logring.LogRing = null,
@@ -7904,12 +7905,14 @@ pub const EventCollector = struct {
             else => {},
         };
         if (!self.serialization_failed) {
-            self.writer.putEvent(fwd) catch {
+            const fits = if (self.writer.putEvent(fwd)) |_| self.writer.buf.items.len <= wire.MAX_EVENTS_BODY else |_| false;
+            if (fits) {
+                self.count += 1;
+            } else {
                 self.serialization_failed = true;
-                self.writer.buf.clearRetainingCapacity();
+                self.writer.buf.clearAndFree(self.writer.allocator);
                 self.count = 0;
-            };
-            if (!self.serialization_failed) self.count += 1;
+            }
         }
         self.screen.apply(fwd);
         var mut = ev;
@@ -8439,6 +8442,43 @@ test "one client frame allocation failure snapshots only that client" {
         const summary = try expectEventFrames(t.allocator, cl, 1, 2, "Z");
         try t.expectEqual(@as(usize, 0), summary.snapshots);
         try t.expectEqual(@as(usize, 1), summary.events);
+    }
+}
+
+test "a drain of many inlined images never queues a frame an older client refuses" {
+    const t = std.testing;
+    const harness = try EventIngestTestHarness.init(t.allocator);
+    defer harness.deinit();
+    var tmpl = "/tmp/sketerm-image-burst-XXXXXX".*;
+    const fd = c.mkstemp(&tmpl);
+    try t.expect(fd >= 0);
+    defer _ = c.unlink(@ptrCast(&tmpl));
+    try t.expectEqual(@as(c_int, 0), c.ftruncate(fd, @import("kitty_inline.zig").MAX_RAW_BYTES));
+    _ = c.close(fd);
+    const path_b64 = try @import("../util/b64.zig").encodeAlloc(t.allocator, std.mem.sliceTo(&tmpl, 0));
+    defer t.allocator.free(path_b64);
+    const apc = try std.fmt.allocPrint(t.allocator, "\x1b_Ga=t,f=100,t=f;{s}\x1b\\", .{path_b64});
+    defer t.allocator.free(apc);
+
+    var batch = harness.daemon.ingestBegin(&harness.session);
+    ingestBytes(&harness.session, &batch, "AB");
+    // Six images are past even the 64 MiB a current client reads.
+    for (0..6) |_| ingestBytes(&harness.session, &batch, apc);
+    harness.daemon.ingestFinish(&harness.session, &batch, true);
+    for (&harness.clients) |*cl| {
+        const first = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+        try t.expect(first.consumed <= wire.MAX_SEND_FRAME);
+        const summary = try expectSnapshotFrames(t.allocator, cl, 0, "AB");
+        try t.expectEqual(EventIngestFrameSummary{ .snapshots = 1 }, summary);
+    }
+
+    harness.clearFrames();
+    var next_batch = harness.daemon.ingestBegin(&harness.session);
+    ingestBytes(&harness.session, &next_batch, "C");
+    harness.daemon.ingestFinish(&harness.session, &next_batch, true);
+    for (&harness.clients) |*cl| {
+        const summary = try expectEventFrames(t.allocator, cl, 0, 1, "C");
+        try t.expectEqual(EventIngestFrameSummary{ .events = 1 }, summary);
     }
 }
 
