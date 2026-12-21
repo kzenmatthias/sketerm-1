@@ -1541,10 +1541,6 @@ const UiScratch = struct {
     }
 };
 
-const UI_DOC =
-    \\{"title":"Epoch 41","root":"ok","components":{"ok":{"type":"button","text":"Approve","action":"approve"}}}
-;
-
 test "ui_show sends the document to the GUI, and ui_save reads the live one back" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
