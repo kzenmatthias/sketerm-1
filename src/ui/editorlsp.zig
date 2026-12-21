@@ -129,16 +129,14 @@ pub fn saveSnapshot(tab: *const ETab, alloc: std.mem.Allocator) ?[]u8 {
     // Save As rebinds *after* the write; the old server's capabilities
     // say nothing about the destination's didSave contract.
     if (tab.save_as_spec == null) {
-        if (tab.lsp) |st| {
-            if (st.conn) |cn| {
-                if (cn.sess.state == .ready and !cn.sess.caps.save_include_text) return null;
-            } else if (st.pending_save == null) return null;
+        if (if (tab.lsp) |st| st.conn else null) |cn| {
+            if (cn.sess.state == .ready and !cn.sess.caps.save_include_text) return null;
         } else if (!remoteOpenPending(tab)) return null;
     }
     return tab.doc.textAlloc(alloc) catch null;
 }
 
-/// A remote open still in flight has no TabState yet, but its first didSave must survive.
+/// A remote open still in flight has no TabState yet, or one a dropped link unbound, but its first didSave must survive.
 fn remoteOpenPending(tab: *const ETab) bool {
     const host = paths.parseSpec(tab.spec orelse return false).host orelse return false;
     const link = registry.findLink(host) orelse return false;

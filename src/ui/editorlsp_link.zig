@@ -430,6 +430,10 @@ test "editorlsp link: Save As admits the new open before the old reply and rejec
     defer a.free(snapshot);
     mgr.onSaved(&tab, snapshot);
     try t.expect(tab.lsp.?.pending_save != null);
+    // Unbound state left by a dropped link counts the same as none at all.
+    tab.lsp.?.clearPendingSave();
+    a.free(editorlsp.saveSnapshot(&tab, a) orelse return error.TestUnexpectedResult);
+    mgr.onSaved(&tab, snapshot);
     link.onLspReply("{\"req\":1,\"ok\":true,\"chan\":71,\"name\":\"test\",\"root\":\"/new\"}");
     try t.expect(tab.lsp.?.conn == null);
     try t.expectEqualStrings(snapshot, tab.lsp.?.pending_save.?);
