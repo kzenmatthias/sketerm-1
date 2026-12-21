@@ -354,9 +354,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     // --- Font + document + layout + selections ---
     const font_path = atlas_mod.resolveFamilyPath(allocator, "DejaVu Sans") orelse
         atlas_mod.resolveFamilyPath(allocator, "Sans") orelse {
-            std.debug.print("smoke-editor: fontconfig found no Sans font\n", .{});
-            return 1;
-        };
+        std.debug.print("smoke-editor: fontconfig found no Sans font\n", .{});
+        return 1;
+    };
     defer allocator.free(font_path);
     std.debug.print("smoke-editor: font={s}\n", .{font_path});
     const atlas = try Atlas.init(allocator, font_path.ptr, FONT_SIZE);

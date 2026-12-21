@@ -629,18 +629,18 @@ pub fn build(b: *std.Build) void {
 
     // Headless image-render smoke — `zig build smoke-image`.
     if (has_egl) {
-    const smoke_mod = dev.module(b, target, "src/smoke_image.zig");
-    // image_pass imports c.zig which @cIncludes gtk/gtk.h etc, so we
-    // need every system header path. Reuse the same set as the main
-    // exe.
-    configureSysDeps(b, smoke_mod, cbindings_mod);
-    smoke_mod.addImport("build_options", dev.glib_opts);
-    addVideo(b, smoke_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
-    addEgl(smoke_mod, egl_mod);
-    const smoke = dev.executable(b, "sketerm-smoke-image", smoke_mod);
-    const smoke_run = b.addRunArtifact(smoke);
-    const smoke_step = b.step("smoke-image", "Headless GL image render check");
-    smoke_step.dependOn(&smoke_run.step);
+        const smoke_mod = dev.module(b, target, "src/smoke_image.zig");
+        // image_pass imports c.zig which @cIncludes gtk/gtk.h etc, so we
+        // need every system header path. Reuse the same set as the main
+        // exe.
+        configureSysDeps(b, smoke_mod, cbindings_mod);
+        smoke_mod.addImport("build_options", dev.glib_opts);
+        addVideo(b, smoke_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
+        addEgl(smoke_mod, egl_mod);
+        const smoke = dev.executable(b, "sketerm-smoke-image", smoke_mod);
+        const smoke_run = b.addRunArtifact(smoke);
+        const smoke_step = b.step("smoke-image", "Headless GL image render check");
+        smoke_step.dependOn(&smoke_run.step);
     }
 
     // End-to-end GUI smoke — `zig build smoke-e2e`. Fully headless and
@@ -894,31 +894,31 @@ pub fn build(b: *std.Build) void {
     // border were rendered. Catches regressions in the instanced
     // cell pipeline + multi-page atlas.
     if (has_egl) {
-    const smoke_cell_mod = dev.module(b, target, "src/smoke_cell.zig");
-    configureSysDeps(b, smoke_cell_mod, cbindings_mod);
-    smoke_cell_mod.addImport("build_options", dev.glib_opts);
-    addVideo(b, smoke_cell_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
-    addEgl(smoke_cell_mod, egl_mod);
-    // The shipped CRT shader, embedded so the smoke test compiles
-    // and runs the REAL file (data/ is outside the module root).
-    smoke_cell_mod.addAnonymousImport("crt_glsl", .{
-        .root_source_file = b.path("data/shaders/crt.glsl"),
-    });
-    smoke_cell_mod.addAnonymousImport("crt_lottes_glsl", .{
-        .root_source_file = b.path("data/shaders/crt-lottes.glsl"),
-    });
-    // GPL-licensed port files — embedded ONLY into this test binary,
-    // which is never distributed (see data/shaders/README).
-    smoke_cell_mod.addAnonymousImport("crt_easymode_glsl", .{
-        .root_source_file = b.path("data/shaders/crt-easymode.glsl"),
-    });
-    smoke_cell_mod.addAnonymousImport("zfast_crt_glsl", .{
-        .root_source_file = b.path("data/shaders/zfast-crt.glsl"),
-    });
-    const smoke_cell = dev.executable(b, "sketerm-smoke-cell", smoke_cell_mod);
-    const smoke_cell_run = b.addRunArtifact(smoke_cell);
-    const smoke_cell_step = b.step("smoke-cell", "Headless GL cell-pipeline render check");
-    smoke_cell_step.dependOn(&smoke_cell_run.step);
+        const smoke_cell_mod = dev.module(b, target, "src/smoke_cell.zig");
+        configureSysDeps(b, smoke_cell_mod, cbindings_mod);
+        smoke_cell_mod.addImport("build_options", dev.glib_opts);
+        addVideo(b, smoke_cell_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
+        addEgl(smoke_cell_mod, egl_mod);
+        // The shipped CRT shader, embedded so the smoke test compiles
+        // and runs the REAL file (data/ is outside the module root).
+        smoke_cell_mod.addAnonymousImport("crt_glsl", .{
+            .root_source_file = b.path("data/shaders/crt.glsl"),
+        });
+        smoke_cell_mod.addAnonymousImport("crt_lottes_glsl", .{
+            .root_source_file = b.path("data/shaders/crt-lottes.glsl"),
+        });
+        // GPL-licensed port files — embedded ONLY into this test binary,
+        // which is never distributed (see data/shaders/README).
+        smoke_cell_mod.addAnonymousImport("crt_easymode_glsl", .{
+            .root_source_file = b.path("data/shaders/crt-easymode.glsl"),
+        });
+        smoke_cell_mod.addAnonymousImport("zfast_crt_glsl", .{
+            .root_source_file = b.path("data/shaders/zfast-crt.glsl"),
+        });
+        const smoke_cell = dev.executable(b, "sketerm-smoke-cell", smoke_cell_mod);
+        const smoke_cell_run = b.addRunArtifact(smoke_cell);
+        const smoke_cell_step = b.step("smoke-cell", "Headless GL cell-pipeline render check");
+        smoke_cell_step.dependOn(&smoke_cell_run.step);
     }
 
     // Headless cell-upload microbench — `zig build bench-cell-upload`.
@@ -927,24 +927,24 @@ pub fn build(b: *std.Build) void {
     // draw + GPU-finish latency. Used to isolate GL cost from GTK4 /
     // Wayland integration when chasing render stalls.
     if (has_egl) {
-    const bench_cell_mod = b.createModule(.{
-        .root_source_file = b.path("src/bench_cell_upload.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    configureSysDeps(b, bench_cell_mod, cbindings_mod);
-    bench_cell_mod.addImport("build_options", glib_opts_mod);
-    addVideo(b, bench_cell_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
-    addEgl(bench_cell_mod, egl_mod);
-    const bench_cell = b.addExecutable(.{
-        .name = "sketerm-bench-cell-upload",
-        .root_module = bench_cell_mod,
-        .use_lld = use_lld,
-    });
-    const bench_cell_run = b.addRunArtifact(bench_cell);
-    const bench_cell_step = b.step("bench-cell-upload", "Headless cell-upload microbench (isolates GL from GTK)");
-    bench_cell_step.dependOn(&bench_cell_run.step);
+        const bench_cell_mod = b.createModule(.{
+            .root_source_file = b.path("src/bench_cell_upload.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        configureSysDeps(b, bench_cell_mod, cbindings_mod);
+        bench_cell_mod.addImport("build_options", glib_opts_mod);
+        addVideo(b, bench_cell_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
+        addEgl(bench_cell_mod, egl_mod);
+        const bench_cell = b.addExecutable(.{
+            .name = "sketerm-bench-cell-upload",
+            .root_module = bench_cell_mod,
+            .use_lld = use_lld,
+        });
+        const bench_cell_run = b.addRunArtifact(bench_cell);
+        const bench_cell_step = b.step("bench-cell-upload", "Headless cell-upload microbench (isolates GL from GTK)");
+        bench_cell_step.dependOn(&bench_cell_run.step);
     }
 
     // Headless transparency smoke — `zig build smoke-transparency`.
@@ -952,15 +952,15 @@ pub fn build(b: *std.Build) void {
     // asserts the readback FBO retains translucency. Plan-v3 had
     // this gating C; added retroactively as regression coverage.
     if (has_egl) {
-    const smoke_trans_mod = dev.module(b, target, "src/smoke_transparency.zig");
-    configureSysDeps(b, smoke_trans_mod, cbindings_mod);
-    smoke_trans_mod.addImport("build_options", dev.glib_opts);
-    addVideo(b, smoke_trans_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
-    addEgl(smoke_trans_mod, egl_mod);
-    const smoke_trans = dev.executable(b, "sketerm-smoke-transparency", smoke_trans_mod);
-    const smoke_trans_run = b.addRunArtifact(smoke_trans);
-    const smoke_trans_step = b.step("smoke-transparency", "Headless GL bg-alpha render check");
-    smoke_trans_step.dependOn(&smoke_trans_run.step);
+        const smoke_trans_mod = dev.module(b, target, "src/smoke_transparency.zig");
+        configureSysDeps(b, smoke_trans_mod, cbindings_mod);
+        smoke_trans_mod.addImport("build_options", dev.glib_opts);
+        addVideo(b, smoke_trans_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
+        addEgl(smoke_trans_mod, egl_mod);
+        const smoke_trans = dev.executable(b, "sketerm-smoke-transparency", smoke_trans_mod);
+        const smoke_trans_run = b.addRunArtifact(smoke_trans);
+        const smoke_trans_step = b.step("smoke-transparency", "Headless GL bg-alpha render check");
+        smoke_trans_step.dependOn(&smoke_trans_run.step);
     }
 
     // Headless editor-pipeline smoke — `zig build smoke-editor`.
@@ -969,37 +969,37 @@ pub fn build(b: *std.Build) void {
     // asserting itemization, bidi order, hit testing, cache
     // invalidation, and rendered selection/caret pixels.
     if (has_egl) {
-    const smoke_editor_mod = dev.module(b, target, "src/smoke_editor.zig");
-    configureSysDeps(b, smoke_editor_mod, cbindings_mod);
-    smoke_editor_mod.addImport("build_options", dev.glib_opts);
-    addVideo(b, smoke_editor_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
-    addEgl(smoke_editor_mod, egl_mod);
-    addTreeSitter(b, smoke_editor_mod, tree_sitter);
-    const smoke_editor = dev.executable(b, "sketerm-smoke-editor", smoke_editor_mod);
-    const smoke_editor_run = b.addRunArtifact(smoke_editor);
-    // The LSP stage spawns the stub server by path; building it first
-    // is what makes `zig build smoke-editor` self-contained.
-    dev_bins.drive(smoke_editor_run, &.{dev_bins.lsp_stub});
-    const smoke_editor_step = b.step("smoke-editor", "Headless editor text pipeline render check");
-    smoke_editor_step.dependOn(&smoke_editor_run.step);
+        const smoke_editor_mod = dev.module(b, target, "src/smoke_editor.zig");
+        configureSysDeps(b, smoke_editor_mod, cbindings_mod);
+        smoke_editor_mod.addImport("build_options", dev.glib_opts);
+        addVideo(b, smoke_editor_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
+        addEgl(smoke_editor_mod, egl_mod);
+        addTreeSitter(b, smoke_editor_mod, tree_sitter);
+        const smoke_editor = dev.executable(b, "sketerm-smoke-editor", smoke_editor_mod);
+        const smoke_editor_run = b.addRunArtifact(smoke_editor);
+        // The LSP stage spawns the stub server by path; building it first
+        // is what makes `zig build smoke-editor` self-contained.
+        dev_bins.drive(smoke_editor_run, &.{dev_bins.lsp_stub});
+        const smoke_editor_step = b.step("smoke-editor", "Headless editor text pipeline render check");
+        smoke_editor_step.dependOn(&smoke_editor_run.step);
     }
 
     // Desktop-GL core shader smoke — `zig build smoke-gl-core`.
     // Compiles every shader under a GL 3.3 core context: the macOS
     // GDK path, provable on a Linux box via Mesa's EGL desktop-GL.
     if (has_egl) {
-    const smoke_core_mod = dev.module(b, target, "src/smoke_gl_core.zig");
-    configureSysDeps(b, smoke_core_mod, cbindings_mod);
-    smoke_core_mod.addImport("build_options", dev.glib_opts);
-    addVideo(b, smoke_core_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
-    addEgl(smoke_core_mod, egl_mod);
-    smoke_core_mod.addAnonymousImport("crt_glsl", .{
-        .root_source_file = b.path("data/shaders/crt.glsl"),
-    });
-    const smoke_core = dev.executable(b, "sketerm-smoke-gl-core", smoke_core_mod);
-    const smoke_core_run = b.addRunArtifact(smoke_core);
-    const smoke_core_step = b.step("smoke-gl-core", "Compile all shaders under desktop GL 3.3 core (macOS GL path)");
-    smoke_core_step.dependOn(&smoke_core_run.step);
+        const smoke_core_mod = dev.module(b, target, "src/smoke_gl_core.zig");
+        configureSysDeps(b, smoke_core_mod, cbindings_mod);
+        smoke_core_mod.addImport("build_options", dev.glib_opts);
+        addVideo(b, smoke_core_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
+        addEgl(smoke_core_mod, egl_mod);
+        smoke_core_mod.addAnonymousImport("crt_glsl", .{
+            .root_source_file = b.path("data/shaders/crt.glsl"),
+        });
+        const smoke_core = dev.executable(b, "sketerm-smoke-gl-core", smoke_core_mod);
+        const smoke_core_run = b.addRunArtifact(smoke_core);
+        const smoke_core_step = b.step("smoke-gl-core", "Compile all shaders under desktop GL 3.3 core (macOS GL path)");
+        smoke_core_step.dependOn(&smoke_core_run.step);
     }
 
     const tests_mod = b.createModule(.{
@@ -1031,7 +1031,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_tests = b.addRunArtifact(tests);
     unitTestDaemon(run_tests, dev_bins);
-    const test_roots = b.addSystemCommand(&.{ "bash" });
+    const test_roots = b.addSystemCommand(&.{"bash"});
     test_roots.addFileArg(b.path("dist/test-test-roots.sh"));
     test_roots.has_side_effects = true;
     const test_graph_step = b.step("test-graph", "Verify direct unit-test root coverage and dependency tiers");
@@ -2483,7 +2483,7 @@ fn configureVideo(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 
     const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     const pkgs = [_][]const u8{ "x264", "libavcodec", "libavutil", "SvtAv1Enc" };
-    for (pkgs[0 .. if (av1enc) pkgs.len else base_pkgs.len]) |pkg| addPkgConfigIncludes(b, mod, pkg);
+    for (pkgs[0..if (av1enc) pkgs.len else base_pkgs.len]) |pkg| addPkgConfigIncludes(b, mod, pkg);
     mod.addCSourceFile(.{ .file = b.path("vendor/x264_shim.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("vendor/avdec_shim.c"), .flags = &.{"-O2"} });
     if (av1enc) mod.addCSourceFile(.{ .file = b.path("vendor/svtav1_shim.c"), .flags = &.{"-O2"} });

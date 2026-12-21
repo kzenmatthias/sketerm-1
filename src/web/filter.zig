@@ -519,8 +519,8 @@ pub fn hostWithin(host: []const u8, base: []const u8) bool {
 /// Two-part public suffixes the registrable-domain approximation must
 /// know about, or every co.uk site becomes one site.
 const two_part_suffixes = [_][]const u8{
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
-    "co.jp", "ne.jp",  "or.jp", "com.br", "com.cn", "com.tw", "co.kr",
+    "co.uk", "org.uk", "ac.uk",  "gov.uk", "com.au", "net.au", "org.au",
+    "co.jp", "ne.jp",  "or.jp",  "com.br", "com.cn", "com.tw", "co.kr",
     "co.in", "co.za",  "com.mx", "com.ar", "com.tr", "co.nz",
 };
 

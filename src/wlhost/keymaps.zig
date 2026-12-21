@@ -25,9 +25,9 @@ pub fn get(name: []const u8) ?[]const u8 {
 
 test "layout lookup resolves names and aliases" {
     const t = @import("std").testing;
-    try t.expect(get("us").? .ptr == us.ptr);
-    try t.expect(get("").? .ptr == us.ptr);
-    try t.expect(get("azerty").? .ptr == be.ptr);
-    try t.expect(get("qwertz").? .ptr == de.ptr);
+    try t.expect(get("us").?.ptr == us.ptr);
+    try t.expect(get("").?.ptr == us.ptr);
+    try t.expect(get("azerty").?.ptr == be.ptr);
+    try t.expect(get("qwertz").?.ptr == de.ptr);
     try t.expect(get("dvorak") == null);
 }

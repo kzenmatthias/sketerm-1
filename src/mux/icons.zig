@@ -192,7 +192,6 @@ fn iconSuffixes(name: []const u8) []const []const u8 {
         &.{ ".png", ".svg", ".svgz" };
 }
 
-
 // ─── tests ──────────────────────────────────────────────────────
 
 const t = std.testing;

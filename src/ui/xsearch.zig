@@ -273,11 +273,13 @@ test "a session that cannot be searched is skipped and the rest still answer" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sessions = [_]mux_cli.SessionInfo{ .{ .name = "detached-host" }, .{ .name = "local" } };
-    var daemon = FakeDaemon{ .replies = &.{
-        // A malformed reply is as good as no reply.
-        .{ .name = "detached-host", .json = "{\"hits\":" },
-        .{ .name = "local", .json = "{\"hits\":[{\"back\":2,\"text\":\"found\"}]}" },
-    } };
+    var daemon = FakeDaemon{
+        .replies = &.{
+            // A malformed reply is as good as no reply.
+            .{ .name = "detached-host", .json = "{\"hits\":" },
+            .{ .name = "local", .json = "{\"hits\":[{\"back\":2,\"text\":\"found\"}]}" },
+        },
+    };
     defer daemon.deinit();
 
     var hits: std.ArrayList(Hit) = .empty;

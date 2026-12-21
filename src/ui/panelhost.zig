@@ -3027,7 +3027,8 @@ fn panelPatch(
             error.AssetOriginUnavailable => return protocol.writeErr(
                 out,
                 allocator,
-                .unavailable, "panel asset origin is no longer available; new image sources cannot be hydrated and the patch was not committed",
+                .unavailable,
+                "panel asset origin is no longer available; new image sources cannot be hydrated and the patch was not committed",
             ),
             else => return protocol.writeErr(out, allocator, .failed, "out of memory composing the direct panel asset transaction"),
         };

@@ -593,7 +593,10 @@ test "unit header bytes are the frozen 5-byte layout" {
     try t.expectEqualSlices(u8, &.{
         0x05, 0x00, 0x00, 0x00,
         0x01, // Tag.wl_msg
-        'a', 'b', 'c', 'd',
+        'a',
+        'b',
+        'c',
+        'd',
     }, out.items);
 
     // A fused header + fixed-prefix helper writes the same header.
@@ -602,9 +605,16 @@ test "unit header bytes are the frozen 5-byte layout" {
     try t.expectEqualSlices(u8, &.{
         0x0b, 0x00, 0x00, 0x00, // 8 prefix + 2 bytes + tag
         0x03, // Tag.pool_update
-        0x44, 0x33, 0x22, 0x11,
-        0x88, 0x77, 0x66, 0x55,
-        'x', 'y',
+        0x44,
+        0x33,
+        0x22,
+        0x11,
+        0x88,
+        0x77,
+        0x66,
+        0x55,
+        'x',
+        'y',
     }, out.items);
 
     try t.expectEqual(@as(usize, 5), header_size);

@@ -97,7 +97,6 @@ fn say(msg: []const u8) void {
     _ = c.fflush(platform.stdout());
 }
 
-
 const smokecli = @import("smoke/displaycli.zig");
 const CliResult = smokecli.CliResult;
 const CreateReply = smokecli.CreateReply;

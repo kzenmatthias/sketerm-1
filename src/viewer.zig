@@ -481,8 +481,8 @@ pub fn archiveSummary(buf: []u8, rows: []const ArchiveRow, truncated: bool) []co
     for (rows) |r| dirs += @intFromBool(r.is_dir);
     const files = rows.len - dirs;
     return std.fmt.bufPrint(buf, "{d} folder{s}, {d} file{s}{s}", .{
-        dirs,  if (dirs == 1) "" else "s",
-        files, if (files == 1) "" else "s",
+        dirs,                                  if (dirs == 1) "" else "s",
+        files,                                 if (files == 1) "" else "s",
         if (truncated) " (truncated)" else "",
     }) catch "";
 }

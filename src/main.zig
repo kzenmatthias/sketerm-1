@@ -341,7 +341,7 @@ const HELP_TEXT =
     \\  Ctrl+Shift+I          Pin / unpin current tab
     \\  Ctrl+Shift+Up/Down    Jump to prev/next OSC 133 prompt mark
     \\  Ctrl+Shift+Left/Right Cycle focus between panes in the tab
-    ++ TREE_SHORTCUT_HELP ++
+++ TREE_SHORTCUT_HELP ++
     \\  Ctrl+= / Ctrl+-       Increase / decrease font size
     \\  Ctrl+0                Reset font size
     \\  Ctrl+,                Open Preferences (also: right-click menu)

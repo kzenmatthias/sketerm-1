@@ -1974,16 +1974,16 @@ fn hasState(states: []const u8, want: []const u8) bool {
 /// Roles that name the thing a control belongs to: the ancestor an
 /// action echo and an eval element result cite. The ONE declaring home.
 pub const CONTEXT_ROLES = [_][]const u8{
-    "row", "listitem", "treeitem", "option", "menuitem", "tab",
-    "dialog", "alertdialog", "group", "region", "article", "form",
-    "navigation", "menu", "tabpanel", "listbox", "figure",
+    "row",        "listitem",    "treeitem", "option",  "menuitem", "tab",
+    "dialog",     "alertdialog", "group",    "region",  "article",  "form",
+    "navigation", "menu",        "tabpanel", "listbox", "figure",
 };
 
 /// Roles that carry a value a form submits. The ONE declaring home for
 /// the `form` query.
 pub const FORM_ROLES = [_][]const u8{
-    "textbox",  "searchbox", "checkbox", "radio",      "combobox",   "listbox",
-    "switch",   "slider",    "spinbutton", "colorpicker", "option",   "menuitemcheckbox",
+    "textbox",       "searchbox", "checkbox",   "radio",       "combobox", "listbox",
+    "switch",        "slider",    "spinbutton", "colorpicker", "option",   "menuitemcheckbox",
     "menuitemradio",
 };
 

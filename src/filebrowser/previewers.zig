@@ -357,7 +357,8 @@ test "renderCastMeta reads v2 and v3 headers and refuses non-casts" {
     defer a.free(stamped);
     try t.expect(std.mem.indexOf(u8, stamped, "\nRecorded: 20") != null);
     // Control bytes in an untrusted title are flattened, never shown.
-    const hostile = renderCastMeta(a,
+    const hostile = renderCastMeta(
+        a,
         "{\"version\": 2, \"width\": 4, \"height\": 2, \"title\": \"a\\u001bb\"}\n",
     ).?;
     defer a.free(hostile);

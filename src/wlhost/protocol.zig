@@ -1053,9 +1053,8 @@ pub const all = [_]*const Interface{
     &xdg_activation_v1,              &xdg_activation_token_v1,                 &wp_presentation,                 &wp_presentation_feedback,
     &zwp_idle_inhibit_manager_v1,    &zwp_idle_inhibitor_v1,                   &zwp_pointer_gestures_v1,         &zwp_pointer_gesture_swipe_v1,
     &zwp_pointer_gesture_pinch_v1,   &zwp_pointer_gesture_hold_v1,             &zwp_linux_dmabuf_v1,             &zwp_linux_buffer_params_v1,
-    &zwp_linux_dmabuf_feedback_v1,   &zxdg_output_manager_v1,                  &zxdg_output_v1,
-    &wl_fixes,                       &zxdg_exporter_v2,                        &zxdg_importer_v2,
-    &zxdg_exported_v2,               &zxdg_imported_v2,
+    &zwp_linux_dmabuf_feedback_v1,   &zxdg_output_manager_v1,                  &zxdg_output_v1,                  &wl_fixes,
+    &zxdg_exporter_v2,               &zxdg_importer_v2,                        &zxdg_exported_v2,                &zxdg_imported_v2,
     &xdg_wm_dialog_v1,               &xdg_dialog_v1,
 };
 

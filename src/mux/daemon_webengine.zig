@@ -197,8 +197,7 @@ pub fn handleWebEngineOpen(self: *Daemon, cl: *Client, r: WebOpReq) void {
     }
     const entry = slot.?;
     // Validated before the fork: the child only setenvs a known name.
-    const webgl: ?[:0]const u8 = if (r.webgl.len == 0) null else if (@import("../web/ozone.zig").WebglPolicy.parse(r.webgl)) |p| @tagName(p) else
-        return webReplyErr(cl, r.req, "engine_open: webgl must be auto, hardware or off");
+    const webgl: ?[:0]const u8 = if (r.webgl.len == 0) null else if (@import("../web/ozone.zig").WebglPolicy.parse(r.webgl)) |p| @tagName(p) else return webReplyErr(cl, r.req, "engine_open: webgl must be auto, hardware or off");
     entry.diagnostic.deinit();
     entry.diagnostic = @import("../web/diagnostic.zig").Capture.init() catch
         return webReplyErr(cl, r.req, "could not create helper diagnostic capture");

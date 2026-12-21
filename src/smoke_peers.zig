@@ -1355,8 +1355,7 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
     const ssh = FakeSsh.make(arena, root, "fed", &mem, mux_bin);
     const cin = FedHost.make(arena, root, "fc");
     const cin_ssh = FakeSsh.make(arena, root, "cin", &hub, mux_bin);
-    writeFileOrFail(std.fmt.allocPrintSentinel(arena, "{s}/sketerm/config.conf", .{hub.cfg}, 0) catch fail("oom"),
-        "peer_hub = true\n\n[domain." ++ FED_DOMAIN ++ "]\nhost = " ++ FED_DOMAIN ++ "\ntransport = ssh\npeers = true\n\n[domain." ++ FED_CALLIN ++ "]\npeers = true\npeer_link = inbound\n", 0o600);
+    writeFileOrFail(std.fmt.allocPrintSentinel(arena, "{s}/sketerm/config.conf", .{hub.cfg}, 0) catch fail("oom"), "peer_hub = true\n\n[domain." ++ FED_DOMAIN ++ "]\nhost = " ++ FED_DOMAIN ++ "\ntransport = ssh\npeers = true\n\n[domain." ++ FED_CALLIN ++ "]\npeers = true\npeer_link = inbound\n", 0o600);
     writeFileOrFail(std.fmt.allocPrintSentinel(arena, "{s}/sketerm/config.conf", .{cin.cfg}, 0) catch fail("oom"), CALLIN_CONFIG, 0o600);
 
     var mem_pid = startFedDaemon(arena, &mem, mux_bin, null, null);

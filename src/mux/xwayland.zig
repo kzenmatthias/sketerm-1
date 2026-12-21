@@ -579,12 +579,10 @@ fn putBe16(buf: []u8, pos: *usize, value: u16) void {
     pos.* += 2;
 }
 
-
 fn clearCloexec(fd: c_int) void {
     const flags = c.fcntl(fd, c.F_GETFD);
     if (flags >= 0) _ = c.fcntl(fd, c.F_SETFD, flags & ~c.FD_CLOEXEC);
 }
-
 
 const nowMs = @import("../util/clock.zig").nowMs;
 

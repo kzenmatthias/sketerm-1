@@ -127,8 +127,6 @@ fn toGray(allocator: std.mem.Allocator, rgba: []const u8, w: u32, h: u32) Error!
     return out;
 }
 
-
-
 const Create = *const fn () callconv(.c) ?*anyopaque;
 const Delete = *const fn (?*anyopaque) callconv(.c) void;
 const Init3 = *const fn (?*anyopaque, ?[*:0]const u8, [*:0]const u8) callconv(.c) c_int;

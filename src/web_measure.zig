@@ -32,7 +32,6 @@ var g_alloc: std.mem.Allocator = undefined;
 var g_mux_sock: []const u8 = "";
 var display_ready = false;
 
-
 fn reap(pid: c.pid_t, sig: c_int, grace_ms: u32) void {
     if (pid <= 0) return;
     _ = c.kill(pid, sig);

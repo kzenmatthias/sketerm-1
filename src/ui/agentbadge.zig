@@ -50,9 +50,9 @@ const CSS: [:0]const u8 = blk: {
         \\    box-shadow: none;
         \\    border: none;
         \\
-    // `background-image: none`: GTK's built-in theme (GTK_THEME set,
-    // libadwaita's stylesheet off) paints buttons with an image, which
-    // covered this white and left the dark text on a dark button.
+        // `background-image: none`: GTK's built-in theme (GTK_THEME set,
+        // libadwaita's stylesheet off) paints buttons with an image, which
+        // covered this white and left the dark text on a dark button.
     ++ "    background-image: none;\n" ++
         "    background-color: " ++ hex(glance.CHIP_BG) ++ ";\n" ++
         "    color: " ++ hex(glance.CHIP_FG) ++ ";\n}\n" ++
@@ -358,4 +358,3 @@ pub const Badge = struct {
         c.gtk_widget_set_visible(self.box, 1);
     }
 };
-

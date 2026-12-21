@@ -245,9 +245,9 @@ fn runStage(allocator: std.mem.Allocator, sock_path: []const u8, stage: Stage, m
     conn.sendJson(.spawn, .{
         .name = name,
         .argv = [_][]const u8{
-            mpv,           "--no-config",   "--vo=wlshm",        "--no-audio",   "--hwdec=no",
-            "--loop=inf",  "--really-quiet", "--osd-level=0",    "--no-osc",     "--border=no",
-            "--no-input-default-bindings", geometry, "--keepaspect-window=no", SOURCE,
+            mpv,                           "--no-config",    "--vo=wlshm",             "--no-audio", "--hwdec=no",
+            "--loop=inf",                  "--really-quiet", "--osd-level=0",          "--no-osc",   "--border=no",
+            "--no-input-default-bindings", geometry,         "--keepaspect-window=no", SOURCE,
         },
         .rows = @as(u16, 10),
         .cols = @as(u16, 60),

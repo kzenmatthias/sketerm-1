@@ -317,7 +317,7 @@ test "every filter writes the PNG residuals, then round-trips in place (incl. pa
             10, 20, 30, 40, 15, 25, 35, 45,
             11, 21, 31, 41, 99, 88, 77, 66,
             50, 60, 70, 80, 52, 62, 72, 82,
-            1,  2,  3,  4, // partial last row (one pixel)
+            1, 2, 3, 4, // partial last row (one pixel)
         };
         const orig = try a.dupe(u8, &buf);
         defer a.free(orig);

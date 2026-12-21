@@ -515,4 +515,3 @@ test "docview: the diff region is stable while typing on a line" {
     try testing.expectEqual(r0.char0, r1.char0);
     try testing.expectEqualStrings("one\ntXwo\nthree\n", r1.text);
 }
-

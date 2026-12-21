@@ -1474,7 +1474,7 @@ test "syntax: tree bracket matching ignores string brackets in every new grammar
         var hl = try Highlighter.init(a, c.lang);
         defer hl.deinit();
         try hl.parse(&doc);
-        const in_string = std.mem.indexOf(u8, c.src, "\"") .? + 1;
+        const in_string = std.mem.indexOf(u8, c.src, "\"").? + 1;
         if (try hl.bracketAt(&doc, in_string)) |p| {
             // A pair may still be found through the byte BEFORE the
             // caret, but never one that starts inside the literal.

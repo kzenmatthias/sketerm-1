@@ -254,10 +254,10 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
         // `.h` is C unless the head reads as C++; a C header full of
         // `#ifdef __cplusplus` guards is still C, so that is no marker.
         .claims = .{ .ext = "h", .markers = &.{
-            "class ",       "namespace ",   "template <",       "template<",
-            "public:",      "private:",     "protected:",       "std::",
+            "class ",              "namespace ",        "template <",        "template<",
+            "public:",             "private:",          "protected:",        "std::",
             "#include <iostream>", "#include <string>", "#include <vector>", "#include <memory>",
-            "constexpr ",   "nullptr",      "virtual ",         "typename ",
+            "constexpr ",          "nullptr",           "virtual ",          "typename ",
         } },
         .comments = C_COMMENTS,
         .strings = &C_STRINGS,
@@ -372,9 +372,9 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
         .lsp_id = "shellscript",
         .extensions = &.{ "sh", "bash", "zsh", "ksh", "ebuild", "eclass", "bats" },
         .filenames = &.{
-            ".bashrc",     ".bash_profile", ".bash_logout", ".bash_aliases", ".profile",
-            ".zshrc",      ".zshenv",       ".zprofile",    ".zlogin",       ".zlogout",
-            ".kshrc",      ".envrc",        "PKGBUILD",     "APKBUILD",      "*.install",
+            ".bashrc", ".bash_profile", ".bash_logout", ".bash_aliases", ".profile",
+            ".zshrc",  ".zshenv",       ".zprofile",    ".zlogin",       ".zlogout",
+            ".kshrc",  ".envrc",        "PKGBUILD",     "APKBUILD",      "*.install",
         },
         .interpreters = &.{ "sh", "bash", "zsh", "ksh", "dash", "ash", "mksh", "busybox" },
         .comments = SHELL_COMMENTS,
@@ -478,9 +478,9 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
         .name = "XML",
         .lsp_id = "xml",
         .extensions = &.{
-            "xml",     "svg",    "xsd",    "xsl",   "xslt",    "rng",   "plist", "xaml",
-            "csproj",  "fsproj", "vbproj", "vcxproj", "props", "targets", "gpx", "kml",
-            "xliff",   "xlf",    "rss",    "atom",  "wsdl",    "glade", "ui",
+            "xml",    "svg",    "xsd",    "xsl",     "xslt",  "rng",     "plist", "xaml",
+            "csproj", "fsproj", "vbproj", "vcxproj", "props", "targets", "gpx",   "kml",
+            "xliff",  "xlf",    "rss",    "atom",    "wsdl",  "glade",   "ui",
         },
         .magic = &.{"<?xml"},
         .comments = MARKUP_COMMENTS,

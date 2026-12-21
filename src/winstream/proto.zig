@@ -657,7 +657,10 @@ test "winstream unit header bytes are the frozen 5-byte layout" {
     try t.expectEqualSlices(u8, &.{
         0x05, 0x00, 0x00, 0x00,
         0x12, // Tag.close_req
-        0x01, 0x00, 0x00, 0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
     }, out.items);
 
     out.clearRetainingCapacity();
@@ -665,9 +668,18 @@ test "winstream unit header bytes are the frozen 5-byte layout" {
     try t.expectEqualSlices(u8, &.{
         0x0e, 0x00, 0x00, 0x00, // 12 prefix + 1 title byte + tag
         0x01, // Tag.win_open
-        0x01, 0x00, 0x00, 0x00,
-        0x02, 0x00, 0x00, 0x00,
-        0x03, 0x00, 0x00, 0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x03,
+        0x00,
+        0x00,
+        0x00,
         'T',
     }, out.items);
 

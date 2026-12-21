@@ -39,10 +39,10 @@ const DRAFT_EVERY = 20;
 const RECORDER = "sketerm " ++ @import("../version.zig").string;
 
 const WORDS = [_][]const u8{
-    "river",   "pocket",  "window",  "gentle", "orange", "silver",  "market", "planet",  "summer", "candle",
-    "garden",  "bridge",  "forest",  "letter", "copper", "winter",  "travel", "harbor",  "mirror", "pepper",
-    "quickly", "measure", "between", "number", "simple", "public",  "office", "machine", "yellow", "jacket",
-    "zebra",   "volume",  "kettle",  "lizard", "sphinx", "quartz",  "jovial", "wizard",  "fjord",  "blanket",
+    "river",   "pocket",  "window",  "gentle", "orange", "silver", "market", "planet",  "summer", "candle",
+    "garden",  "bridge",  "forest",  "letter", "copper", "winter", "travel", "harbor",  "mirror", "pepper",
+    "quickly", "measure", "between", "number", "simple", "public", "office", "machine", "yellow", "jacket",
+    "zebra",   "volume",  "kettle",  "lizard", "sphinx", "quartz", "jovial", "wizard",  "fjord",  "blanket",
 };
 
 /// A stack page: its name, switcher title and the explanation on top.
@@ -818,7 +818,8 @@ fn refresh(self: *Trainer) void {
         std.fmt.bufPrintSentinel(&buf, "Device: {s}, sample rate not measured yet (move it a little).", .{@tagName(s.device)}, 0)
     else
         std.fmt.bufPrintSentinel(&buf, "Device: {s}, about {d:.0} samples per second. {s}", .{
-            @tagName(s.device), rate, switch (s.clock) {
+            @tagName(s.device), rate,
+            switch (s.clock) {
                 .device => "Times come from the device itself.",
                 .arrival => "WARNING: this display sends no input timestamps, so times are taken when events arrive; your timing is recorded blurred.",
             },

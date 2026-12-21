@@ -282,10 +282,10 @@ test "resolve never returns a path outside the package directory" {
     var buf: [512]u8 = undefined;
     const dir = "/ext";
     const paths = [_][]const u8{
-        "/js/start.js",      "/a%20b.js",                    "/./x",
-        "/%2e%2e%2fetc",     "/..%2f..%2fetc",               "/%2e%2e/etc",
+        "/js/start.js",       "/a%20b.js",                        "/./x",
+        "/%2e%2e%2fetc",      "/..%2f..%2fetc",                   "/%2e%2e/etc",
         "/a/%2E%2E/%2E%2E/x", "/war/%2e%2f%2e%2e%2f%2e%2e%2fetc", "/a%2fb",
-        "//x//y",            "/%00",                         "/....//x",
+        "//x//y",             "/%00",                             "/....//x",
     };
     for (paths) |p| {
         const got = resolve(dir, p, &buf) catch continue;

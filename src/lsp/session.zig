@@ -851,4 +851,3 @@ fn boolOf(v: ?std.json.Value, dflt: bool) bool {
         else => dflt,
     };
 }
-

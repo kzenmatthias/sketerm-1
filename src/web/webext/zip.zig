@@ -571,7 +571,6 @@ test "rejects output size and aggregate bombs" {
         }
         try t.expectError(error.LimitExceeded, read(gpa, zip));
     }
-
 }
 
 test "accepts a maximally compressible entry" {

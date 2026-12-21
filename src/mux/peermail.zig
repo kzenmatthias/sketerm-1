@@ -3152,17 +3152,19 @@ pub const Store = struct {
                     .quiet = it.quiet,
                 } });
             },
-            .event => self.emit.call(conn, .{ .event = .{
-                .id = it.id,
-                .outcome = it.outcome,
-                .reason = it.reason,
-                .to = it.to,
-                .to_alias = it.to_alias,
-                .queued_ms = it.queued_ms,
-                // Events never count against the loop cap, but a dormant
-                // owner is not woken by one either.
-                .quiet = self.dormantConn(conn, now),
-            } }),
+            .event => self.emit.call(conn, .{
+                .event = .{
+                    .id = it.id,
+                    .outcome = it.outcome,
+                    .reason = it.reason,
+                    .to = it.to,
+                    .to_alias = it.to_alias,
+                    .queued_ms = it.queued_ms,
+                    // Events never count against the loop cap, but a dormant
+                    // owner is not woken by one either.
+                    .quiet = self.dormantConn(conn, now),
+                },
+            }),
         };
     }
 

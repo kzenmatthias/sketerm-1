@@ -33,10 +33,10 @@ pub const Kind = enum { click, change, submit };
 /// the same thing, and `panelvocab_drift_test.zig` pins the GUI's
 /// `doc.Kind` to this exact order.
 pub const COMPONENT_KINDS = [_][]const u8{
-    "column",   "row",        "heading",  "text",   "image",
-    "image_compare", "button", "slider",  "select", "progress",
-    "separator", "spacer",    "scene",    "text_input",
-    "checkbox", "table",
+    "column",        "row",    "heading", "text",       "image",
+    "image_compare", "button", "slider",  "select",     "progress",
+    "separator",     "spacer", "scene",   "text_input", "checkbox",
+    "table",
 };
 
 /// Decode a wire kind token, or null when it names none of them.

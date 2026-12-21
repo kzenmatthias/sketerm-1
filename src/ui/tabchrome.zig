@@ -48,7 +48,6 @@ const TabColorCtx = struct {
     page: *c.AdwTabPage,
 };
 
-
 /// Build and pop the right-click tab menu, anchored on the clicked tab.
 /// The standard actions all run on the selected page (the right-click
 /// already selected it); the toggles target the clicked page directly.

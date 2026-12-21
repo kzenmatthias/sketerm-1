@@ -38,10 +38,10 @@ test "GUI and daemon answer identically on every id shape" {
     const max_id = &@as([vocab.MAX_ID:0]u8, @splat('a'));
     const too_long = &@as([(vocab.MAX_ID + 1):0]u8, @splat('a'));
     const ids = [_][]const u8{
-        "",       "a",     "_",       "9",      "ok.button-2",
-        "A_b.c-D9", max_id, too_long,  "-lead",  ".lead",
-        "9lead",  "a/b",   "a b",     "a:b",    "a\x00b",
-        "a\nb",   "caf\xc3\xa9",      "\xff",   "--",
+        "",         "a",           "_",      "9",     "ok.button-2",
+        "A_b.c-D9", max_id,        too_long, "-lead", ".lead",
+        "9lead",    "a/b",         "a b",    "a:b",   "a\x00b",
+        "a\nb",     "caf\xc3\xa9", "\xff",   "--",
     };
     for (ids) |id| {
         try t.expectEqual(vocab.validId(id), doc.validId(id));

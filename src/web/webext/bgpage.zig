@@ -142,7 +142,7 @@ fn indexOfClose(html: []const u8, from: usize) ?usize {
 fn isJsType(ty: []const u8) bool {
     const trimmed = std.mem.trim(u8, ty, " \t\r\n");
     const ok = [_][]const u8{
-        "text/javascript",     "application/javascript", "text/ecmascript",
+        "text/javascript",        "application/javascript", "text/ecmascript",
         "application/ecmascript", "module",
     };
     for (ok) |o| {

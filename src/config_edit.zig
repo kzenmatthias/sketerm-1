@@ -146,8 +146,7 @@ pub const Doc = struct {
             return if (header) |h| h + 1 else null;
         }
         var i: usize = 0;
-        while (i < self.lines.items.len and ConfLine.of(self.lines.items[i]) == .blank and !empty(self.lines.items[i])) : (i += 1)
-        {}
+        while (i < self.lines.items.len and ConfLine.of(self.lines.items[i]) == .blank and !empty(self.lines.items[i])) : (i += 1) {}
         return i;
     }
 };

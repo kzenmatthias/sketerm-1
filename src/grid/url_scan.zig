@@ -94,9 +94,28 @@ fn isUrlChar(cp: u32) bool {
     if (cp >= 'a' and cp <= 'z') return true;
     if (cp >= '0' and cp <= '9') return true;
     return switch (cp) {
-        '-', '.', '_', '~', // unreserved
-        ':', '/', '?', '#', '[', ']', '@', // gen-delims
-        '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', // sub-delims
+        '-',
+        '.',
+        '_',
+        '~', // unreserved
+        ':',
+        '/',
+        '?',
+        '#',
+        '[',
+        ']',
+        '@', // gen-delims
+        '!',
+        '$',
+        '&',
+        '\'',
+        '(',
+        ')',
+        '*',
+        '+',
+        ',',
+        ';',
+        '=', // sub-delims
         '%', // pct-encoded leader
         => true,
         else => false,

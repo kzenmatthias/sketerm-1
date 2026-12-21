@@ -382,10 +382,10 @@ test "error codes are append-only wire tokens" {
     // Clients match these spellings; a rename strands every older client,
     // so the list below may only ever grow at its end.
     const pinned = [_][]const u8{
-        "invalid_request",       "not_found",           "unknown_command",
-        "unsupported",           "unavailable",         "conflict",
-        "failed",                "event_epoch_required", "invalid_event_epoch",
-        "event_epoch_mismatch",  "invalid_request_token", "request_token_conflict",
+        "invalid_request",      "not_found",             "unknown_command",
+        "unsupported",          "unavailable",           "conflict",
+        "failed",               "event_epoch_required",  "invalid_event_epoch",
+        "event_epoch_mismatch", "invalid_request_token", "request_token_conflict",
     };
     const fields = reflect.fields(ErrorCode);
     try std.testing.expect(fields.len >= pinned.len);

@@ -108,9 +108,8 @@ pub fn summary(res: *mcp.Res, value: Json) !void {
     try describe(res, value, get(value, "focus"), &shown);
     for (array(get(value, "issues"))) |issue| {
         try res.textf("{s}: [{d}]{s}{s}", .{
-            string(get(issue, "kind")),   integer(get(issue, "element")),
-            if (get(issue, "detail") == .string) " - " else "",
-            string(get(issue, "detail")),
+            string(get(issue, "kind")),                         integer(get(issue, "element")),
+            if (get(issue, "detail") == .string) " - " else "", string(get(issue, "detail")),
         });
         try describe(res, value, get(issue, "element"), &shown);
         if (get(issue, "related") != .null) {

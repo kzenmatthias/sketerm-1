@@ -1928,7 +1928,6 @@ fn recvWithFd(sock: c_int) ?struct { fd: c_int, obj: u32 = 0, opcode: u16 = 0 } 
     return .{ .fd = -1, .obj = obj, .opcode = opcode };
 }
 
-
 /// Isolated app session (`sketerm app -i`): the child must run under a
 /// private XDG_RUNTIME_DIR with the inherited D-Bus session bus dropped,
 /// and that dir — contents and all — must be recursively removed when

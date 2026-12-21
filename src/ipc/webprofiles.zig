@@ -129,8 +129,6 @@ pub const Error = error{ Io, BadName, OutOfMemory };
 /// buffer room for `/profile-<name>-<id>`.
 const PATH_BUDGET: usize = 1024;
 
-
-
 /// `$XDG_STATE_HOME`, else `$HOME/.local/state`.
 fn stateBase(buf: *[4096]u8) ?[]const u8 {
     if (c.getenv("XDG_STATE_HOME")) |sh| {

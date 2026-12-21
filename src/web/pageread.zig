@@ -59,7 +59,7 @@ pub const Script = struct {
     /// Characters of an inline script's source; null for an external one.
     size: ?u64 = null,
     type: []const u8 = "",
-    @"async": bool = false,
+    async: bool = false,
     @"defer": bool = false,
 };
 

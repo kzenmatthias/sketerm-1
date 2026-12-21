@@ -152,11 +152,11 @@ pub fn handleAppDebug(self: *Daemon, cl: *Client, payload: []const u8) void {
         };
         if (is_lldb) {
             const argv = [_:null]?[*:0]const u8{
-                exe.ptr,           "-b",
-                "-p",              pid_s.ptr,
-                "-o",              "thread list",
-                "-o",              "thread backtrace all",
-                "-o",              "detach",
+                exe.ptr, "-b",
+                "-p",    pid_s.ptr,
+                "-o",    "thread list",
+                "-o",    "thread backtrace all",
+                "-o",    "detach",
                 null,
             };
             _ = c.execv(exe.ptr, @ptrCast(@constCast(&argv)));

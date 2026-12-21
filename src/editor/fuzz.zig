@@ -43,18 +43,17 @@ fn envUsize(name: [*:0]const u8, fallback: usize) usize {
 /// sequences, a regional-indicator pair, a combining sequence, NUL and
 /// a lone continuation byte (so edits can land mid-sequence).
 const PIECES = [_][]const u8{
-    "a",           "hello",  " ",          "\n",             "\n\n",
-    "\r\n",        "\r",     "\t",         "\u{e9}",         "\u{4e2d}\u{6587}",
-    "\u{1F600}",   "e\u{301}", "\u{1F1E7}\u{1F1EA}", "\x00", "\x80",
-    "\xff\xfe",    "x\ny\nz", "line of text with spaces\n",
+    "a",         "hello",    " ",                          "\n",     "\n\n",
+    "\r\n",      "\r",       "\t",                         "\u{e9}", "\u{4e2d}\u{6587}",
+    "\u{1F600}", "e\u{301}", "\u{1F1E7}\u{1F1EA}",         "\x00",   "\x80",
+    "\xff\xfe",  "x\ny\nz",  "line of text with spaces\n",
 };
 
 /// UTF-8-only subset, for the run that keeps the document valid.
 const UTF8_PIECES = [_][]const u8{
-    "a",         "hello world", " ",        "\n",       "\n\n",
-    "\t",        "\u{e9}",      "\u{4e2d}\u{6587}\u{3053}", "\u{1F600}\u{1F680}",
-    "e\u{301}",  "\u{1F1E7}\u{1F1EA}",      "\u{1F469}\u{200D}\u{1F4BB}",
-    "\u{d55c}\u{ad6d}\u{c5b4}", "fn main() void {\n    return;\n}\n",
+    "a",                  "hello world",                " ",                        "\n",                                 "\n\n",
+    "\t",                 "\u{e9}",                     "\u{4e2d}\u{6587}\u{3053}", "\u{1F600}\u{1F680}",                 "e\u{301}",
+    "\u{1F1E7}\u{1F1EA}", "\u{1F469}\u{200D}\u{1F4BB}", "\u{d55c}\u{ad6d}\u{c5b4}", "fn main() void {\n    return;\n}\n",
 };
 
 const Config = struct {

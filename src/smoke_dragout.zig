@@ -423,9 +423,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             _ = c.setenv("GTK_A11Y", "none", 1);
             _ = c.setenv("SKETERM_WELCOME", "0", 1);
             _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
-    // Authoritative: the GUI must run THIS tree's helper, never another.
-    var web_bin_buf: [4096]u8 = undefined;
-    if (c.realpath("zig-out/bin/sketerm-webengine", &web_bin_buf)) |p| _ = c.setenv("SKETERM_WEB_BIN", p, 1);
+            // Authoritative: the GUI must run THIS tree's helper, never another.
+            var web_bin_buf: [4096]u8 = undefined;
+            if (c.realpath("zig-out/bin/sketerm-webengine", &web_bin_buf)) |p| _ = c.setenv("SKETERM_WEB_BIN", p, 1);
             const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), null };
             _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
             c._exit(127);

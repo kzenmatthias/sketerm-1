@@ -38,7 +38,6 @@ fn commitNeedle() [8]u8 {
     return buf;
 }
 
-
 /// App-side processing barrier: send wl_display.get_registry(new_id)
 /// and wait for an event ADDRESSED TO that registry (its globals) —
 /// the brain answers it only after every preceding request, so its

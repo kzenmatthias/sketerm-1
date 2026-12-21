@@ -146,11 +146,9 @@ fn rows(app: *appdrive.App, label: []const u8) ?Snap {
     }
     const l = parsed.value.listing;
     say("{s}: scroll {d:.0}/{d:.0}, {d} items, {d} rows visible ({s} .. {s}), focus {d} {s}, selected {d}{s}{s}, binds {d}, unmapped {d}", .{
-        label,                                          l.scroll, l.upper, l.n_items, l.rows.len,
-        std.fs.path.basename(l.rows[0].path),           std.fs.path.basename(l.rows[l.rows.len - 1].path),
-        l.focus,                                        std.fs.path.basename(l.focus_path),    l.selected.len,
-        if (l.selected.len > 0) " " else "",            if (l.selected.len > 0) std.fs.path.basename(l.selected[0]) else "",
-        l.binds,                                        l.unmapped,
+        label,                                l.scroll,                                                            l.upper, l.n_items,                          l.rows.len,
+        std.fs.path.basename(l.rows[0].path), std.fs.path.basename(l.rows[l.rows.len - 1].path),                   l.focus, std.fs.path.basename(l.focus_path), l.selected.len,
+        if (l.selected.len > 0) " " else "",  if (l.selected.len > 0) std.fs.path.basename(l.selected[0]) else "", l.binds, l.unmapped,
     });
     return parsed;
 }

@@ -931,22 +931,26 @@ pub fn readPaint(colr: []const u8, off: usize) error{Malformed}!Paint {
             const child = childOffset(colr, off, 1) orelse return error.Malformed;
             const t = childOffset(colr, off, 4) orelse return error.Malformed;
             if (t + 24 > colr.len) return error.Malformed;
-            return .{ .transform = .{ .child = child, .m = .{
-                readFixed(colr, t).?, // xx
-                readFixed(colr, t + 4).?, // yx
-                readFixed(colr, t + 8).?, // xy
-                readFixed(colr, t + 12).?, // yy
-                readFixed(colr, t + 16).?, // dx
-                readFixed(colr, t + 20).?, // dy
-            } } };
+            return .{
+                .transform = .{
+                    .child = child,
+                    .m = .{
+                        readFixed(colr, t).?, // xx
+                        readFixed(colr, t + 4).?, // yx
+                        readFixed(colr, t + 8).?, // xy
+                        readFixed(colr, t + 12).?, // yy
+                        readFixed(colr, t + 16).?, // dx
+                        readFixed(colr, t + 20).?, // dy
+                    },
+                },
+            };
         },
         14, 15 => { // Paint(Var)Translate
             if (off + 8 > colr.len) return error.Malformed;
             const child = childOffset(colr, off, 1) orelse return error.Malformed;
             return .{ .transform = .{ .child = child, .m = .{
-                1, 0, 0, 1,
-                readCoord(colr, off + 4).?,
-                readCoord(colr, off + 6).?,
+                1,                          0,                          0, 1,
+                readCoord(colr, off + 4).?, readCoord(colr, off + 6).?,
             } } };
         },
         16...23 => { // Paint(Var)Scale[Uniform][AroundCenter]
@@ -983,8 +987,8 @@ pub fn readPaint(colr: []const u8, off: usize) error{Malformed}!Paint {
                 cy = readCoord(colr, off + 8).?;
             }
             return .{ .transform = .{ .child = child, .m = .{
-                cos_v,                        sin_v,
-                -sin_v,                       cos_v,
+                cos_v,                         sin_v,
+                -sin_v,                        cos_v,
                 sin_v * cy + (1 - cos_v) * cx, -sin_v * cx + (1 - cos_v) * cy,
             } } };
         },

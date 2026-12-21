@@ -209,9 +209,8 @@ fn e2e(host: []const u8, path: []const u8, mode: []const u8, bound: u32) !void {
     if (px != null) c.stbi_image_free(px);
     lap("client decode (stb)", &t);
     std.debug.print("  {s}: {s} {d}x{d}, {d} B; first image {d:.1} ms, final over link {d:.1} ms, total {d:.1} ms\n", .{
-        mode,                      what, w, h, bytes.len,
-        first_ms orelse link_ms,   link_ms,
-        @as(f64, @floatFromInt(clock.nowNs() - total0)) / 1e6,
+        mode,                    what,    w,                                                     h, bytes.len,
+        first_ms orelse link_ms, link_ms, @as(f64, @floatFromInt(clock.nowNs() - total0)) / 1e6,
     });
 }
 

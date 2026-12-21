@@ -159,9 +159,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var clip_buf: [160:0]u8 = undefined;
     const clip = std.fmt.bufPrintSentinel(&clip_buf, "{s}/clip.mp4", .{dir}, 0) catch unreachable;
     if (!run(&[_:null]?[*:0]const u8{
-        "ffmpeg", "-nostdin", "-y",       "-v",       "error", "-f",   "lavfi", "-i", "testsrc=size=1920x1080:rate=30:duration=3",
-        "-f",     "lavfi",    "-i",       "sine=frequency=440:duration=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-        "-c:a",   "aac",      "-shortest", clip.ptr, null,
+        "ffmpeg",  "-nostdin", "-y",  "-v",                            "error",  "-f",      "lavfi",   "-i",        "testsrc=size=1920x1080:rate=30:duration=3",
+        "-f",      "lavfi",    "-i",  "sine=frequency=440:duration=3", "-c:v",   "libx264", "-preset", "ultrafast", "-pix_fmt",
+        "yuv420p", "-c:a",     "aac", "-shortest",                     clip.ptr, null,
     })) fail("fixture ffmpeg");
     var st: c.struct_stat = undefined;
     if (c.stat(clip.ptr, &st) != 0 or st.st_size <= 0) fail("fixture stat");
@@ -277,8 +277,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var long_buf: [160:0]u8 = undefined;
         const long_clip = std.fmt.bufPrintSentinel(&long_buf, "{s}/long.mp4", .{dir}, 0) catch unreachable;
         if (!run(&[_:null]?[*:0]const u8{
-            "ffmpeg", "-nostdin", "-y",       "-v",       "error", "-f",   "lavfi", "-i", "testsrc=size=1920x1080:rate=30:duration=40",
-            "-c:v",   "libx264",  "-preset",  "ultrafast", "-pix_fmt", "yuv420p", long_clip.ptr, null,
+            "ffmpeg", "-nostdin", "-y",      "-v",        "error",    "-f",      "lavfi",       "-i", "testsrc=size=1920x1080:rate=30:duration=40",
+            "-c:v",   "libx264",  "-preset", "ultrafast", "-pix_fmt", "yuv420p", long_clip.ptr, null,
         })) fail("long fixture ffmpeg");
         daemon_fsjobs.spool_lead = .{ .stop = 256 * 1024, .cont = 64 * 1024 };
         defer daemon_fsjobs.spool_lead = .{ .stop = 12 << 20, .cont = 4 << 20 };

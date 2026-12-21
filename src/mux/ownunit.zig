@@ -43,7 +43,7 @@ pub fn shouldMove(content: []const u8) bool {
     // user manager we could ask, and is not a launcher unit either.
     if (std.mem.indexOf(u8, path, "/user@") == null) return false;
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return false;
-    const leaf = path[slash + 1..];
+    const leaf = path[slash + 1 ..];
     return !std.mem.startsWith(u8, leaf, UNIT_PREFIX) and !std.mem.startsWith(u8, leaf, "user@");
 }
 
@@ -66,16 +66,16 @@ pub fn ensure() void {
     const unit = std.fmt.bufPrintSentinel(&unit_buf, "{s}-{d}.scope", .{ UNIT_PREFIX, c.getpid() }, 0) catch return;
     const pid_z = std.fmt.bufPrintSentinel(&pid_buf, "{d}", .{c.getpid()}, 0) catch return;
     const argv = [_:null]?[*:0]const u8{
-        "busctl",                            "--user",                   "--timeout=2",
-        "call",                              "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",  "StartTransientUnit",       "ssa(sv)a(sa(sv))",
-        unit.ptr,                            "fail",                     "5",
-        "PIDs",                              "au",                       "1",
-        pid_z.ptr,                           "Slice",                    "s",
-        "app.slice",                         "OOMPolicy",                "s",
-        "continue",                          "CollectMode",              "s",
-        "inactive-or-failed",                "Description",              "s",
-        "sketerm session daemon",            "0",
+        "busctl",                           "--user",                   "--timeout=2",
+        "call",                             "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager", "StartTransientUnit",       "ssa(sv)a(sa(sv))",
+        unit.ptr,                           "fail",                     "5",
+        "PIDs",                             "au",                       "1",
+        pid_z.ptr,                          "Slice",                    "s",
+        "app.slice",                        "OOMPolicy",                "s",
+        "continue",                         "CollectMode",              "s",
+        "inactive-or-failed",               "Description",              "s",
+        "sketerm session daemon",           "0",
     };
 
     const child = c.fork();

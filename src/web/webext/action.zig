@@ -156,8 +156,7 @@ pub const State = struct {
             return result(gpa, true, "null");
         }
 
-        const details = if (args.len != 0 and args[0] == .object) args[0].object else
-            return result(gpa, false, "bad details");
+        const details = if (args.len != 0 and args[0] == .object) args[0].object else return result(gpa, false, "bad details");
         const tab = if (details.get("tabId")) |v|
             tabs.u32Of(v) orelse return result(gpa, false, "bad tab id")
         else
@@ -178,15 +177,14 @@ pub const State = struct {
         else if (std.mem.eql(u8, method, "getBadgeText"))
             return jsonStringResult(gpa, self.effective(tab orelse 0).badge)
         else if (std.mem.eql(u8, method, "setBadgeTextColor") or
-            std.mem.eql(u8, method, "setBadgeBackgroundColor")) {
+            std.mem.eql(u8, method, "setBadgeBackgroundColor"))
+        {
             const color = colorValue(details.get("color") orelse return result(gpa, false, "missing color")) orelse
                 return result(gpa, false, "bad color");
             self.setColor(gpa, tab, std.mem.eql(u8, method, "setBadgeTextColor"), color) catch
                 return result(gpa, false, "oom");
             return result(gpa, true, "null");
-        }
-        else
-            return result(gpa, false, "unknown browserAction method");
+        } else return result(gpa, false, "unknown browserAction method");
 
         const key = switch (field) {
             .title => "title",
@@ -291,8 +289,8 @@ fn colorValue(v: std.json.Value) ?Color {
 /// Badge and enablement methods MV2 defines on browserAction only.
 fn browserActionOnly(method: []const u8) bool {
     const names = [_][]const u8{
-        "enable",             "disable",           "isEnabled",
-        "setBadgeText",       "getBadgeText",      "setBadgeTextColor",
+        "enable",                  "disable",      "isEnabled",
+        "setBadgeText",            "getBadgeText", "setBadgeTextColor",
         "setBadgeBackgroundColor",
     };
     for (names) |n| {

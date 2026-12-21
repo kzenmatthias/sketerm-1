@@ -261,7 +261,6 @@ pub fn dropDownload(self: *Daemon, dl: *Download) void {
 }
 
 /// What a client-named path is allowed to be.
-
 pub fn handleFileGet(self: *Daemon, cl: *Client, payload: []const u8) void {
     const Req = struct { xfer: u32 = 0, path: []const u8 = "" };
     const parsed = std.json.parseFromSlice(Req, self.allocator, payload, .{ .ignore_unknown_fields = true }) catch {

@@ -37,8 +37,8 @@ pub const Resource = enum(u8) {
 test "wire values are pinned, unknown bytes read as other, mask covers every class" {
     const t = std.testing;
     const pinned = [_]struct { Resource, u8 }{
-        .{ .other, 0 },  .{ .document, 1 }, .{ .subdocument, 2 }, .{ .stylesheet, 3 },
-        .{ .script, 4 }, .{ .image, 5 },    .{ .font, 6 },        .{ .xhr, 7 },
+        .{ .other, 0 },  .{ .document, 1 },  .{ .subdocument, 2 }, .{ .stylesheet, 3 },
+        .{ .script, 4 }, .{ .image, 5 },     .{ .font, 6 },        .{ .xhr, 7 },
         .{ .media, 8 },  .{ .websocket, 9 }, .{ .ping, 10 },
     };
     try t.expectEqual(std.enums.values(Resource).len, pinned.len);

@@ -46,8 +46,7 @@ pub fn main() !u8 {
     std.debug.print("bench-cell-upload: GL_VENDOR={s}\n", .{c.glGetString(c.GL_VENDOR)});
     std.debug.print("bench-cell-upload: GL_RENDERER={s}\n", .{c.glGetString(c.GL_RENDERER)});
     std.debug.print("bench-cell-upload: GL_VERSION={s}\n", .{c.glGetString(c.GL_VERSION)});
-    std.debug.print("bench-cell-upload: framebuffer = {d}x{d}, grid = {d}x{d}, font_size = {d}px\n",
-        .{ W, H, COLS, ROWS, FONT_SIZE });
+    std.debug.print("bench-cell-upload: framebuffer = {d}x{d}, grid = {d}x{d}, font_size = {d}px\n", .{ W, H, COLS, ROWS, FONT_SIZE });
 
     // Offscreen FBO at 4K to mimic real conditions.
     _ = eglboot.offscreenRgba8(W, H) catch return 1;

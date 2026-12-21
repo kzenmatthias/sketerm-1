@@ -695,9 +695,8 @@ fn answer(job: *Job) !void {
     const persist = try web.enginePersistence(ar, web.headlessEngine(), .default, "", 0);
     try res.fact("persistence", persist);
     try res.textf("web_fetch: {d} url(s): {d} done, {d} failed, {d} timed out, {d} invalid; at most {d} tab(s) of this call open at once (per call {d}, server-wide {d}){s}", .{
-        rows.len,                                                                               counts.get(.done), counts.get(.failed), counts.get(.timed_out), counts.get(.invalid_url),
-        peak,                                                                                   webfetch.PER_CALL_TABS, g_queue.cap,
-        if (queued_max > 0) try std.fmt.allocPrint(ar, "; the longest queue wait {d}ms", .{queued_max}) else "",
+        rows.len, counts.get(.done),      counts.get(.failed), counts.get(.timed_out),                                                                                  counts.get(.invalid_url),
+        peak,     webfetch.PER_CALL_TABS, g_queue.cap,         if (queued_max > 0) try std.fmt.allocPrint(ar, "; the longest queue wait {d}ms", .{queued_max}) else "",
     });
     try res.textf("fetch tabs use the default identity: {s}", .{if (persist.durable) |d| (if (d) "what sites store there persists" else "nothing persists") else "persistence unknown"});
     if (lost_files > 0)
