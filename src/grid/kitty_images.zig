@@ -70,6 +70,9 @@ pub const StoredImage = struct {
 /// `a=f` loop on a fixed id can't grow without bound (the per-image case the
 /// store-byte budget alone won't catch). Oldest frames are dropped past this.
 const MAX_FRAMES: usize = 1024;
+/// One animation may hold this many image budgets in frames, kitty's own
+/// allowance: a budget-sized still image must not cost its animation.
+const ANIMATION_BUDGETS: usize = 5;
 /// Cap on concurrent in-flight chunked transmissions. A stream that opens
 /// transmissions with distinct ids and never finalizes them would otherwise
 /// grow the accum table without bound.
@@ -846,10 +849,16 @@ pub const Manager = struct {
                 .delay_ms = if (acc.frame_delay_ms == 0) 100 else acc.frame_delay_ms,
             };
         }
-        // Cap frame count: drop oldest frames so one runaway `a=f` loop on a
-        // fixed id can't grow without bound.
-        while (existing.frames.items.len > MAX_FRAMES) {
+        // Cap frame count and bytes: drop oldest frames so one runaway
+        // `a=f` loop on a fixed id can't grow without bound. The budget
+        // alone never does, as it spares the image it is evicting for.
+        const byte_cap = if (self.budget_bytes == 0) std.math.maxInt(usize) else self.budget_bytes *| ANIMATION_BUDGETS;
+        var after_bytes = existing.storedBytes();
+        while (existing.frames.items.len > MAX_FRAMES or
+            (existing.frames.items.len > 2 and after_bytes > byte_cap))
+        {
             const dropped = existing.frames.orderedRemove(0);
+            after_bytes -= dropped.rgba.len;
             self.allocator.free(dropped.rgba);
             if (existing.current_frame > 0) existing.current_frame -= 1;
         }
@@ -862,7 +871,6 @@ pub const Manager = struct {
         existing.generation +%= 1;
 
         // Apply the net byte delta and evict other images if over budget.
-        const after_bytes = existing.storedBytes();
         self.store_bytes = self.store_bytes - @min(self.store_bytes, before_bytes) + after_bytes;
         self.evictStoreForBudget(image_id);
         return true;
@@ -1726,4 +1734,41 @@ test "manager keeps an unmarked t=t file even when opted in" {
     });
     try std.testing.expect(local.get(91) != null);
     try std.testing.expect(testExists(path));
+}
+
+test "animation: frame bytes are capped at five budgets, oldest frames dropped first" {
+    const a = std.testing.allocator;
+    const enc = std.base64.standard.Encoder;
+    // 2x2 RGBA frames of 16 bytes: `want` frames survive out of 30.
+    const cases = [_]struct { budget: usize, want: usize }{
+        .{ .budget = 32, .want = 10 },
+        // Never below what still animates.
+        .{ .budget = 1, .want = 2 },
+        // 0 = no limit configured.
+        .{ .budget = 0, .want = 30 },
+    };
+    for (cases) |case| {
+        var mgr = Manager.init(a);
+        defer mgr.deinit();
+        mgr.budget_bytes = case.budget;
+        for (0..30) |i| {
+            const px: [16]u8 = @splat(@as(u8, @intCast(i)) | 0x80);
+            var b64: [32]u8 = undefined;
+            _ = mgr.ingest(.{
+                .action = if (i == 0) .transmit else .transmit_frame,
+                .image_id = 5,
+                .format = 32,
+                .width = 2,
+                .height = 2,
+                .more = 0,
+                .cell_x_offset = 1,
+                .payload = enc.encode(&b64, &px),
+            });
+        }
+        const img = mgr.store.getPtr(5).?;
+        try std.testing.expectEqual(case.want, img.frames.items.len);
+        try std.testing.expectEqual(case.want * 16, mgr.store_bytes);
+        try std.testing.expectEqual(@as(u8, 29 | 0x80), img.frames.items[case.want - 1].rgba[0]);
+        try std.testing.expectEqual(img.frames.items[img.current_frame].rgba.ptr, img.rgba.ptr);
+    }
 }
