@@ -25,6 +25,8 @@
 //! last one emits NO text-changed event (only caret/selection), because
 //! a diff across two different regions would be a fabricated range.
 //! Emitting nothing is correct: readers re-read on the caret move.
+//! A source that knows the exact ranges of the last edit (`changes`)
+//! has those announced instead, wherever in the text they are.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -58,6 +60,14 @@ pub const Chunk = struct { text: []u8, start: u32, end: u32 };
 /// `char0`; see the file header.
 pub const Region = struct { text: []u8, char0: u32, key: u64 };
 
+/// One replaced character range: `removed` characters at `start` became
+/// `inserted` ones. Several are in order, each in the coordinates left
+/// by the ones before it.
+pub const Change = struct { start: u32, removed: u32, inserted: u32 };
+
+/// Most changes announced one by one per burst.
+pub const MAX_CHANGES = 64;
+
 /// Everything the bridge needs to know about the canvas's content.
 /// All calls happen on the main thread, only while an AT is attached,
 /// and every returned allocation is freed by the bridge.
@@ -74,6 +84,9 @@ pub const VTable = struct {
     /// The diff region for change notifications; null = this burst
     /// cannot be localized, so no text-changed event is emitted.
     region: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator) ?Region,
+    /// The exact changes since the last call, consumed by it; null = not
+    /// known, so the region diff decides.
+    changes: ?*const fn (ctx: *anyopaque, out: *[MAX_CHANGES]Change) ?[]const Change = null,
     /// The run of identically-looking characters around `off`, for
     /// `GetAttributeRun`; null (the default) = the source reports no
     /// text attributes.
@@ -345,20 +358,23 @@ fn emitNow(widget: *c.GtkWidget, st: *State) void {
     }
     const src = st.source orelse return; // severed
 
+    var buf: [MAX_CHANGES]Change = undefined;
+    const exact = if (src.vtable.changes) |changes| changes(src.ctx, &buf) else null;
+    for (exact orelse &.{}) |chg| announceChange(at, chg);
+
     if (src.vtable.region(src.ctx, st.allocator)) |reg| {
         if (st.prev_text) |old| {
-            if (st.prev_key == reg.key and st.prev_char0 == reg.char0) {
+            if (exact == null and st.prev_key == reg.key and st.prev_char0 == reg.char0) {
                 // GTK re-queries get_contents for the announced string,
                 // so the REMOVE range's text reads from the NEW content
                 // (it already changed) — same after-the-fact semantics
                 // as GTK's own text widgets; readers key on the range +
                 // the INSERT, which are exact.
-                if (view.diffChars(old, reg.text)) |chg| {
-                    if (chg.del_end > chg.del_start)
-                        c.gtk_accessible_text_update_contents(at, c.GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE, reg.char0 + chg.del_start, reg.char0 + chg.del_end);
-                    if (chg.ins_end > chg.ins_start)
-                        c.gtk_accessible_text_update_contents(at, c.GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT, reg.char0 + chg.ins_start, reg.char0 + chg.ins_end);
-                }
+                if (view.diffChars(old, reg.text)) |chg| announceChange(at, .{
+                    .start = reg.char0 + chg.del_start,
+                    .removed = chg.del_end - chg.del_start,
+                    .inserted = chg.ins_end - chg.ins_start,
+                });
             }
             st.allocator.free(old);
         }
@@ -388,6 +404,13 @@ fn emitNow(widget: *c.GtkWidget, st: *State) void {
         st.allocator.free(sels);
     }
     st.have_prev = true;
+}
+
+fn announceChange(at: ?*c.GtkAccessibleText, chg: Change) void {
+    if (chg.removed > 0)
+        c.gtk_accessible_text_update_contents(at, c.GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE, chg.start, chg.start + chg.removed);
+    if (chg.inserted > 0)
+        c.gtk_accessible_text_update_contents(at, c.GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT, chg.start, chg.start + chg.inserted);
 }
 
 fn rangesEql(a: []const Range, b: []const Range) bool {

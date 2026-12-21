@@ -67,17 +67,6 @@ pub const DocSource = struct {
         return .{ .ctx = @ptrCast(self), .before_apply = onDocEdits };
     }
 
-    /// Pending exact changes of the ACTIVE document, in character
-    /// offsets, consumed on read. Null = nothing pending or the log
-    /// cannot answer honestly (several transactions since the last
-    /// take) — the caller must fall back to its region diff, never
-    /// fabricate a range.
-    pub fn takeChanges(self: *DocSource, out: []docview.CharChange) ?[]docview.CharChange {
-        const get = self.get orelse return null;
-        const t = get(self.ctx orelse return null) orelse return null;
-        return self.log.take(t.doc, out);
-    }
-
     /// Relay the IME's uncommitted composition to a screen reader (an
     /// AT-SPI announcement; see `atspi.announcePreedit`). Call from the
     /// face's preedit-changed hook with the current preedit string.
@@ -117,6 +106,7 @@ const vtable: atspi.VTable = .{
     .caret = caret,
     .selections = selections,
     .region = region,
+    .changes = changes,
 };
 
 fn onDocEdits(ctx: *anyopaque, doc: *const Document, edits: []const tr.Edit) void {
@@ -165,6 +155,17 @@ fn selections(ctx: *anyopaque, alloc: std.mem.Allocator) []atspi.Range {
     for (ranges, 0..) |x, i| out[i] = .{ .start = x.start, .end = x.end };
     alloc.free(ranges);
     return out;
+}
+
+/// Null also when several edits came since the last take: the log cannot
+/// compose them, and a range must never be made up.
+fn changes(ctx: *anyopaque, out: *[atspi.MAX_CHANGES]atspi.Change) ?[]const atspi.Change {
+    comptime std.debug.assert(atspi.MAX_CHANGES >= docview.ChangeLog.MAX_ENTRIES);
+    const r = resolve(ctx) orelse return null;
+    var buf: [docview.ChangeLog.MAX_ENTRIES]docview.CharChange = undefined;
+    const taken = r.ds.log.take(r.t.doc, &buf) orelse return null;
+    for (taken, out[0..taken.len]) |x, *o| o.* = .{ .start = x.start, .removed = x.removed, .inserted = x.inserted };
+    return out[0..taken.len];
 }
 
 fn region(ctx: *anyopaque, alloc: std.mem.Allocator) ?atspi.Region {
