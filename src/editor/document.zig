@@ -33,7 +33,7 @@ const textenc = @import("../util/textenc.zig");
 
 pub const LineEnding = enum { lf, crlf };
 
-pub const Error = tr.Error || Allocator.Error || error{NothingToUndo};
+pub const Error = tr.Error || Allocator.Error || error{ NothingToUndo, Frozen };
 
 /// One stored history change: edits in the coordinates of the revision
 /// they apply to, with owned inserted-text buffers.
@@ -189,6 +189,8 @@ pub const Document = struct {
     line_ending: LineEnding,
     /// On-disk encoding, applied by `materializeFile`.
     encoding: textenc.Detected = .{},
+    /// A stand-in for content still on its way, which will replace this document: edits are refused, not lost.
+    frozen: bool = false,
     undo_stack: std.ArrayList(HistEntry),
     redo_stack: std.ArrayList(HistEntry),
     typing: ?Typing,
@@ -477,6 +479,7 @@ pub const Document = struct {
     /// NOT overwrite the group's snapshot: undoing a typed word puts
     /// the caret where the word STARTED.
     pub fn applyTransactionSel(self: *Document, tx: *const tr.Transaction, before: ?SelSnapshot) Error!u64 {
+        if (self.frozen) return Error.Frozen;
         if (tx.base_revision != self.revision) return Error.RevisionMismatch;
         try tx.validate(self.rope.len());
         self.dropConsumed();
@@ -782,6 +785,22 @@ test "document multi-edit transaction is atomic and pre-offset based" {
     try testing.expectEqual(@as(u64, 1), rev);
     try expectText(&doc, "0AB34X5679");
     try testing.expect(doc.isDirty());
+}
+
+test "document a frozen placeholder refuses every edit" {
+    const alloc = testing.allocator;
+    var doc = Document.initEmpty(alloc);
+    defer doc.deinit();
+    doc.frozen = true;
+    var tx = tr.Transaction.init(doc.revision);
+    defer tx.deinit(alloc);
+    try tx.addInsert(alloc, 0, "typed");
+    try testing.expectError(error.Frozen, doc.applyTransaction(&tx));
+    try expectText(&doc, "");
+    try testing.expect(!doc.isDirty());
+    doc.frozen = false;
+    _ = try doc.applyTransaction(&tx);
+    try expectText(&doc, "typed");
 }
 
 test "document revision mismatch is rejected" {

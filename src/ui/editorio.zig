@@ -542,6 +542,14 @@ fn ioIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     return 0;
 }
 
+fn beginLoad(view: *EditorView, tab: *ETab, keep_position: bool) void {
+    // A first load replaces the document, so typing into it would be lost; a reload notices edits and stands down.
+    tab.doc.frozen = !keep_position;
+    tab.io_gen = view.next_io_gen;
+    view.next_io_gen += 1;
+    tab.loading = true;
+}
+
 pub fn startLoad(view: *EditorView, tab: *ETab) void {
     startLoadEx(view, tab, false);
 }
@@ -555,8 +563,7 @@ fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
         return;
     };
     view.fence.ref();
-    tab.io_gen = view.next_io_gen;
-    view.next_io_gen += 1;
+    beginLoad(view, tab, keep_position);
     job.* = .{
         .fence = view.fence,
         .gen = tab.io_gen,
@@ -565,12 +572,11 @@ fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
         .keep_position = keep_position,
         .revision = tab.doc.revision,
     };
-    tab.loading = true;
     view.updateStatus();
     const thread = std.Thread.spawn(.{}, ioThread, .{job}) catch {
-        tab.loading = false;
-        tab.io_gen = 0;
-        job.destroy();
+        // Through the idle like any failed load: `newTab` still holds the tab this closes.
+        job.setErr("could not start the reader");
+        _ = c.g_idle_add(@ptrCast(&ioIdle), @ptrCast(job));
         return;
     };
     thread.detach();
@@ -712,6 +718,7 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
         // New file: keep the empty document and record NO baseline, so
         // the disk probe stays silent about a file we never read.
         tab.disk = .{};
+        tab.doc.frozen = false;
         tab.keep_active = false;
         clearAlert(view, tab);
         undelivered = false;
@@ -1475,6 +1482,16 @@ test "editorio: only a missing file opens as a new one" {
     try testing.expectError(error.FsOpFailed, probePath(&svc.fs, try std.fmt.bufPrint(&z[3], "{s}/locked/file", .{td.path()}), &seen));
     try probePath(&svc.fs, try std.fmt.bufPrint(&z[3], "{s}/absent", .{td.path()}), &seen);
     try testing.expect(seen.isMissing());
+}
+
+test "editorio: a first load freezes the placeholder it will replace" {
+    const a = testing.allocator;
+    var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    var tab: ETab = undefined;
+    tab.doc = Document.initEmpty(a);
+    defer tab.doc.deinit();
+    beginLoad(&view, &tab, false);
+    try testing.expect(tab.loading and tab.doc.frozen);
 }
 
 const FakeConn = struct {
