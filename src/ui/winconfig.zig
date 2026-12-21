@@ -1074,6 +1074,7 @@ test "continuous shader animation suppresses graphics offload" {
 /// Arm (or re-arm) the debounced config.conf write. The single
 /// entry point for every in-app config mutation that persists.
 pub fn scheduleConfigSave(self: *Window) void {
+    @import("prefs.zig").noteTabSidebarWidth(@ptrCast(self), self.config.tab_sidebar_width);
     if (self.config_save.source != 0)
         _ = c.g_source_remove(self.config_save.source);
     const source = c.g_timeout_add(400, @ptrCast(&onConfigSaveTick), @ptrCast(self));
@@ -1543,7 +1544,8 @@ pub fn prefsApplyCallback(win_ptr: *anyopaque, new_cfg: *const Config) void {
     // as its shortcut, so it retakes a sidebar the user had toggled by
     // hand; other windows still keep their own state.
     if (new_cfg.show_tab_sidebar != win.config.show_tab_sidebar) win.sidebar_user_set = false;
-    win.applyConfigChange(new_cfg);
+    const merged = @import("prefs.zig").withLiveFields(new_cfg, &win.config);
+    win.applyConfigChange(&merged);
 }
 
 /// Map config (cursor_shape + cursor_blink) into the screen's

@@ -185,6 +185,8 @@ const Ctx = struct {
     hint_group: ?*c.GtkWidget = null,
     tab_sidebar_switch: ?*c.GtkWidget = null,
     tab_sidebar_switch_handler: c.gulong = 0,
+    tab_sidebar_width_row: ?*c.GtkWidget = null,
+    tab_sidebar_width_handler: c.gulong = 0,
     live_next: ?*Ctx = null,
 
     fn ev(self: *Ctx) void {
@@ -417,6 +419,57 @@ pub fn noteTabSidebarVisibility(win: *WindowOpaque, show: bool) void {
             }
         }
     }
+}
+
+/// The same for the width a drag of the divider wrote.
+pub fn noteTabSidebarWidth(win: *WindowOpaque, width: u16) void {
+    const ctx = contextForWindow(win) orelse return;
+    if (ctx.cfg.tab_sidebar_width == width) return;
+    ctx.cfg.tab_sidebar_width = width;
+    const row = ctx.tab_sidebar_width_row orelse return;
+    c.g_signal_handler_block(row, ctx.tab_sidebar_width_handler);
+    c.adw_spin_row_set_value(@ptrCast(@alignCast(row)), @floatFromInt(width));
+    c.g_signal_handler_unblock(row, ctx.tab_sidebar_width_handler);
+}
+
+/// The dialog's working copy with the lists it has no rows for taken from the running config: Filter Lists and the
+/// shader sliders edit those while the dialog is open. Borrows from both.
+pub fn withLiveFields(dialog: *const Config, live: *const Config) Config {
+    var out = dialog.*;
+    out.filter_lists = live.filter_lists;
+    out.shader_params = live.shader_params;
+    return out;
+}
+
+test "Preferences: an open dialog does not undo what the window learned since" {
+    const t = std.testing;
+    var live = try Config.loadFromBytes(t.allocator, "font_size = 12\n");
+    defer live.deinit();
+    var win: u8 = 0;
+    var ctx: Ctx = undefined;
+    ctx.win = &win;
+    ctx.tab_sidebar_width_row = null;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    ctx.cfg = try live.cloneInto(arena.allocator());
+    const saved_head = first_context;
+    defer first_context = saved_head;
+    ctx.live_next = null;
+    first_context = &ctx;
+
+    // Filter lists and shader sliders have their own windows; the divider writes the width.
+    const live_arena = live.arena.?.allocator();
+    try live.filter_lists.append(live_arena, "https://example.org/list.txt");
+    try live.shader_params.append(live_arena, .{ .name = "glow", .value = 0.5 });
+    live.tab_sidebar_width = 333;
+    noteTabSidebarWidth(&win, 333);
+
+    ctx.cfg.settings.font_size = 18;
+    const applied = withLiveFields(&ctx.cfg, &live);
+    try t.expectEqual(@as(u16, 18), applied.settings.font_size);
+    try t.expectEqual(@as(usize, 1), applied.filter_lists.items.len);
+    try t.expectEqualStrings("glow", applied.shader_params.items[0].name);
+    try t.expectEqual(@as(u16, 333), applied.tab_sidebar_width);
 }
 
 const PageBuilder = *const fn (page: *c.AdwPreferencesPage, ctx: *Ctx) void;
@@ -786,7 +839,11 @@ fn addSpinRowU16(
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
     const sctx = ctx.allocator.create(SpinU16Ctx) catch return;
     sctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .field = field, .on_change = on_change };
-    _ = c.g_signal_connect_data(row, "changed", @ptrCast(&spinU16Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinU16Ctx)), c.G_CONNECT_DEFAULT);
+    const handler = c.g_signal_connect_data(row, "changed", @ptrCast(&spinU16Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinU16Ctx)), c.G_CONNECT_DEFAULT);
+    if (field == &ctx.cfg.tab_sidebar_width) {
+        ctx.tab_sidebar_width_row = row;
+        ctx.tab_sidebar_width_handler = handler;
+    }
     c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
 }
 
