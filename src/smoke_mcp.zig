@@ -770,7 +770,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         defer _ = unsetEnv("SKETERM_WEB_BIN");
         webStreamStage(allocator, exe, rt);
         if (@import("builtin").os.tag == .linux) webglPolicyStage(allocator, exe, rt);
-    webMotionStage(allocator, exe, rt);
+        webMotionStage(allocator, exe, rt);
         say("smoke-mcp: focused pushed web stream ok");
         return 0;
     }
@@ -8383,7 +8383,7 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8)
         const cursor = capInt(capSc(arena, m.callTool("web_network", "{\"max\":1}"), "wn: log head", false), "next_seq");
         m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/long\"}}", .{port}) catch unreachable);
         const n = navOf(capSc(arena, m.recvLine(40_000), "wn: long redirect", false), "wn: long redirect");
-        if (!std.mem.endsWith(u8, scStr(n, "url", "wn: long url"),  NavHttp.long_query)) fail("wn: the navigation's final url is not whole");
+        if (!std.mem.endsWith(u8, scStr(n, "url", "wn: long url"), NavHttp.long_query)) fail("wn: the navigation's final url is not whole");
         var sb: [96]u8 = undefined;
         const net = capSc(arena, m.callTool("web_network", std.fmt.bufPrint(&sb, "{{\"since\":{d}}}", .{cursor}) catch unreachable), "wn: log since", false);
         const rows = net.get("requests").?.array.items;
@@ -8395,7 +8395,7 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8)
         var whole = false;
         for (rows) |row| {
             if (capInt(row.object, "seq") <= cursor) fail("wn: since listed an entry at or below the cursor");
-            if (std.mem.endsWith(u8, scStr(row.object, "url", "wn: row url"),  NavHttp.long_query)) whole = true;
+            if (std.mem.endsWith(u8, scStr(row.object, "url", "wn: row url"), NavHttp.long_query)) whole = true;
             if (row.object.get("url_truncated") != null) fail("wn: a 3 KB url is marked truncated");
         }
         if (!whole) fail("wn: the 3 KB redirect target is cut in the log");

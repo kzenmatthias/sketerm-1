@@ -1026,8 +1026,6 @@ fn appendAccessibleId(w: *std.ArrayList(u8), a: std.mem.Allocator, id: []const u
     try appendJsonString(a, w, id);
 }
 
-
-
 test "AT-SPI AccessibleId is not promoted to a desktop app id" {
     const a = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
