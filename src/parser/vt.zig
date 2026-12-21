@@ -137,6 +137,18 @@ pub const Parser = struct {
                 self.has_cur_param = true;
                 continue;
             }
+            // String bodies: an inline image is megabytes of base64.
+            switch (self.state) {
+                .osc_string, .apc_string, .dcs_passthrough => {
+                    const n = scanStringBody(bytes[i..]);
+                    if (n > 0) {
+                        self.appendStringBody(bytes[i .. i + n]);
+                        i += n;
+                        continue;
+                    }
+                },
+                else => {},
+            }
             self.byte(bytes[i], emit, ctx);
             i += 1;
         }
@@ -240,12 +252,16 @@ pub const Parser = struct {
     }
 
     fn appendStringByte(self: *Parser, b: u8) void {
+        self.appendStringBody(&.{b});
+    }
+
+    fn appendStringBody(self: *Parser, body: []const u8) void {
         if (self.osc_truncated) return;
-        if (self.osc_buf.items.len >= osc_max) {
+        if (body.len > osc_max - self.osc_buf.items.len) {
             self.osc_truncated = true;
             return;
         }
-        self.osc_buf.append(self.allocator, b) catch {
+        self.osc_buf.appendSlice(self.allocator, body) catch {
             self.osc_truncated = true;
         };
     }
@@ -648,6 +664,108 @@ fn scanPrintable(bytes: []const u8) usize {
         if (b < 0x20 or b == 0x7F) return i;
     }
     return i;
+}
+
+/// Leading bytes of `bytes` that a string body takes as they are:
+/// everything up to BEL, ESC, CAN or SUB.
+fn scanStringBody(bytes: []const u8) usize {
+    var i: usize = 0;
+    const V = @Vector(16, u8);
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const chunk: V = bytes[i..][0..16].*;
+        var ends: u16 = 0;
+        inline for (.{ 0x07, 0x18, 0x1A, 0x1B }) |b| {
+            const hit: @Vector(16, bool) = chunk == @as(V, @splat(b));
+            ends |= @as(u16, @bitCast(hit));
+        }
+        if (ends != 0) return i + @ctz(ends);
+    }
+    while (i < bytes.len) : (i += 1) {
+        switch (bytes[i]) {
+            0x07, 0x18, 0x1A, 0x1B => return i,
+            else => {},
+        }
+    }
+    return i;
+}
+
+test "string bodies come out the same whole, split and byte by byte" {
+    const a = std.testing.allocator;
+    const Log = struct {
+        out: std.ArrayList(u8) = .empty,
+        fn emit(user: ?*anyopaque, ev: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(user.?));
+            var mut = ev;
+            defer mut.deinit(std.testing.allocator);
+            const tag: u8, const body: []const u8 = switch (ev) {
+                .osc => |o| .{ 'O', o.bytes },
+                .apc => |p| .{ 'A', p.bytes },
+                .dcs => |d| .{ 'D', d.body },
+                .print_run => |r| .{ 'P', r.bytes[0..r.len] },
+                .execute => |b| .{ 'X', &.{b} },
+                .parse_error => .{ '!', "" },
+                else => return,
+            };
+            self.out.append(std.testing.allocator, tag) catch unreachable;
+            self.out.appendSlice(std.testing.allocator, body) catch unreachable;
+        }
+    };
+    // Every terminator, at offsets on both sides of a 16-byte chunk;
+    // bodies carry control bytes, DEL and a raw 0x9C.
+    const long = "0123456789abcdef\x01\n\x7f\xe2\x9c\x93tail of a body longer than two chunks";
+    const input = "a\x1b]2;" ++ long ++ "\x07b\x1b_G" ++ long ++ "\x1b\\c\x1bPq" ++ long ++ "\x1b\\d" ++
+        "\x1b]2;0123456789abcde\x18e\x1b_0123456789abcdef\x1af\x1b]\x07g";
+    var whole: Log = .{};
+    defer whole.out.deinit(a);
+    {
+        var p = Parser.init(a);
+        defer p.deinit();
+        p.advance(input, Log.emit, &whole);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, whole.out.items, "O2;" ++ long ++ "Pb") != null);
+    try std.testing.expect(std.mem.indexOf(u8, whole.out.items, "AG" ++ long ++ "Pc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, whole.out.items, "D" ++ long ++ "Pd") != null);
+    try std.testing.expect(std.mem.endsWith(u8, whole.out.items, "X\x18PeX\x1aPfOPg"));
+    for ([_]usize{ 1, 7, 17 }) |step| {
+        var split: Log = .{};
+        defer split.out.deinit(a);
+        var p = Parser.init(a);
+        defer p.deinit();
+        var i: usize = 0;
+        while (i < input.len) : (i += step) p.advance(input[i..@min(i + step, input.len)], Log.emit, &split);
+        try std.testing.expectEqualStrings(whole.out.items, split.out.items);
+    }
+}
+
+test "a string body past the cap is refused, one at the cap is not" {
+    const a = std.testing.allocator;
+    const Got = struct {
+        body: usize = 0,
+        errors: usize = 0,
+        fn emit(user: ?*anyopaque, ev: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(user.?));
+            var mut = ev;
+            defer mut.deinit(std.testing.allocator);
+            switch (ev) {
+                .apc => |p| self.body = p.bytes.len,
+                .parse_error => self.errors += 1,
+                else => {},
+            }
+        }
+    };
+    const chunk = try a.alloc(u8, Parser.osc_max / 2);
+    defer a.free(chunk);
+    @memset(chunk, 'x');
+    var p = Parser.init(a);
+    defer p.deinit();
+    var got: Got = .{};
+    for ([_][]const u8{ "\x1b_", chunk, chunk, "\x1b\\" }) |bytes| p.advance(bytes, Got.emit, &got);
+    try std.testing.expectEqual(Parser.osc_max, got.body);
+    try std.testing.expectEqual(@as(usize, 0), got.errors);
+    got = .{};
+    for ([_][]const u8{ "\x1b_", chunk, chunk, "y\x1b\\" }) |bytes| p.advance(bytes, Got.emit, &got);
+    try std.testing.expectEqual(@as(usize, 0), got.body);
+    try std.testing.expectEqual(@as(usize, 1), got.errors);
 }
 
 test "scanPrintable: pure ASCII run" {
