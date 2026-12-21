@@ -2827,6 +2827,7 @@ pub const WebFace = struct {
         self.cert_cancelled = false;
         if (!self.widgets_dead) c.gtk_widget_set_visible(self.cert_box, 0);
         self.clearPermPrompts();
+        self.clearFedcm();
         self.view_live = false;
         // A fresh helper holds no views at all, discarded or otherwise:
         // `ensureView` below mints this one again from scratch.
@@ -2856,6 +2857,7 @@ pub const WebFace = struct {
         self.cert_cancelled = false;
         if (!self.widgets_dead) c.gtk_widget_set_visible(self.cert_box, 0);
         self.clearPermPrompts();
+        self.clearFedcm();
         self.view_live = false;
         self.stopDiscardTimer();
         self.noteRevived();
@@ -4320,6 +4322,18 @@ test "an auto-accepted delivery takes the next free name instead of a file the u
         if (!wf_dl.redeliver(&face, &svc, d)) break;
     } else return error.Unbounded;
     try t.expect(svc.submitted > 1 and svc.submitted == svc.dismissed);
+}
+
+test "losing the helper withdraws the sign-in strip it was holding" {
+    const t = std.testing;
+    var cl: Client = .{};
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
+    face.fedcm.dialog = 3;
+    face.onHelperUnavailable("gone", true);
+    try t.expectEqual(@as(u32, 0), face.fedcm.dialog);
+    face.fedcm.dialog = 4;
+    face.onClientReady();
+    try t.expectEqual(@as(u32, 0), face.fedcm.dialog);
 }
 
 /// A connected client whose frames go nowhere; `closeTestLink` ends it.
