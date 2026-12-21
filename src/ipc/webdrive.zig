@@ -2770,8 +2770,8 @@ pub const Engine = struct {
                 .max_fps = v.max_fps orelse 0,
             }) catch return error.Unavailable;
         }
-        // Nobody operates these pages but this client: a chooser the
-        // engine showed could never be answered and would stall the page.
+        // Nobody operates these pages but this client, so it is the one to
+        // hear of their choosers. An older helper also needs this to survive one.
         if (self.has(.upload)) self.send(proto.UploadWatch{ .view = v.id, .enabled = 1 }) catch return error.Unavailable;
         // Nobody waits on it (req 0): every perf result reports the throttle that is really active.
         if (emulation.cpu_throttle) |r| if (r != 1) self.send(proto.PerfReq{
@@ -6270,7 +6270,7 @@ test "an adopted page popup is claimed with view_show, and its file choosers are
     const sent = p.drain(&buf);
     const shown = frameOf(proto.ViewShow, sent) orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(popup_id, shown.view);
-    // An unwatched chooser stalls the page, in a popup like anywhere else.
+    // An older helper ends at a chooser nobody watches, in a popup like anywhere else.
     const watch = frameOf(proto.UploadWatch, sent) orelse return error.TestExpectedEqual;
     try std.testing.expect(watch.view == popup_id and watch.enabled == 1);
 

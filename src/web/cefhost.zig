@@ -4968,7 +4968,7 @@ test "live media patches defer navigation and contain submission failures to the
     try std.testing.expect(v.nav_loading);
     try std.testing.expectEqual(@as(usize, 0), MediaTest.navigations);
     try std.testing.expectEqual(@as(u16, 500), v.scale_x1000);
-    MediaTest.result(MediaTest.queued_id, true);
+    MediaTest.result(v.media_ack.?.message_id, true);
     host.watchdog(nowMs());
     try std.testing.expectEqual(@as(usize, 1), MediaTest.navigations);
     try std.testing.expectEqualStrings("https://patched.test/", MediaTest.loaded_url[0..MediaTest.loaded_len]);
@@ -4998,13 +4998,13 @@ test "a DevTools agent detach re-applies media emulation and the throttle instea
     try host.createViewAtWith(ViewConstructionTest.req(81, 0), "https://first.test/", &ops);
     const v = host.find(81).?;
     // A detach while the first acknowledgment is pending: it is re-sent, the first document still waits for it.
-    const first = MediaTest.queued_id;
+    const first = v.media_ack.?.message_id;
     MediaTest.observer.?.on_dev_tools_agent_detached.?(MediaTest.observer.?, &MediaTest.browser);
     host.watchdog(nowMs());
     try std.testing.expect(host.find(81) == v);
-    try std.testing.expect(MediaTest.queued_id > first);
+    try std.testing.expect(v.media_ack.?.message_id > first);
     try std.testing.expectEqual(@as(usize, 0), MediaTest.navigations);
-    MediaTest.result(MediaTest.queued_id, true);
+    MediaTest.result(v.media_ack.?.message_id, true);
     host.watchdog(nowMs());
     try std.testing.expectEqual(@as(usize, 1), MediaTest.navigations);
     // A detach on a settled view re-applies media and a non-default throttle; a navigation meanwhile waits.
@@ -5013,7 +5013,7 @@ test "a DevTools agent detach re-applies media emulation and the throttle instea
     MediaTest.observer.?.on_dev_tools_agent_detached.?(MediaTest.observer.?, &MediaTest.browser);
     host.watchdog(nowMs());
     try std.testing.expect(host.find(81) == v);
-    try std.testing.expect(MediaTest.queued_id > settled);
+    try std.testing.expect(v.media_ack.?.message_id > settled);
     try std.testing.expectEqual(@as(usize, 1), MediaTest.throttles);
     host.navigate(.{ .view = 81, .url = "https://second.test/" });
     try std.testing.expectEqual(@as(usize, 1), MediaTest.navigations);

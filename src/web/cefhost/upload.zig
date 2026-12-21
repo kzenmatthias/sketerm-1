@@ -12,14 +12,14 @@
 //! the files on that node, which fires the page's input and change events
 //! as a user selection does. `cef_dialog_handler_t` is NOT the mechanism:
 //! measured on CEF 151, a windowless view's chooser never reaches
-//! `get_dialog_handler`, and an un-intercepted chooser leaves the page's
-//! main thread stalled (timers stop, navigation and eval never answer).
-//! That stall is why a client driving pages nobody else operates keeps
-//! the interception on for a view's whole life (`upload_watch`).
+//! `get_dialog_handler`.
 //!
-//! The interception is on only while a client wants it: a watch, or an
-//! armed upload. A view of a client that asks for neither (a GUI pane,
-//! whose user answers the engine's own dialog) attaches no agent for it.
+//! The interception is on for every windowless view's whole life, asked for
+//! or not: Chromium's own chooser dereferences the browser window such a
+//! view does not have (SIGSEGV in `FileSelectHelper`, CEF 151), so one page
+//! opening a file field would end the helper and every tab in it. A client
+//! decides only whether it HEARS of a chooser nobody armed (`upload_watch`);
+//! unheard, the page goes on as if the user had picked nothing.
 //! Every armed upload is ANSWERED: by its chooser, by a disarm, by the
 //! browser going away, or by the client's own deadline when no chooser
 //! opens (the client then disarms).
@@ -37,7 +37,7 @@ const method_timeout_ms: i64 = 10_000;
 
 /// One view's chooser interception and armed upload.
 pub const State = struct {
-    /// The client wants every chooser intercepted and reported.
+    /// The client wants to hear of choosers nobody armed.
     watch: bool = false,
     /// The armed request; 0 = nothing armed.
     req: u32 = 0,
@@ -82,10 +82,6 @@ pub const State = struct {
         return n;
     }
 
-    fn wanted(self: State) bool {
-        return self.watch or self.phase != .idle;
-    }
-
     /// Free what is owned; the view is going away with its session.
     pub fn clear(self: *State, gpa: std.mem.Allocator) void {
         if (self.paths.len != 0) gpa.free(self.paths);
@@ -108,20 +104,18 @@ fn post(host: *Host, v: *View, req: u32, outcome: u8, count: u32) void {
     });
 }
 
-/// Bring the interception in line with what the client wants.
+/// Whether the view's page can open a chooser that has no window to open in.
+/// An inspector has a window, and a background page never sees the click a
+/// chooser needs.
+fn windowless(v: *const View) bool {
+    return v.devtools_of == 0 and !v.windowed and !v.webext_bg;
+}
+
+/// Turn the interception on, or on again for a new agent.
 /// @return whether it is on (false also while the view has no browser yet; `pump` retries).
 fn sync(host: *Host, v: *View) bool {
     const st = &v.upload;
-    if (!st.wanted()) {
-        const session = st.on orelse return false;
-        st.on = null;
-        if (v.devtools != session) return false;
-        session.chooser = null;
-        for (st.on_ids) |id| if (id != 0) session.forget(id);
-        st.on_ids = .{ 0, 0 };
-        if (v.browser) |browser| _ = devtools.execute(browser, "Page.setInterceptFileChooserDialog", "{\"enabled\":false}");
-        return false;
-    }
+    if (!windowless(v)) return false;
     const browser = v.browser orelse return false;
     const session = host.devtoolsFor(v) catch return false;
     if (st.on == session and st.detaches_seen == session.detaches) return true;
@@ -155,11 +149,10 @@ fn dropFiles(host: *Host, v: *View) void {
     st.set_id = 0;
 }
 
-/// `upload_watch`: keep every chooser of the view intercepted, or stop.
+/// `upload_watch`: report the choosers nobody armed, or stop.
 pub fn uploadWatch(self: *Host, req: proto.UploadWatch) void {
     const v = self.find(req.view) orelse return;
     v.upload.watch = req.enabled != 0;
-    _ = sync(self, v);
 }
 
 /// `upload_stage`: a private tree for files a client on another host delivers before arming them.
@@ -222,10 +215,7 @@ fn sweepStale(root: []const u8) void {
 pub fn uploadArm(self: *Host, req: proto.UploadArm) void {
     const v = self.find(req.view) orelse return;
     dropFiles(self, v);
-    if (req.paths.len == 0 or req.req == 0) {
-        _ = sync(self, v);
-        return;
-    }
+    if (req.paths.len == 0 or req.req == 0) return;
     const owned = self.gpa.dupe(u8, req.paths) catch return post(self, v, req.req, proto.upload_failed, 0);
     v.upload.req = req.req;
     v.upload.paths = owned;
@@ -278,7 +268,7 @@ fn onChooser(ctx: *anyopaque, _: []const u8, params: []const u8) void {
             st.pending_id = st.next_chooser;
             st.pending_node = if (parsed) |p| p.value.backendNodeId else 0;
             st.pending_multiple = multiple;
-            host.post(proto.EvUpload{
+            if (st.watch) host.post(proto.EvUpload{
                 .view = v.id,
                 .req = 0,
                 .outcome = proto.upload_unanswered,
@@ -306,11 +296,11 @@ fn setFilesParams(gpa: std.mem.Allocator, st: State) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Advance every view: (re)enable a wanted interception, answer an
-/// opened chooser, report a finished set. Called from the host watchdog.
+/// Advance every view: (re)enable the interception, answer an opened
+/// chooser, report a finished set. Called from the host watchdog.
 pub fn pump(host: *Host) void {
     for (host.views.items) |v| {
-        if (v.upload.wanted()) _ = sync(host, v);
+        _ = sync(host, v);
         switch (v.upload.phase) {
             .idle, .armed => {},
             .opened => answer(host, v),
@@ -391,5 +381,4 @@ fn finish(host: *Host, v: *View, outcome: u8) void {
     const count: u32 = if (outcome == proto.upload_answered) v.upload.count() else 0;
     post(host, v, req, outcome, count);
     dropFiles(host, v);
-    _ = sync(host, v);
 }

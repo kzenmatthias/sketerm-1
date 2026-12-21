@@ -178,7 +178,7 @@ pub const CAP_DOWNLOAD_ERRORS = "download-errors";
 /// The helper puts files a client armed (`upload_arm`) into the file
 /// input whose chooser the page opens next, and reports the outcome as
 /// `ev_upload`. Without it a client cannot upload a local file at all:
-/// nobody can operate the engine's own chooser in a windowless view.
+/// the engine has no chooser of its own for a windowless view.
 pub const CAP_UPLOAD = "upload";
 /// The helper allocates a private directory for files a client on
 /// ANOTHER host delivers before arming them (`upload_stage`), and removes
@@ -2638,11 +2638,10 @@ pub const EvUpload = struct {
     chooser: u32 = 0,
 };
 
-/// Keep every file chooser of `view` intercepted (`enabled` != 0) and
-/// reported as `ev_upload`, armed or not, or stop. For a client driving
-/// pages nobody else operates: an un-intercepted chooser in a windowless
-/// view can never be answered and stalls its page. A client whose user
-/// answers the engine's own dialog never sends this.
+/// Report every file chooser of `view` as `ev_upload` (`enabled` != 0),
+/// armed or not, or stop. The helper intercepts them either way; one older
+/// than 2026-12-22 does so only while asked, and ends when a page opens one
+/// it does not intercept, so a client asks for every view it holds.
 pub const UploadWatch = struct {
     pub const tag: Tag = .upload_watch;
     view: u32,

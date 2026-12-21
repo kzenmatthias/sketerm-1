@@ -4,9 +4,9 @@
 //! out of `webface.zig`; the `WebFace` methods are free functions taking
 //! `*WebFace`, re-exported from `WebFace` by name.
 //!
-//! The engine cannot show a chooser of its own for a windowless view (it
-//! stalls the page instead), so this face asks the helper to intercept
-//! its view's choosers (`upload_watch`) and answers each report
+//! The engine cannot show a chooser of its own for a windowless view, so
+//! the helper intercepts them all. This face asks to hear of its view's
+//! (`upload_watch`) and answers each report
 //! (`ev_upload`, `upload_unanswered`) after the fact with what the person
 //! picked. An OBSERVED page (an assistant's) is its owner's to watch;
 //! this GUI answers its chooser only while it holds control, since the
@@ -92,7 +92,7 @@ fn failJob(self: *WebFace, why: []const u8) void {
     self.toast(why);
 }
 
-/// Have the helper intercept and report this view's file choosers. A
+/// Have the helper report this view's file choosers. A
 /// no-op until the helper's capabilities are known, and for a view this
 /// face does not own. A page popup is its own; a helper that does not
 /// hand it the opener's watch is told here.

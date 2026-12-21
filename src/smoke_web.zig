@@ -8396,6 +8396,21 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         for (0..10) |_| b.pump(50);
         if (b.up_seq != b1) fail("stage ob4a: a read-only observer was told of a chooser");
         a.send(proto.UploadWatch{ .view = 1, .enabled = 0 });
+
+        // Nobody asked to hear of choosers now. The engine's own would end the
+        // helper, so the page must find out that none was filled and go on.
+        const a2 = a.up_seq;
+        _ = a.evalWaitView(1, "window.__clicks=0;document.querySelector('input').addEventListener('click',()=>window.__clicks++);1", false, 15_000);
+        tries = 0;
+        while (tries < 10 and std.mem.indexOf(u8, a.evalWaitView(1, "'clicks='+window.__clicks", false, 15_000), "clicks=0") != null) : (tries += 1) {
+            a.clickAt(1, cx, cy);
+            a.pump(200);
+            b.pump(0);
+        }
+        if (tries == 10) fail("stage ob4a: the unwatched chooser's click never reached the page");
+        for (0..10) |_| a.pump(50);
+        if (a.up_seq != a2) fail("stage ob4a: a chooser was reported to a client that stopped watching");
+        if (std.mem.indexOf(u8, a.evalWaitView(1, "'alive'", false, 15_000), "alive") == null) fail("stage ob4a: the page stopped after an unwatched chooser");
         const state1 = b.ost_seq;
         b.send(proto.ObserveControl{ .view = 1, .control = 1 });
         if (!both(&b, &a, &b.ost_seq, state1, 10_000) or b.ost_control != 1) fail("stage ob4a: control was not granted again");

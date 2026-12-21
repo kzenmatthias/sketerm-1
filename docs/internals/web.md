@@ -946,8 +946,10 @@ What was measured, and the rule each finding left:
 - **This is an agent attached to every page view by default**, the thing the
   "DevTools open" section warns about. Stage dt is the gate and it reads
   0.89x-1.00x / 0us with the agent on: `FedCm.enable` enables a browser-side
-  handler and no renderer domain. It must stay the ONLY method sent by
-  default, and never `Runtime.enable`.
+  handler and no renderer domain. The chooser interception (`Page.enable`,
+  `Page.setInterceptFileChooserDialog`, see "Uploads and file choosers") is
+  the only other thing sent by default. Add nothing to these three without
+  a dt run, and never `Runtime.enable`.
 - **`FedCm.*` method RESULTS never reach the observer** (CEF 158), only the
   events do. So nothing here waits on a result: a method's answer is the
   dialog event that follows, and `submit` forgets its request slot at once.
@@ -1769,34 +1771,38 @@ land — including for a download the client itself asked for.
 
 `cefhost/upload.zig`. A client arms files for a view (`upload_arm`), clicks
 the page's upload control with trusted input, and gets `ev_upload` back.
-A client driving pages nobody else operates also sends `upload_watch`,
-which keeps every chooser of the view intercepted and reports the ones
-nobody armed (`ev_upload` with `req` 0). Everything goes through the
+A client that wants to hear of choosers nobody armed sends `upload_watch`
+and gets them as `ev_upload` with `req` 0. Everything goes through the
 view's DevTools session, never through `cef_dialog_handler_t`:
 
 - **A windowless view's file chooser never reaches `get_dialog_handler`**
   (measured on CEF 151, headless and Wayland ozone alike: the getter is
   not called at all). Do not build on `on_file_dialog`.
-- **An un-intercepted chooser stalls the page.** After a trusted click on
-  an `<input type=file>` the page's timers stop and neither an eval nor a
-  navigation is answered again; the helper itself stays responsive. This
-  is why `webdrive` sends `upload_watch` for every view it creates: an
-  intercepted chooser that gets no files leaves the page running, and
-  `web_act`/`web_key` then report `file_chooser`. The GUI sends it too
-  (`ui/webface/upload.zig`, once `hello_ack` names the capability) and
+- **An un-intercepted chooser ends the HELPER, every tab in it included.**
+  Chromium's `FileSelectHelper::RunFileChooserOnUIThread` asks the page's
+  native window for its toplevel and a windowless view has none: SIGSEGV in
+  `aura::Window::GetToplevelWindow` (CEF 151, 3 of 3 trusted clicks on an
+  `<input type=file>`). So the helper intercepts for every windowless view's
+  whole life, whatever its clients ask (`upload.sync`, driven by `pump`);
+  `upload_watch` only decides who hears of it. Until 2026-12-22 the watch
+  WAS the switch, and a view nobody watched (any view of an untrusted
+  helper, which withholds the capability, or of an older client) took the
+  helper down. An intercepted chooser that gets no files leaves the page
+  running. smoke-web's ob4a stage clicks one unwatched.
+- Both clients watch every view they create: `webdrive`, whose
+  `web_act`/`web_key` then report `file_chooser`, and the GUI
+  (`ui/webface/upload.zig`, once `hello_ack` names the capability), which
   answers each report with sketerm's own file picker.
 - The working sequence is `Page.enable`, then
   `Page.setInterceptFileChooserDialog {enabled:true}`, the click,
   `Page.fileChooserOpened` (it names the input's `backendNodeId` and
   `selectSingle`/`selectMultiple`), then `DOM.setFileInputFiles` on that
   node. The page sees trusted `input`/`change` events and is not stalled.
-  `Page.enable` is browser-side only; the ban on `Runtime.enable` and
-  `Debugger.enable` stands, and the HELPER still attaches nothing by
-  default (smoke-web's dt stage): the agent comes with a client's watch
-  or arm.
-- `upload.sync` is the one place the interception is turned on or off:
-  on while a watch or an armed upload wants it, re-sent when the session
-  is new (a revived browser) or its agent detached, off otherwise.
+  `Page.enable` is browser-side only as far as the page can tell (the dt
+  stage); the ban on `Runtime.enable` and `Debugger.enable` stands.
+- `upload.sync` is the one place the interception is turned on: once per
+  view, and again when the session is new (a revived browser) or its agent
+  detached. It is never turned off.
 - The chooser event has its OWN hook on the session (`Session.chooser`),
   apart from the single `events` sink, so an upload and a trace never
   contend.
@@ -1807,7 +1813,8 @@ view's DevTools session, never through `cef_dialog_handler_t`:
 - Several files armed for a single-file input set NOTHING
   (`upload_too_many`); a later upload on the same input still works
   (smoke-mcp `webUploadStage` pins that, and the unarmed click).
-- An untrusted helper withholds the capability and refuses both frames.
+- An untrusted helper withholds the capability and refuses both frames; its
+  pages' choosers are intercepted all the same and get no files.
 - **A chooser can be answered after the fact.** An unarmed report carries
   `EvUpload.chooser`; `upload_arm` naming it sets the files on that
   chooser's remembered input instead of arming. That is the person's
