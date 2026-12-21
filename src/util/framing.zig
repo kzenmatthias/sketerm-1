@@ -68,12 +68,25 @@ pub fn Framing(comptime Tag: type, comptime max: usize) type {
             tag: Tag,
             payload: []const u8,
         ) error{OutOfMemory}!void {
+            return appendParts(out, allocator, tag, &.{payload});
+        }
+
+        /// `append` for a payload held in pieces, so a caller that puts a
+        /// prefix on one need not build a joined copy first.
+        pub fn appendParts(
+            out: *std.ArrayList(u8),
+            allocator: std.mem.Allocator,
+            tag: Tag,
+            parts: []const []const u8,
+        ) error{OutOfMemory}!void {
             const start = out.items.len;
             errdefer out.shrinkRetainingCapacity(start);
+            var len: usize = 0;
+            for (parts) |p| len += p.len;
             var hdr: [header_size]u8 = undefined;
-            writeHeader(&hdr, tag, payload.len);
+            writeHeader(&hdr, tag, len);
             try out.appendSlice(allocator, &hdr);
-            try out.appendSlice(allocator, payload);
+            for (parts) |p| try out.appendSlice(allocator, p);
         }
 
         /// Split one unit off the front of `bytes`. Null means "need

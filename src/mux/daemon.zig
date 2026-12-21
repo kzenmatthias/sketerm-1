@@ -329,6 +329,9 @@ pub const Session = struct {
     /// Indexed escape-free log of the child's output (log_get / MCP
     /// app_log): one monotonically-increasing id per line, bounded.
     log: logring.LogRing,
+    /// Storage of the previous drain's serialized events, lent to the next
+    /// `EventCollector` so a busy session does not regrow it every read.
+    event_buf: std.ArrayList(u8) = .empty,
     /// The title `list` reports: the fixed one, else the app's.
     pub fn listTitle(self: *const Session) []const u8 {
         if (self.fixed_title) |t| return t;
@@ -347,6 +350,7 @@ pub const Session = struct {
         if (self.user_title) |t| self.allocator.free(t);
         if (self.xwayland) |*xwl| xwl.deinit();
         self.log.deinit();
+        self.event_buf.deinit(self.allocator);
         if (self.cast_recorder) |*rec| rec.finish();
         if (self.winstream) |ws| {
             ws.deinit();
@@ -955,9 +959,13 @@ pub const Client = struct {
 
     /// Queue one complete frame while leaving allocation-failure policy to the caller.
     fn tryQueueFrameIn(self: *Client, out: *std.ArrayList(u8), ftype: wire.FrameType, payload: []const u8) bool {
+        return self.tryQueuePartsIn(out, ftype, &.{payload});
+    }
+
+    fn tryQueuePartsIn(self: *Client, out: *std.ArrayList(u8), ftype: wire.FrameType, parts: []const []const u8) bool {
         if (self.dead) return false;
         if (self.write_closed) return true;
-        wire.appendFrame(out, self.allocator, ftype, payload) catch return false;
+        wire.appendFrameParts(out, self.allocator, ftype, parts) catch return false;
         if (self.queuedBytes() > MAX_WBUF) {
             self.dead = true;
             return false;
@@ -7135,10 +7143,11 @@ pub const Daemon = struct {
     /// Shared by the PTY drain and cast playback — pair with
     /// `ingestFinish`, feeding bytes via `ingestBytes` in between.
     pub fn ingestBegin(self: *Daemon, s: *Session) EventCollector {
+        defer s.event_buf = .empty;
         return .{
             .allocator = self.allocator,
             .screen = s.screen,
-            .writer = wire.Writer.init(self.allocator),
+            .writer = .{ .buf = s.event_buf, .allocator = self.allocator },
             .ring = &s.log,
             .wall_ms = wallMs(),
             // A cast file is untrusted content: kitty file/tempfile/
@@ -7199,7 +7208,7 @@ pub const Daemon = struct {
     /// silent seek-replay path applies to the Screen only) and always
     /// release the collector.
     pub fn ingestFinish(self: *Daemon, s: *Session, total_events: *EventCollector, broadcast: bool) void {
-        defer total_events.writer.deinit();
+        defer total_events.returnBuf(s);
         defer total_events.deinitMarkers();
 
         const n_events = total_events.count;
@@ -7226,23 +7235,11 @@ pub const Daemon = struct {
                 break :publish;
             }
 
-            var payload: std.ArrayList(u8) = .empty;
-            defer payload.deinit(self.allocator);
-            var hdr: [12]u8 = undefined;
+            var hdr: [wire.EVENTS_HEADER]u8 = undefined;
             std.mem.writeInt(u64, hdr[0..8], s.seq, .little);
             std.mem.writeInt(u32, hdr[8..12], n_events, .little);
-            payload.appendSlice(self.allocator, &hdr) catch {
-                for (self.clients.items) |cl| self.requireSnapshot(cl, s);
-                log.warn("events header allocation failed; snapshot resync scheduled (session '{s}')", .{s.name});
-                break :publish;
-            };
-            payload.appendSlice(self.allocator, total_events.writer.buf.items) catch {
-                for (self.clients.items) |cl| self.requireSnapshot(cl, s);
-                log.warn("events payload allocation failed; snapshot resync scheduled (session '{s}')", .{s.name});
-                break :publish;
-            };
 
-            // Once a complete shared payload exists, its sequence is committed.
+            // The shared batch is complete, so its sequence is committed.
             // A client-specific frame allocation failure recovers from a snapshot
             // stamped with this new value while successful peers keep streaming.
             s.seq = next_seq;
@@ -7259,7 +7256,7 @@ pub const Daemon = struct {
                     log.debug("client queues {d}B over events backlog; snapshot resync scheduled (session '{s}')", .{ cl.queuedBytes(), s.name });
                     continue;
                 }
-                if (!cl.tryQueueFrameIn(&cl.wbuf, .events, payload.items)) {
+                if (!cl.tryQueuePartsIn(&cl.wbuf, .events, &.{ &hdr, total_events.writer.buf.items })) {
                     if (!cl.dead) self.requireSnapshot(cl, s);
                 }
             }
@@ -7798,6 +7795,10 @@ pub const EventCollector = struct {
 
     const Marker = struct { id: u64, label: []u8, after: u32 };
 
+    /// Largest event storage a session keeps between drains: a full
+    /// 256 KiB drain of text fits, one image does not stay resident.
+    const BUF_KEEP: usize = 512 * 1024;
+
     /// Hard bound on `+N` frame delays (a runaway value must not arm
     /// a capture that effectively never fires).
     const MAX_MARKER_AFTER: u32 = 600;
@@ -7918,6 +7919,14 @@ pub const EventCollector = struct {
         mut.deinit(self.allocator);
     }
 
+    /// Hand the event storage back to the session it came from.
+    fn returnBuf(self: *EventCollector, s: *Session) void {
+        const w = &self.writer;
+        if (w.buf.capacity > BUF_KEEP) return w.deinit();
+        w.buf.clearRetainingCapacity();
+        s.event_buf = w.buf;
+    }
+
     fn deinitMarkers(self: *EventCollector) void {
         for (self.markers.items) |m| self.allocator.free(m.label);
         self.markers.deinit(self.allocator);
@@ -8015,6 +8024,7 @@ const EventIngestTestHarness = struct {
         }
         self.daemon.clients.deinit(self.allocator);
         self.session.log.deinit();
+        self.session.event_buf.deinit(self.allocator);
         self.session.parser.deinit();
         self.screen.deinit();
         self.pool.deinit();
@@ -8189,56 +8199,33 @@ test "DECANM switches the daemon's own parser into and out of VT52" {
     try t.expectEqual(@as(u16, 3), harness.screen.col);
 }
 
-fn runEventsPayloadAllocationFailure(fail_index: ?usize) !usize {
+test "publishing a batch allocates nothing but the clients' own queues" {
     const t = std.testing;
     const harness = try EventIngestTestHarness.init(t.allocator);
     defer harness.deinit();
 
-    var run: Event.PrintRun = .{};
-    run.len = run.bytes.len;
-    @memset(&run.bytes, 'x');
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
     var batch = harness.daemon.ingestBegin(&harness.session);
-    EventCollector.emit(@ptrCast(&batch), .{ .print_run = run });
-
-    var config: t.FailingAllocator.Config = .{};
-    if (fail_index) |index| config.fail_index = index;
-    var failing = t.FailingAllocator.init(t.allocator, config);
+    ingestBytes(&harness.session, &batch, "first");
     harness.daemon.allocator = failing.allocator();
     harness.daemon.ingestFinish(&harness.session, &batch, true);
     harness.daemon.allocator = t.allocator;
-    if (fail_index != null) {
-        // Skip the failure backoff; recovery, not its pacing, is under test.
-        for (&harness.clients) |*cl| cl.resync_retry_at_ms = 0;
-        harness.daemon.retryPendingSnapshots();
+    try t.expect(!failing.has_induced_failure);
+    for (&harness.clients) |*cl| {
+        const summary = try expectEventFrames(t.allocator, cl, 0, harness.session.seq, "first");
+        try t.expectEqual(EventIngestFrameSummary{ .events = 1 }, summary);
     }
 
-    if (fail_index) |_| {
-        try t.expect(failing.has_induced_failure);
-        try t.expectEqual(@as(u64, 0), harness.session.seq);
-        for (&harness.clients) |*cl| {
-            const summary = try expectSnapshotFrames(t.allocator, cl, 0, run.bytes[0..run.len]);
-            try t.expectEqual(@as(usize, 1), summary.snapshots);
-            try t.expectEqual(@as(usize, 0), summary.events);
-        }
-    } else {
-        try t.expect(!failing.has_induced_failure);
-        try t.expectEqual(@as(u64, 1), harness.session.seq);
-        for (&harness.clients) |*cl| {
-            const summary = try expectEventFrames(t.allocator, cl, 0, 1, run.bytes[0..run.len]);
-            try t.expectEqual(@as(usize, 0), summary.snapshots);
-            try t.expectEqual(@as(usize, 1), summary.events);
-        }
-    }
-    return failing.alloc_index;
-}
-
-test "events payload allocation failures snapshot every client" {
-    const t = std.testing;
-    const allocations = try runEventsPayloadAllocationFailure(null);
-    try t.expect(allocations > 0);
-    for (0..allocations) |fail_index| {
-        _ = try runEventsPayloadAllocationFailure(fail_index);
-    }
+    // The next drain serializes into the same storage; a burst's does not stay.
+    const kept = harness.session.event_buf.items.ptr;
+    var next_batch = harness.daemon.ingestBegin(&harness.session);
+    try t.expectEqual(kept, next_batch.writer.buf.items.ptr);
+    const burst = try t.allocator.alloc(u8, EventCollector.BUF_KEEP + 1);
+    defer t.allocator.free(burst);
+    @memset(burst, 'x');
+    ingestBytes(&harness.session, &next_batch, burst);
+    harness.daemon.ingestFinish(&harness.session, &next_batch, true);
+    try t.expectEqual(@as(usize, 0), harness.session.event_buf.capacity);
 }
 
 test "a log_data body that cannot be built is still a nonce-stamped log_data" {

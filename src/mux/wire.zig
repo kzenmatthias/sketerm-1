@@ -945,6 +945,11 @@ pub fn appendFrame(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ftype:
     try Framing.append(out, allocator, ftype, payload);
 }
 
+/// `appendFrame` for a payload held in pieces.
+pub fn appendFrameParts(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ftype: FrameType, parts: []const []const u8) !void {
+    try Framing.appendParts(out, allocator, ftype, parts);
+}
+
 /// Parsed frame view into the input buffer (payload not copied).
 pub const Frame = struct {
     ftype: FrameType,
