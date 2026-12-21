@@ -689,17 +689,24 @@ pub const Registry = struct {
         return 0;
     }
 
+    pub const OpenTab = struct { mgr: *Manager, tab: *ETab };
+
+    /// The one tab, in any face, whose text `cn` knows as `uri`; null when the server reads it from disk.
+    pub fn openTab(self: *Registry, cn: *Conn, uri: []const u8) ?OpenTab {
+        for (self.managers.items) |m| {
+            for (m.view.tabs.items) |t| {
+                const st = t.lsp orelse continue;
+                if (st.conn == cn and st.sync.open and std.mem.eql(u8, st.sync.uri, uri)) return .{ .mgr = m, .tab = t };
+            }
+        }
+        return null;
+    }
+
     /// Another tab already has `uri` open on `cn`: this copy must stay
     /// passive (a client may open a URI once).
     pub fn uriOpenElsewhere(self: *Registry, cn: *Conn, uri: []const u8, except_tab_id: u64) bool {
-        for (self.managers.items) |m| {
-            for (m.view.tabs.items) |t| {
-                if (t.id == except_tab_id) continue;
-                const st = t.lsp orelse continue;
-                if (st.conn == cn and st.sync.open and std.mem.eql(u8, st.sync.uri, uri)) return true;
-            }
-        }
-        return false;
+        const open = self.openTab(cn, uri) orelse return false;
+        return open.tab.id != except_tab_id;
     }
 
     /// The owner of `uri` on `cn` closed it: open the first passive copy

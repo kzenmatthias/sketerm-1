@@ -2004,7 +2004,7 @@ pub const Manager = struct {
             else => null,
         };
         if (doc_changes) |dc| {
-            if (!self.documentChangesCurrent(cn, dc.array.items)) return .{ .stale = true };
+            if (!documentChangesCurrent(cn, dc.array.items)) return .{ .stale = true };
             for (dc.array.items) |entry| {
                 if (entry != .object) continue;
                 // create/rename/delete file operations carry a `kind`
@@ -2031,7 +2031,7 @@ pub const Manager = struct {
     }
 
     /// Validate every numeric TextDocumentEdit version before any file is mutated.
-    fn documentChangesCurrent(self: *Manager, cn: *Conn, changes: []const std.json.Value) bool {
+    fn documentChangesCurrent(cn: *Conn, changes: []const std.json.Value) bool {
         for (changes) |entry| {
             if (entry != .object or entry.object.get("kind") != null) continue;
             const td = entry.object.get("textDocument") orelse continue;
@@ -2044,9 +2044,13 @@ pub const Manager = struct {
             // A numeric version belongs to an open document on this
             // connection. Never queue its offsets across a reload.
             const uri = strOf(td.object.get("uri")) orelse return false;
-            const tab = self.tabForUri(cn, uri) orelse return false;
-            const st = tab.lsp orelse return false;
-            if (tab.loading or !st.sync.acceptsEditVersion(version, tab.doc.revision)) return false;
+            const tab = (registry.openTab(cn, uri) orelse {
+                // Ours start at 1: gopls spells "not open, the disk is
+                // the truth" as 0 where the protocol says null.
+                if (version == 0) continue;
+                return false;
+            }).tab;
+            if (tab.loading or !tab.lsp.?.sync.acceptsEditVersion(version, tab.doc.revision)) return false;
         }
         return true;
     }
@@ -2065,6 +2069,11 @@ pub const Manager = struct {
     /// per Document, so a rename touching three files is three undo
     /// units, one per file — and `reportEditOutcome` says so out loud.
     fn applyEditsToUri(self: *Manager, cn: *Conn, uri: []const u8, edits: std.json.Value, out: *EditOutcome) void {
+        // Open in another face: that buffer is the text the edits describe, a second copy from disk is not.
+        if (registry.openTab(cn, uri)) |open| if (open.mgr != self and !open.tab.loading) {
+            if (open.mgr.applyTextEdits(open.tab, edits, cn.sess.caps.encoding)) out.touched += 1 else out.skipped += 1;
+            return;
+        };
         if (self.tabForUri(cn, uri)) |tab| {
             if (tab.loading) {
                 const spec = tab.spec orelse {
@@ -4343,8 +4352,13 @@ const SyncFixture = struct {
 
 test "lsp workspace edit: versioned edits cannot cross a load or reopen a closed document" {
     var fx: SyncFixture = undefined;
+    const saved = registry.*;
+    defer registry.* = saved;
+    registry.* = .{ .alloc = std.testing.allocator };
+    defer registry.managers.deinit(std.testing.allocator);
     try fx.init();
     defer fx.deinit();
+    registry.register(&fx.mgr);
     var edit = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\{"documentChanges":[{"textDocument":{"uri":"file:///a.zig","version":1},"edits":[]}]}
     , .{});
@@ -4352,12 +4366,49 @@ test "lsp workspace edit: versioned edits cannot cross a load or reopen a closed
     const st = fx.tab.lsp.?;
     try std.testing.expect(fx.mgr.applyWorkspaceEdit(&fx.cn, edit.value).stale);
     fx.mgr.openDocument(&fx.tab, st);
-    try std.testing.expect(fx.mgr.documentChangesCurrent(&fx.cn, edit.value.object.get("documentChanges").?.array.items));
+    try std.testing.expect(Manager.documentChangesCurrent(&fx.cn, edit.value.object.get("documentChanges").?.array.items));
     fx.tab.loading = true;
     try std.testing.expect(fx.mgr.applyWorkspaceEdit(&fx.cn, edit.value).stale);
     fx.tab.loading = false;
     fx.view.tabs.clearRetainingCapacity();
     try std.testing.expect(fx.mgr.applyWorkspaceEdit(&fx.cn, edit.value).stale);
+}
+
+test "lsp workspace edit: version 0 names a file on disk, and one open in another face is edited there" {
+    const t = std.testing;
+    const saved = registry.*;
+    defer registry.* = saved;
+    registry.* = .{ .alloc = t.allocator };
+    defer registry.managers.deinit(t.allocator);
+    var fx: SyncFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    registry.register(&fx.mgr);
+    const source =
+        \\{"documentChanges":[{"textDocument":{"uri":"file:///a.zig","version":0},
+        \\"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"Z"}]}]}
+    ;
+    var edit = try std.json.parseFromSlice(std.json.Value, t.allocator, source, .{});
+    defer edit.deinit();
+    const changes = &edit.value.object.getPtr("documentChanges").?.array;
+    const version = changes.items[0].object.getPtr("textDocument").?.object.getPtr("version").?;
+
+    // gopls spells "not open, the disk is the truth" as 0 rather than null.
+    try t.expect(Manager.documentChangesCurrent(&fx.cn, changes.items));
+    // Once it is open here, 0 is simply a version we never sent.
+    fx.mgr.openDocument(&fx.tab, fx.tab.lsp.?);
+    try t.expect(!Manager.documentChangesCurrent(&fx.cn, changes.items));
+
+    // A rename started from a second face on the same server.
+    version.* = .{ .integer = 1 };
+    var view: EditorView = .{ .allocator = t.allocator, .pass = undefined, .widgets_dead = true };
+    var mgr: Manager = .{ .view = &view, .alloc = t.allocator };
+    registry.register(&mgr);
+    try t.expect(Manager.documentChangesCurrent(&fx.cn, changes.items));
+    try t.expect(registry.openTab(&fx.cn, "file:///a.zig").?.tab == &fx.tab);
+    try t.expect(registry.openTab(&fx.cn, "file:///b.zig") == null);
+    fx.tab.loading = true;
+    try t.expect(!Manager.documentChangesCurrent(&fx.cn, changes.items));
 }
 
 test "lsp sync: a failed didOpen retries from edits and explicit readiness" {
