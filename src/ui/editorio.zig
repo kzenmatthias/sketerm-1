@@ -687,6 +687,21 @@ fn reloadFailure(job: *const IoJob, revision: u64) ?[]const u8 {
     return null;
 }
 
+/// The buffer stays as it was. Inline, never a modal: this runs because the canvas got the focus, and closing a
+/// dialog gives it back, so one would return for as long as the file cannot be loaded.
+fn reloadFailed(view: *EditorView, tab: *ETab, detail: []const u8) void {
+    tab.keep_active = false;
+    if (reload.needsAttention(reload.compare(tab.disk, tab.seen))) {
+        // Not again for this state of the file; the Reload button still retries.
+        tab.dismissed = tab.seen;
+        tab.alert = .changed;
+        tab.alert_from_save = false;
+        updateBanner(view);
+    }
+    var buf: [256]u8 = undefined;
+    view.postStatus(std.fmt.bufPrint(&buf, "Reload of {s} failed: {s}", .{ tab.title(), detail }) catch "Reload failed.");
+}
+
 fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     tab.loading = false;
     // A cross-file edit (rename, code action, project replace) parks its
@@ -698,12 +713,7 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     var undelivered = true;
     const load_tab_id = tab.id; // the closing paths free `tab`
     defer if (undelivered) view.failDeferredEdits(load_tab_id, "the file could not be loaded");
-    if (reloadFailure(job, tab.doc.revision)) |detail| {
-        tab.keep_active = false;
-        view.updateStatus();
-        errorDialog(view, "Reload failed", detail);
-        return;
-    }
+    if (reloadFailure(job, tab.doc.revision)) |detail| return reloadFailed(view, tab, detail);
     if (job.binary) {
         errorDialog(view, "Cannot edit binary file", job.errText());
         view.closeTabForce(tab);
@@ -1401,8 +1411,11 @@ test "editorio: only a successful reload supersedes pending didSave, even with n
     var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
     var tab: ETab = undefined;
     tab.id = 1;
+    tab.spec = null;
     tab.journal = null;
     tab.saving_state = null;
+    tab.disk = .{};
+    tab.seen = .{};
     tab.doc = try Document.initFromBytes(a, "external");
     defer tab.doc.deinit();
     const st = @import("editorlsp.zig").TabState.create(a, &tab) orelse return error.OutOfMemory;
@@ -1443,6 +1456,46 @@ test "editorio: failed or stale reload keeps the live buffer instead of taking t
     job.not_found = false;
     try testing.expect(reloadFailure(&job, 3) != null);
     try testing.expect(reloadFailure(&job, 2) == null);
+}
+
+test "editorio: a reload that cannot land raises the banner once, not a dialog per focus" {
+    const a = testing.allocator;
+    var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    var tab: ETab = undefined;
+    tab.view = &view;
+    tab.id = 1;
+    tab.spec = @constCast("/var/log/big.log");
+    tab.saving_state = null;
+    tab.doc = try Document.initFromBytes(a, "text");
+    defer tab.doc.deinit();
+    const base: reload.DiskState = .{ .known = true, .present = true, .mtime_ns = 10, .size = 4, .ino = 7 };
+    var grown = base;
+    grown.mtime_ns = 20;
+    grown.size = MAX_FILE_BYTES + 1;
+    tab.disk = base;
+    tab.seen = grown;
+    tab.dismissed = null;
+    tab.alert = .none;
+    beginLoad(&view, &tab, true);
+    tab.keep_active = true;
+    try testing.expect(!tab.doc.frozen);
+    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = &.{}, .keep_position = true, .revision = tab.doc.revision };
+    job.setErr("SourceTooLarge");
+    onLoadDone(&view, &tab, &job);
+    try testing.expect(!tab.loading and !tab.keep_active);
+    try testing.expect(tab.alert == .changed);
+    try testing.expectEqual(DiskAction.ignore, decideDiskAction(tab.disk, grown, tab.dismissed, tab.isDirty()));
+    // Saving stays refused, and a further change is news again.
+    try testing.expectEqual(base.mtime_ns, tab.disk.mtime_ns);
+    grown.mtime_ns = 30;
+    try testing.expectEqual(DiskAction.reload, decideDiskAction(tab.disk, grown, tab.dismissed, tab.isDirty()));
+
+    // A Revert of a file nothing changed has no change to announce.
+    tab.seen = base;
+    tab.alert = .none;
+    tab.dismissed = null;
+    onLoadDone(&view, &tab, &job);
+    try testing.expect(tab.alert == .none and tab.dismissed == null);
 }
 
 test "editorio: only a missing file opens as a new one" {
