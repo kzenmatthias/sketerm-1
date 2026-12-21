@@ -24152,14 +24152,17 @@ wrote over the real one; only a missing file does now. Saving through a symlink 
 in a copy and left the target unchanged. A session whose host was unreachable at start
 vanished from `last.json`. `file_truncate` with a mistyped size emptied the file: every MCP
 call is now checked against its own schema first (`src/ipc/argcheck.zig`). An auto-accepted
-remote download could replace a file, and `file_sync` wrote through symlinks.
+remote download could replace a file, and `file_sync` wrote through symlinks. Undoing New
+File in the file browser deleted the file for good, whatever was in it by then; it goes to
+the trash.
 
 **Freezes and dropped sessions.** A stalled broker blocked every worker's shell; a wedged
 daemon held the MCP server's only loop; several inlined images made an EVENTS frame past the
 64 MiB limit that dropped every viewer; a resize drag queued full snapshots until the client
-was cut off. A page's upload control in a popup froze the page. An application that dies
-inside a synchronized update (`?2026h`) no longer leaves the pane frozen: it paints after
-150 ms.
+was cut off. A click on a page's file field ended the browser helper, every tab included, in
+any view whose client had not asked to watch choosers (popups, the untrusted helper): the
+helper now intercepts them always. An application that dies inside a synchronized update
+(`?2026h`) no longer leaves the pane frozen: it paints after 150 ms.
 
 **Limits that are new.** 150 ms for a held synchronized update; five image budgets for one
 kitty animation (1.6 GiB by default, kitty's own allowance, oldest frames go first); 8 GiB of
@@ -24178,9 +24181,10 @@ overlay with 64 evicted failed commands 1.7 ms -> 36 us and with a selected CJK 
 
 **Correctness.** Ill-formed UTF-8 decodes to U+FFFD, selections and a scrolled-back view
 follow their text, command zones survive a width change, a height shrink drops blank rows
-first. Screen readers hear an edit wherever it happens, and tab names are back under GTK 4.24.
-Fields arriving as untrusted numbers (file times, source maps, `wl_fixed`) saturate or are
-refused instead of overflowing.
+first. Screen readers hear an edit wherever it happens, and tab names are back under GTK 4.24,
+on duplicated tabs too. Keys typed after Set Pane Title… reach the pane again: closing that
+popover left the window without a focus. Fields arriving as untrusted numbers (file times,
+source maps, `wl_fixed`) saturate or are refused instead of overflowing.
 
 **Bloat.** The auto-loaded guidance of `src/{ipc,mux,web}` was 345 KB and is 53 KB; the detail
 moved word for word to `docs/internals/{ipc,mux,web}.md`. Unused code went, including three
