@@ -647,7 +647,7 @@ pub fn appendPanelEnvelope(out: *std.ArrayList(u8), allocator: std.mem.Allocator
 pub fn compactConsumed(list: *std.ArrayList(u8), consumed: usize) void {
     if (consumed == 0) return;
     const rem = list.items.len - consumed;
-    std.mem.copyForwards(u8, list.items[0..rem], list.items[consumed..]);
+    @memmove(list.items[0..rem], list.items[consumed..]);
     list.shrinkRetainingCapacity(rem);
 }
 

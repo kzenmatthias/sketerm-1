@@ -847,10 +847,10 @@ pub fn queueUnits(self: *Daemon, ch: *Channel, bytes: []const u8) void {
             // drain continuously and handle no mid-life replay.
             if (cl.kind == .mcp) {
                 if (cl.needs_native_resync) continue;
-                if (cl.wbuf.items.len > Daemon.MCP_NATIVE_BACKLOG) {
+                if (cl.normalQueued() > Daemon.MCP_NATIVE_BACKLOG) {
                     cl.needs_native_resync = true;
                     cl.queueFrame(.native_gap, "");
-                    log.debug("mcp client over native backlog ({d}B queued) — pausing app frames until it drains", .{cl.wbuf.items.len});
+                    log.debug("mcp client over native backlog ({d}B queued) — pausing app frames until it drains", .{cl.normalQueued()});
                     continue;
                 }
             }
@@ -858,10 +858,10 @@ pub fn queueUnits(self: *Daemon, ch: *Channel, bytes: []const u8) void {
             // One unit run can itself blow past the cap (the app
             // committed a burst the daemon read in one batch) —
             // re-check AFTER queueing or the gap never triggers.
-            if (cl.kind == .mcp and !cl.needs_native_resync and cl.wbuf.items.len > Daemon.MCP_NATIVE_BACKLOG) {
+            if (cl.kind == .mcp and !cl.needs_native_resync and cl.normalQueued() > Daemon.MCP_NATIVE_BACKLOG) {
                 cl.needs_native_resync = true;
                 cl.queueFrame(.native_gap, "");
-                log.debug("mcp client over native backlog ({d}B queued after burst) — pausing app frames until it drains", .{cl.wbuf.items.len});
+                log.debug("mcp client over native backlog ({d}B queued after burst) — pausing app frames until it drains", .{cl.normalQueued()});
             }
         }
     } else if (ch.pa != null) {

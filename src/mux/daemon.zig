@@ -788,6 +788,9 @@ pub const Client = struct {
     /// Ordinary mux traffic. Audio has its own priority lane so a large
     /// graphical commit cannot strand PCM behind the whole queued backlog.
     wbuf: std.ArrayList(u8) = .empty,
+    /// Sent prefix of `wbuf`, see `compactQueue`. Code that indexes the
+    /// queue calls `settleQueue` first; its length is `normalQueued`.
+    wbuf_head: usize = 0,
     audio_wbuf: std.ArrayList(u8) = .empty,
     /// Once a frame has been partially written its bytes cannot be
     /// interleaved with another lane. At the next frame boundary audio wins.
@@ -976,7 +979,18 @@ pub const Client = struct {
     }
 
     pub fn queuedBytes(self: *const Client) usize {
-        return self.wbuf.items.len +| self.audio_wbuf.items.len;
+        return self.normalQueued() +| self.audio_wbuf.items.len;
+    }
+
+    /// Bytes of ordinary frames still to be written.
+    pub fn normalQueued(self: *const Client) usize {
+        return self.wbuf.items.len - self.wbuf_head;
+    }
+
+    /// Make `wbuf.items` exactly the unsent bytes.
+    pub fn settleQueue(self: *Client) void {
+        dropFront(&self.wbuf, self.wbuf_head);
+        self.wbuf_head = 0;
     }
 
     /// Choose the next complete wire frame. A partially-written frame keeps
@@ -988,7 +1002,7 @@ pub const Client = struct {
     fn startWriteFrame(self: *Client, normal_sent: usize, audio_sent: usize) bool {
         if (self.write_lane != .none) return true;
         const audio = self.audio_wbuf.items[audio_sent..];
-        const normal = self.wbuf.items[normal_sent..];
+        const normal = self.wbuf.items[self.wbuf_head + normal_sent ..];
         self.write_lane = if (audio.len > 0) .audio else if (normal.len > 0) .normal else return false;
         const selected = if (self.write_lane == .audio) audio else normal;
         if (selected.len < 5) {
@@ -1027,14 +1041,15 @@ pub const Client = struct {
         var normal_sent: usize = 0;
         var audio_sent: usize = 0;
         defer {
-            self.compactWritten(&self.wbuf, normal_sent);
-            self.compactWritten(&self.audio_wbuf, audio_sent);
+            self.compactQueue(normal_sent);
+            dropFront(&self.audio_wbuf, audio_sent);
+            self.releaseEmptied(&self.audio_wbuf);
         }
         var calls: usize = 0;
         while (!self.dead and !self.write_closed and normal_sent + audio_sent < WRITE_BUDGET and calls < WRITE_CALL_BUDGET) : (calls += 1) {
             if (!self.startWriteFrame(normal_sent, audio_sent)) break;
             const audio = self.write_lane == .audio;
-            const out = if (audio) self.audio_wbuf.items[audio_sent..] else self.wbuf.items[normal_sent..];
+            const out = if (audio) self.audio_wbuf.items[audio_sent..] else self.wbuf.items[self.wbuf_head + normal_sent ..];
             const amount = @min(out.len, self.write_frame_left, WRITE_BUDGET - normal_sent - audio_sent);
             const n_raw = writer.write(out[0..amount]);
             if (n_raw < 0) {
@@ -1078,15 +1093,24 @@ pub const Client = struct {
         self.write_frame_left = 0;
         self.write_frame_started = false;
         self.wbuf.clearRetainingCapacity();
+        self.wbuf_head = 0;
         self.audio_wbuf.clearRetainingCapacity();
     }
 
-    fn compactWritten(self: *Client, out: *std.ArrayList(u8), sent: usize) void {
-        if (sent > 0) {
-            const remaining = out.items.len - sent;
-            std.mem.copyForwards(u8, out.items[0..remaining], out.items[sent..]);
-            out.shrinkRetainingCapacity(remaining);
-        }
+    /// Account for `sent` more bytes, sliding the rest forward only when that
+    /// is no more work than the sending was: a 14 MiB snapshot leaves in some
+    /// 70 socket-sized writes, and sliding it after each moved half a GiB.
+    fn compactQueue(self: *Client, sent: usize) void {
+        self.wbuf_head += sent;
+        if (self.normalQueued() <= @max(self.wbuf_head, wire.COMPACT_MIN)) self.settleQueue();
+        self.releaseEmptied(&self.wbuf);
+    }
+
+    fn dropFront(out: *std.ArrayList(u8), sent: usize) void {
+        if (sent > 0) wire.compactConsumed(out, sent);
+    }
+
+    fn releaseEmptied(self: *Client, out: *std.ArrayList(u8)) void {
         if (out.items.len == 0 and out.capacity > (4 << 20)) out.clearAndFree(self.allocator);
     }
 
@@ -1249,6 +1273,43 @@ test "client write budget leaves a resumable frame and bounds repeated interrupt
     cl.writePendingWith(&writer);
     try std.testing.expectEqualSlices(u8, expected, writer.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), cl.queuedBytes());
+}
+
+test "a large queue drained in socket-sized writes is slid a handful of times, not once per write" {
+    const a = std.testing.allocator;
+    var cl = Client{ .allocator = a, .fd = -1 };
+    defer cl.wbuf.deinit(a);
+    defer cl.audio_wbuf.deinit(a);
+    const payload = try a.alloc(u8, 8 << 20);
+    defer a.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 31);
+    cl.queueFrame(.snapshot, payload);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(a);
+    try expected.appendSlice(a, cl.wbuf.items);
+
+    var writer = TestClientWriter{ .stop_after = 0 };
+    defer writer.bytes.deinit(a);
+    var writes: usize = 0;
+    var slides: usize = 0;
+    while (cl.queuedBytes() > 0) : (writes += 1) {
+        const head = cl.wbuf_head;
+        writer.stop_after += 200_000;
+        cl.writePendingWith(&writer);
+        try std.testing.expect(!cl.dead);
+        try std.testing.expectEqual(expected.items.len, writer.bytes.items.len + cl.queuedBytes());
+        if (cl.wbuf_head < head) slides += 1;
+        if (writes == 3) {
+            // More arrives behind a prefix that is still there.
+            try std.testing.expect(cl.wbuf_head > 0);
+            const before = cl.wbuf.items.len;
+            cl.queueFrame(.events, "tail");
+            try expected.appendSlice(a, cl.wbuf.items[before..]);
+        }
+    }
+    try std.testing.expectEqualSlices(u8, expected.items, writer.bytes.items);
+    try std.testing.expect(writes > 40 and slides < 10);
+    try std.testing.expectEqual(@as(usize, 0), cl.wbuf_head);
 }
 
 test "client write drains a nonblocking socket without dropping queued frames" {
@@ -4735,6 +4796,7 @@ pub const Daemon = struct {
                 cl.write_lane = .none;
                 cl.write_frame_left = 0;
             }
+            cl.settleQueue();
             const active_prefix = if (cl.write_lane == .normal and cl.write_frame_started)
                 @min(cl.write_frame_left, cl.wbuf.items.len)
             else
@@ -4799,7 +4861,7 @@ pub const Daemon = struct {
     pub fn hasNativeViewer(self: *const Daemon, nv: *const Native) bool {
         const s = (nv.chan orelse return true).session orelse return true;
         for (self.clients.items) |cl| {
-            if (nativeViewer(cl, s) and !cl.needs_native_resync and cl.wbuf.items.len < nativeBacklogCap(cl)) return true;
+            if (nativeViewer(cl, s) and !cl.needs_native_resync and cl.normalQueued() < nativeBacklogCap(cl)) return true;
         }
         return false;
     }
@@ -5362,7 +5424,7 @@ pub const Daemon = struct {
         try wire.appendFrame(&frame, self.allocator, ftype, payload.items);
         if (cl.queuedBytes() +| frame.items.len > PANEL_RELAY_BACKLOG)
             return error.Backpressure;
-        const stream_start = cl.normal_bytes_written +| cl.wbuf.items.len;
+        const stream_start = cl.normal_bytes_written +| cl.normalQueued();
         try cl.wbuf.appendSlice(self.allocator, frame.items);
         return stream_start;
     }
@@ -5427,6 +5489,7 @@ pub const Daemon = struct {
         if (presenter.normal_bytes_written > route.presenter_stream_start) return false;
         const relative_u64 = route.presenter_stream_start - presenter.normal_bytes_written;
         const relative = std.math.cast(usize, relative_u64) orelse return false;
+        presenter.settleQueue();
         const end = std.math.add(usize, relative, route.presenter_stream_len) catch return false;
         if (end > presenter.wbuf.items.len) return false;
         const peeled = (wire.peelFrame(presenter.wbuf.items[relative..end]) catch return false) orelse return false;
@@ -5441,7 +5504,7 @@ pub const Daemon = struct {
             presenter.write_frame_started = false;
         }
         const tail = presenter.wbuf.items[end..];
-        std.mem.copyForwards(u8, presenter.wbuf.items[relative..][0..tail.len], tail);
+        @memmove(presenter.wbuf.items[relative..][0..tail.len], tail);
         presenter.wbuf.shrinkRetainingCapacity(presenter.wbuf.items.len - route.presenter_stream_len);
 
         // Absolute starts are coordinates in the shrinking normal stream.
