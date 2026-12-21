@@ -3502,7 +3502,13 @@ fn iceProbe(cl: *Client, view: u32, comptime what: []const u8) IceCount {
         "await new Promise(r=>{if(pc.iceGatheringState==='complete')return r();" ++
         "pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==='complete')r()};setTimeout(r,4000)});" ++
         "pc.close();return 'ice:'+c.length+':'+c.filter(x=>/ udp /i.test(x)).length+':';})()";
-    const json = cl.evalWaitView(view, js, true, 30_000);
+    // The title can arrive before the load ends, and until then an eval is refused.
+    const t0 = nowMs();
+    var json = cl.evalWaitView(view, js, true, 30_000);
+    while (std.mem.indexOf(u8, json, "while the page is navigating") != null and nowMs() - t0 < 20_000) {
+        cl.pump(100);
+        json = cl.evalWaitView(view, js, true, 30_000);
+    }
     const at = std.mem.indexOf(u8, json, "ice:") orelse {
         std.debug.print("smoke-web: " ++ what ++ " ICE probe said {s}\n", .{json});
         fail(what ++ ": the ICE probe never answered");
