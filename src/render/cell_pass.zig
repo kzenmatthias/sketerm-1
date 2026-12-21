@@ -341,10 +341,10 @@ pub const CellPass = struct {
     /// from a different scrollback / active line — full rebuild
     /// needed once on the change, not on every frame while scrolled.
     last_view_off: u32 = std.math.maxInt(u32),
-    /// Last `screen.scrollbackCount()` snapshot. When it grows AND
-    /// we're scrolled-back, the displayed scrollback indices shift —
-    /// content at row R now comes from a different cached Line.
-    last_sb_count: u32 = std.math.maxInt(u32),
+    /// Id of the line the viewport's top row last showed. History can
+    /// slide under an unchanged `last_view_off`: a full ring evicts its
+    /// oldest line for every new one, and its length stays the same.
+    last_top_id: u64 = 0,
     /// Last `screen.glyphs.generation` (Glyph Protocol glossary). A
     /// register/overwrite/clear changes what a visible PUA cell
     /// renders as WITHOUT touching the cell, so any bump forces a
@@ -546,21 +546,20 @@ pub const CellPass = struct {
         const ascent: f32 = @floatFromInt(atlas.ascent);
         const pad = self.pad;
 
-        const sb_count: u32 = screen.viewableScrollback();
         const view_off: u32 = screen.clampedViewOffset();
+        const top_id: u64 = if (screen.rows > 0) screen.visibleLine(0).id else 0;
 
         // Scroll-position change: every row sources from a different
         // line. Mark all dirty exactly once on the change instead of
-        // every frame while scrolled-back. Also invalidate when
-        // scrollback grew while we're scrolled-back (the displayed
-        // scrollback indices shift then too).
+        // every frame while scrolled-back. Also invalidate when history
+        // moved under a view that is scrolled back.
         const view_changed = view_off != self.last_view_off;
-        const sb_drifted = view_off > 0 and sb_count != self.last_sb_count;
-        if (view_changed or sb_drifted) {
+        const history_moved = view_off > 0 and top_id != self.last_top_id;
+        if (view_changed or history_moved) {
             for (self.row_needs_upload.items) |*r| r.* = true;
             self.last_view_off = view_off;
         }
-        self.last_sb_count = sb_count;
+        self.last_top_id = top_id;
 
         // Build dirty rows.
         var any_built = false;
@@ -990,4 +989,46 @@ pub fn rowNeedsBidiOrComplexShape(cells: []const Cell) bool {
 
 test "Instance is 120 bytes" {
     try std.testing.expectEqual(@as(usize, 120), @sizeOf(Instance));
+}
+
+test "a view resting on a full ring's oldest line redraws when that line is evicted" {
+    const a = std.testing.allocator;
+    var pool = try StylePool.init(a);
+    defer pool.deinit();
+    const screen = try Screen.init(a, &pool, 4, 2);
+    defer screen.deinit();
+    try screen.setScrollbackCapacity(2);
+    screen.row = 1;
+    for (0..2) |_| screen.lineFeed();
+    screen.view_offset = 2;
+
+    // Blank rows need metrics and page generations, no font.
+    var atlas: Atlas = undefined;
+    atlas.allocator = a;
+    atlas.cell_w = 8;
+    atlas.cell_h = 16;
+    atlas.ascent = 12;
+    atlas.pages = @splat(.{});
+    atlas.hb_font = null;
+    atlas.shape_retired = .empty;
+    atlas.shape_cache = .init(a);
+    defer atlas.shape_cache.deinit();
+    var cp = CellPass.init(a);
+    defer cp.deinit();
+    // Without a GL context no upload clears the row flags.
+    const Frame = struct {
+        fn draw(pass: *CellPass, s: *Screen, p: *StylePool, at: *Atlas) !void {
+            try pass.rebuildAndUpload(s, p, at);
+            for (pass.row_needs_upload.items) |*r| r.* = false;
+        }
+    };
+    try Frame.draw(&cp, screen, &pool, &atlas);
+    try Frame.draw(&cp, screen, &pool, &atlas);
+    try std.testing.expectEqualSlices(bool, &.{ false, false }, cp.rebuilt_rows.items);
+
+    screen.lineFeed();
+    try std.testing.expectEqual(@as(u32, 2), screen.view_offset);
+    try std.testing.expectEqual(@as(u32, 2), screen.scrollbackCount());
+    try Frame.draw(&cp, screen, &pool, &atlas);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, cp.rebuilt_rows.items);
 }
