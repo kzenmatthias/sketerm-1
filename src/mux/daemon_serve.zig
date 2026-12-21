@@ -316,6 +316,9 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
                 cl.queueErrFor(wire.TERMINAL_SIZE_PROTOCOL_ERROR, "resize");
                 return;
             };
+            // A reattaching client replays its size. It may wait for the
+            // answer; for everyone else nothing changed.
+            if (rows == s.screen.rows and cols == s.screen.cols) return self.offerSnapshot(cl, s);
             s.screen.resize(cols, rows) catch return;
             pty.setSize(rows, cols);
             if (s.cast_recorder) |*rec| rec.resize(nowMs(), cols, rows);
@@ -784,6 +787,34 @@ test "a resize drag queues no more than a backlog and ends on the final size" {
         try t.expectEqual(@as(u16, 240), std.mem.readInt(u16, body[4..6], .little));
         cl.wbuf.clearRetainingCapacity();
     }
+}
+
+test "a resize to the current size answers only the client that sent it" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try a.create(Daemon);
+    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
+    defer d.deinit();
+    const s = try d.spawnSession(.{ .name = "same", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
+    try d.sessions.append(a, s);
+    const viewer = try testClient(d, 1);
+    const sender = try testClient(d, 2);
+    for ([_]*Client{ viewer, sender }) |cl| {
+        d.attachClientToSession(cl, s, .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 0, .identity_first = false }, "test");
+        cl.wbuf.clearRetainingCapacity();
+    }
+    viewer.wbuf.clearRetainingCapacity();
+
+    var rz: [4]u8 = undefined;
+    std.mem.writeInt(u16, rz[0..2], 24, .little);
+    std.mem.writeInt(u16, rz[2..4], 80, .little);
+    handleFrame(d, sender, .{ .ftype = .resize, .payload = &rz });
+    const answer = (try wire.peelFrame(sender.wbuf.items)) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(wire.FrameType.snapshot, answer.frame.ftype);
+    try t.expectEqual(@as(usize, 0), viewer.queuedBytes());
+    std.mem.writeInt(u16, rz[2..4], 81, .little);
+    handleFrame(d, sender, .{ .ftype = .resize, .payload = &rz });
+    try t.expect(viewer.queuedBytes() > 0);
 }
 
 test "a view-only client cannot type into, paste into or resize a terminal session" {
