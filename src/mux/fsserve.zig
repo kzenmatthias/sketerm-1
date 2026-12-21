@@ -96,7 +96,7 @@ pub fn kindOf(mode: c.mode_t) []const u8 {
 /// Public because every stat-driven job event carries one.
 pub fn mtimeMs(st: *const c.struct_stat) i64 {
     const ts = if (@hasField(c.struct_stat, "st_mtim")) st.st_mtim else st.st_mtimespec;
-    return @as(i64, @intCast(ts.tv_sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.tv_nsec)), 1_000_000);
+    return msSaturating(@intCast(ts.tv_sec), @intCast(ts.tv_nsec));
 }
 
 /// Modification time in nanoseconds. The identity an atomic save
@@ -106,14 +106,18 @@ pub fn mtimeNs(st: *const c.struct_stat) i64 {
     return timespecNs(if (@hasField(c.struct_stat, "st_mtim")) st.st_mtim else st.st_mtimespec);
 }
 
+pub fn ctimeNs(st: *const c.struct_stat) i64 {
+    return timespecNs(if (@hasField(c.struct_stat, "st_ctim")) st.st_ctim else st.st_ctimespec);
+}
+
 fn atimeMs(st: *const c.struct_stat) i64 {
     const ts = if (@hasField(c.struct_stat, "st_atim")) st.st_atim else st.st_atimespec;
-    return @as(i64, @intCast(ts.tv_sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.tv_nsec)), 1_000_000);
+    return msSaturating(@intCast(ts.tv_sec), @intCast(ts.tv_nsec));
 }
 
 fn ctimeMs(st: *const c.struct_stat) i64 {
     const ts = if (@hasField(c.struct_stat, "st_ctim")) st.st_ctim else st.st_ctimespec;
-    return @as(i64, @intCast(ts.tv_sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.tv_nsec)), 1_000_000);
+    return msSaturating(@intCast(ts.tv_sec), @intCast(ts.tv_nsec));
 }
 
 /// uid/gid -> name, memoized: NSS lookups can be arbitrarily slow
@@ -191,7 +195,7 @@ fn btimeMsOf(st: *const c.struct_stat, full: [*:0]const u8) i64 {
 }
 
 /// Milliseconds of a timestamp, saturating: a filesystem can hand back a
-/// birth time far outside any real date, and a listing must survive it.
+/// time far outside any real date, and a listing must survive it.
 fn msSaturating(sec: i64, nsec: i64) i64 {
     return sec *| 1000 +| @divTrunc(nsec, 1_000_000);
 }
@@ -200,6 +204,22 @@ test "a birth time outside any real date saturates instead of overflowing" {
     try std.testing.expectEqual(@as(i64, 1_500), msSaturating(1, 500_000_000));
     try std.testing.expectEqual(std.math.maxInt(i64), msSaturating(std.math.maxInt(i64) - 1, 999_999_999));
     try std.testing.expectEqual(std.math.minInt(i64), msSaturating(std.math.minInt(i64) + 1, 0));
+}
+
+test "file times outside any real date saturate instead of overflowing" {
+    var st = std.mem.zeroes(c.struct_stat);
+    const far: c.struct_timespec = .{ .tv_sec = std.math.maxInt(i64) - 1, .tv_nsec = 999_999_999 };
+    if (@hasField(c.struct_stat, "st_mtim")) {
+        st.st_mtim = far;
+        st.st_atim = far;
+        st.st_ctim = far;
+    } else {
+        st.st_mtimespec = far;
+        st.st_atimespec = far;
+        st.st_ctimespec = far;
+    }
+    for ([_]i64{ mtimeMs(&st), atimeMs(&st), ctimeMs(&st), mtimeNs(&st), ctimeNs(&st) }) |v|
+        try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), v);
 }
 
 fn timespecNs(ts: c.struct_timespec) i64 {
@@ -262,10 +282,10 @@ pub fn statEntryAttrs(arena: std.mem.Allocator, dir: []const u8, name: []const u
         .size = if (st.st_size > 0) @intCast(st.st_size) else 0,
         .mode = @intCast(st.st_mode & 0o7777),
         .mtime_ms = mtimeMs(&st),
-        .mtime_ns = timespecNs(if (@hasField(c.struct_stat, "st_mtim")) st.st_mtim else st.st_mtimespec),
+        .mtime_ns = mtimeNs(&st),
         .atime_ms = atimeMs(&st),
         .ctime_ms = ctimeMs(&st),
-        .ctime_ns = timespecNs(if (@hasField(c.struct_stat, "st_ctim")) st.st_ctim else st.st_ctimespec),
+        .ctime_ns = ctimeNs(&st),
         .uid = @intCast(st.st_uid),
         .gid = @intCast(st.st_gid),
         .owner = arena.dupe(u8, ownerName(@intCast(st.st_uid))) catch "",

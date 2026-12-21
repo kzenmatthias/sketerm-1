@@ -403,9 +403,7 @@ pub fn stampEntry(hash: *Sha256, path: []const u8, kind: []const u8, size: u64, 
 fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, total: *u64, files: *u64, hash: *Sha256) bool {
     var dir_st: c.struct_stat = undefined;
     if (!statOf(dir_path, &dir_st, false)) return false;
-    const dir_mtime = if (@hasField(c.struct_stat, "st_mtim")) dir_st.st_mtim else dir_st.st_mtimespec;
-    const dir_ctime = if (@hasField(c.struct_stat, "st_ctim")) dir_st.st_ctim else dir_st.st_ctimespec;
-    stampEntry(hash, dir_path, "dir", 0, @intCast(dir_st.st_mode & 0o7777), @as(i64, @intCast(dir_mtime.tv_sec)) * std.time.ns_per_s + @as(i64, @intCast(dir_mtime.tv_nsec)), @as(i64, @intCast(dir_ctime.tv_sec)) * std.time.ns_per_s + @as(i64, @intCast(dir_ctime.tv_nsec)), @intCast(dir_st.st_dev), @intCast(dir_st.st_ino), "");
+    stampEntry(hash, dir_path, "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), fsserve.ctimeNs(&dir_st), @intCast(dir_st.st_dev), @intCast(dir_st.st_ino), "");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const l = fsserve.listDir(arena_state.allocator(), dir_path, fsserve.MAX_ENTRIES) catch return false;
