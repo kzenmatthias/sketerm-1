@@ -194,7 +194,7 @@ pub fn onUploadStaged(self: *WebFace, ev: proto.EvUploadStaged) void {
     for (job.files, 0..) |*f, i| {
         f.dst = std.fmt.allocPrint(a, "{s}/{d}/{s}", .{ ev.dir, i, std.fs.path.basename(f.src_path) }) catch
             return failJob(self, "Out of memory; the file was not uploaded.");
-        f.token = svc.submitDelivery(a, f.src_host, f.src_path, self.cl.hostSlice(), f.dst, false, null) orelse
+        f.token = svc.submitDelivery(a, f.src_host, f.src_path, self.cl.hostSlice(), f.dst, false, false, null) orelse
             return failJob(self, "The upload could not be started.");
     }
     job.staged = true;

@@ -4267,6 +4267,61 @@ test "a canceled download leaves no file, whichever side won the race" {
     }
 }
 
+test "an auto-accepted delivery takes the next free name instead of a file the user has" {
+    const t = std.testing;
+    const dir = @import("../util/pathz.zig").TempDir.make("dl-redeliver") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var cl: Client = .{};
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
+    defer face.downloads.deinit(t.allocator);
+    defer for (face.downloads.items) |d| d.free(t.allocator);
+    const Fake = struct {
+        submitted: usize = 0,
+        dismissed: usize = 0,
+
+        pub fn submitDelivery(self: *@This(), a: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, dst: []const u8, _: bool, no_replace: bool, _: ?*anyopaque) ?[]u8 {
+            if (!no_replace) return null;
+            self.submitted += 1;
+            return a.dupe(u8, dst) catch null;
+        }
+
+        pub fn dismissMediated(self: *@This(), _: []const u8) bool {
+            self.dismissed += 1;
+            return true;
+        }
+    };
+    var svc: Fake = .{};
+    var buf: [512]u8 = undefined;
+    const dest = try std.fmt.bufPrint(&buf, "{s}/a.bin", .{dir.path()});
+    face.recordFailedRequest(1, dest, "about:blank", "");
+    const d = face.downloads.items[0];
+    d.remote_path = try t.allocator.dupe(u8, dest);
+    d.upload_token = try t.allocator.dupe(u8, "first");
+    const take = struct {
+        fn f(path: []const u8) !void {
+            var z: [512]u8 = undefined;
+            const file = c.fopen((try std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0)).ptr, "wb") orelse return error.CreateFailed;
+            _ = c.fclose(file);
+        }
+    }.f;
+    // A pick the user confirmed keeps its name.
+    try take(d.remote_path);
+    try t.expect(!wf_dl.redeliver(&face, &svc, d));
+    d.auto = true;
+    try t.expect(wf_dl.redeliver(&face, &svc, d));
+    try t.expect(std.mem.endsWith(u8, d.remote_path, "/a (1).bin"));
+    try t.expectEqualStrings(d.remote_path, d.upload_token.?);
+    try t.expectEqual(@as(usize, 1), svc.dismissed);
+    // The name is free: the delivery failed for another reason.
+    try t.expect(!wf_dl.redeliver(&face, &svc, d));
+    // Something that takes every name it is given cannot make this go on forever.
+    for (0..200) |_| {
+        try take(d.remote_path);
+        if (!wf_dl.redeliver(&face, &svc, d)) break;
+    } else return error.Unbounded;
+    try t.expect(svc.submitted > 1 and svc.submitted == svc.dismissed);
+}
+
 /// A connected client whose frames go nowhere; `closeTestLink` ends it.
 fn openTestLink(cl: *Client, gpa: std.mem.Allocator) !c_int {
     var pair: [2]c_int = undefined;

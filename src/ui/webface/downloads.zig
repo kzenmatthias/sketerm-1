@@ -50,6 +50,8 @@ pub const Download = struct {
     remote_path: []u8,
     /// Transfer-service ledger token of the handoff upload.
     upload_token: ?[]u8 = null,
+    /// Times `redeliver` picked another name.
+    renames: u8 = 0,
     received: u64 = 0,
     total: u64 = 0,
     state: enum { downloading, uploading, done, failed } = .downloading,
@@ -510,7 +512,7 @@ pub fn autoAcceptDownload(self: *WebFace, id: u32, name: []const u8, url: []cons
         declineDownload(self.view, id);
         return;
     };
-    startTracked(self, id, 0, leaf, path, "", "", url, !self.cl.isRemote());
+    startTracked(self, id, 0, leaf, path, "", "", url, true);
 }
 
 pub fn onDlPathPicked(user: ?*anyopaque, result: ?fpicker.Result) void {
@@ -825,10 +827,10 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
         if (d.staged and d.stage.path != null) d.stage.settle(self.allocator, d.received, null) catch |err|
             return self.failDownload(d, download_policy.failureReason(if (err == error.Incomplete) 13 else 1));
         d.downloaded = true;
-        if (d.auto) {
-            publishAuto(self, d);
-        } else if (d.staged) {
+        if (d.staged) {
             self.beginHandoff(d);
+        } else if (d.auto) {
+            publishAuto(self, d);
         } else {
             d.state = .done;
             self.updateDlRow(d);
@@ -854,7 +856,7 @@ pub fn beginHandoff(self: *WebFace, d: *Download) void {
     if (d.upload_token) |token| {
         svc.retryMediated(token);
     } else {
-        d.upload_token = svc.submitDelivery(self.allocator, d.source_host, d.stage.path orelse d.path, d.remote_host, d.remote_path, true, null);
+        d.upload_token = svc.submitDelivery(self.allocator, d.source_host, d.stage.path orelse d.path, d.remote_host, d.remote_path, true, d.auto, null);
     }
     if (d.upload_token == null) {
         self.failDownload(d, "The download is complete, but delivery could not be recorded. Retry will send the saved copy.");
@@ -867,6 +869,31 @@ pub fn beginHandoff(self: *WebFace, d: *Download) void {
     d.received = 0;
     self.updateDlRow(d);
     self.ensureDlTimer();
+}
+
+/// New names an auto-accepted delivery may ask for before it is reported failed.
+const REDELIVER_MAX = 20;
+
+/// The name an auto-accepted download got at offer time is not a reservation, and its delivery replaces
+/// nothing: when something took the name meanwhile, deliver under the next free one.
+/// @return whether the delivery goes on
+pub fn redeliver(self: *WebFace, svc: anytype, d: *Download) bool {
+    if (!d.auto or d.renames >= REDELIVER_MAX) return false;
+    const old = d.upload_token orelse return false;
+    var buf: [4608]u8 = undefined;
+    const next = download_policy.nextFree(&buf, d.remote_path, d.name) orelse return false;
+    const owned = self.allocator.dupe(u8, next) catch return false;
+    const token = svc.submitDelivery(self.allocator, d.source_host, d.path, "", owned, true, true, null) orelse {
+        self.allocator.free(owned);
+        return false;
+    };
+    _ = svc.dismissMediated(old);
+    self.allocator.free(old);
+    self.allocator.free(d.remote_path);
+    d.upload_token = token;
+    d.remote_path = owned;
+    d.renames += 1;
+    return true;
 }
 
 pub fn ensureDlTimer(self: *WebFace) void {
@@ -912,7 +939,9 @@ pub fn onDlTick(user: ?*anyopaque) callconv(.c) c.gboolean {
         };
         switch (progress.state) {
             .done => self.finishHandoff(d, true),
-            .failed => self.failDownload(d, if (progress.message.len != 0) progress.message else "Delivery failed. Retry sends the completed download again."),
+            .failed => if (redeliver(self, service, d)) {
+                uploading = true;
+            } else self.failDownload(d, if (progress.message.len != 0) progress.message else "Delivery failed. Retry sends the completed download again."),
             .canceled => {
                 d.stage.discard(self.allocator);
                 self.removeDownload(d);
@@ -997,7 +1026,7 @@ pub fn onDlRetryClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const d = self.rowDownload(ctx.dl) orelse return;
     if (d.state != .failed) return;
     if (d.downloaded) {
-        if (d.auto) return publishAuto(self, d);
+        if (d.auto and !d.staged) return publishAuto(self, d);
         self.beginHandoff(d);
         return;
     }

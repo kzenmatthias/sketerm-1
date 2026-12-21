@@ -1541,10 +1541,12 @@ pub const Service = struct {
     }
 
     /// One-way delivery without an editor watch, from either host (the
-    /// web download manager's redirect-to-server handoff).
+    /// web download manager's redirect-to-server handoff). With
+    /// `no_replace` an existing destination fails the delivery and keeps
+    /// the source.
     /// @return the ledger token (caller owns) for `intentProgress`, or
     /// null when the record could not be created.
-    pub fn submitDelivery(self: *Service, allocator: std.mem.Allocator, src_host: []const u8, src_path: []const u8, dst_host: []const u8, dst_path: []const u8, consume_source: bool, origin: ?*anyopaque) ?[]u8 {
+    pub fn submitDelivery(self: *Service, allocator: std.mem.Allocator, src_host: []const u8, src_path: []const u8, dst_host: []const u8, dst_path: []const u8, consume_source: bool, no_replace: bool, origin: ?*anyopaque) ?[]u8 {
         if (self.durability_error) {
             self.notify("transfer not started because recovery state is unavailable", .{});
             return null;
@@ -1556,6 +1558,7 @@ pub const Service = struct {
             return null;
         };
         it.delete_src_after = consume_source;
+        it.no_replace = no_replace;
         it.origin = origin;
         self.intents.append(self.allocator, it) catch {
             allocator.free(token);
@@ -3679,6 +3682,30 @@ test "unresolved cancellation retains both recovery ledgers" {
     try t.expect(!record.value.intent.retired);
     try t.expectEqual(store.State.waiting_retry, record.value.intent.state);
     try t.expectEqual(@as(u64, 91), record.value.intent.job);
+}
+
+test "a delivery that must not replace says so in its durable record" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var state_buf: [4096:0]u8 = undefined;
+    const state = try std.fmt.bufPrintSentinel(&state_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    var saved_state: EnvSave = .{};
+    try saved_state.override("XDG_STATE_HOME", state.ptr);
+    defer saved_state.restore();
+    var service = Service{ .allocator = t.allocator, .shutting_down = true };
+    defer {
+        while (service.intents.items.len != 0) service.removeIntent(service.intents.items[0]);
+        service.intents.deinit(t.allocator);
+    }
+    for ([_]bool{ true, false }) |no_replace| {
+        const token = service.submitDelivery(t.allocator, "box", "/tmp/a", "", "/downloads/a", true, no_replace, null) orelse return error.NotSubmitted;
+        defer t.allocator.free(token);
+        const record = (try store.readToken(t.allocator, .intent, token)) orelse return error.MissingRecord;
+        defer record.deinit();
+        try t.expectEqual(no_replace, record.value.intent.no_replace);
+        try t.expect(record.value.intent.delete_src_after);
+    }
 }
 
 test "repeated cancellation keeps an unresolved mediated recovery" {

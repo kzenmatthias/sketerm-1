@@ -66,6 +66,16 @@ pub fn uniquePath(buf: []u8, dir: []const u8, name: []const u8, tries: u32) ?[]c
     return null;
 }
 
+/// The next free name for an auto-accepted delivery of `name` when `wanted` has been taken; null when it has not.
+pub fn nextFree(buf: []u8, wanted: []const u8, name: []const u8) ?[]const u8 {
+    const dir = std.fs.path.dirname(wanted) orelse return null;
+    var z: [4096]u8 = undefined;
+    const wanted_z = pathz.pathZ(&z, wanted) catch return null;
+    var st: c.struct_stat = undefined;
+    if (c.lstat(wanted_z, &st) != 0) return null;
+    return uniquePath(buf, dir, name, 100);
+}
+
 fn sameInode(fd: c_int, path: [*:0]const u8, named: *c.struct_stat) bool {
     var held: c.struct_stat = undefined;
     return fd >= 0 and c.fstat(fd, &held) == 0 and c.lstat(path, named) == 0 and

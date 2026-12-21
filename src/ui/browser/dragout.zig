@@ -610,7 +610,7 @@ fn start(f: *Fetch) void {
     if (c.mkdir(dir.ptr, 0o700) != 0) return failFetch(f, "cannot create a staging directory");
     f.staged = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, dragout.stagedName(f.path, f.host) }, 0) catch
         return failFetch(f, "out of memory");
-    f.token = service.submitDelivery(a, f.host, f.path, "", f.staged.?, false, f.origin) orelse
+    f.token = service.submitDelivery(a, f.host, f.path, "", f.staged.?, false, false, f.origin) orelse
         return failFetch(f, "the transfer could not be recorded");
     f.phase = .running;
     fetches_started += 1;
