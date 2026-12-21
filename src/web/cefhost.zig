@@ -1355,8 +1355,8 @@ pub const Host = struct {
         done: bool = false,
         failed: bool = false,
         interrupt_reason: i32 = 0,
-        staging: [STAGING_PATH_MAX:0]u8 = @splat(0),
-        staging_len: usize = 0,
+        /// Where a download the CLIENT fetches lands (`DownloadDecide.stage`).
+        stage: @import("download.zig").Stage = .{},
         /// Counters moved since the last flush (the intercept_status
         /// coalescing pattern: one frame per poll iteration at most).
         dirty: bool = false,
@@ -1371,11 +1371,9 @@ pub const Host = struct {
             return self.done or self.failed;
         }
 
-        pub fn dropTrash(self: *Dl) void {
-            if (self.staging_len != 0 and (!self.done or self.cancel_requested)) {
-                _ = c.unlink(&self.staging);
-                self.staging_len = 0;
-            }
+        pub fn dropTrash(self: *Dl, gpa: std.mem.Allocator) void {
+            // A completed stage the client was told about is the client's.
+            if (self.done and !self.cancel_requested) self.stage.release(gpa) else self.stage.discard(gpa);
             if (self.trash_len == 0) return;
             self.trash[self.trash_len] = 0;
             _ = c.unlink(@ptrCast(&self.trash));
@@ -1443,7 +1441,7 @@ pub const Host = struct {
         for (self.downloads.items) |*d| {
             d.releaseCbs();
             d.cancel_requested = true;
-            d.dropTrash();
+            d.dropTrash(self.gpa);
         }
         self.downloads.deinit(self.gpa);
         self.dl_pending.deinit(self.gpa);
@@ -6460,7 +6458,7 @@ pub const STAGING_PATH_MAX = 128;
 
 /// Where staged output goes: `/tmp`, or for an untrusted helper the private `$TMPDIR` its cleanup supervisor
 /// pins inside the root it deletes, so that helper writes nothing outside that root.
-fn stagingDir() ?[]const u8 {
+pub fn stagingDir() ?[]const u8 {
     if (!untrusted.enabled) return "/tmp";
     const dir = std.mem.span(c.getenv("TMPDIR") orelse return null);
     return if (dir.len > 1 and dir[0] == '/') dir else null;

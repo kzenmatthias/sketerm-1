@@ -66,12 +66,6 @@ pub fn uniquePath(buf: []u8, dir: []const u8, name: []const u8, tries: u32) ?[]c
     return null;
 }
 
-/// A pre-created staging file alone is not evidence that the engine wrote the payload.
-pub fn stageComplete(path: [*:0]const u8, received: u64) bool {
-    var st: c.struct_stat = undefined;
-    return c.lstat(path, &st) == 0 and st.st_mode & c.S_IFMT == c.S_IFREG and st.st_size == received;
-}
-
 fn sameInode(fd: c_int, path: [*:0]const u8, named: *c.struct_stat) bool {
     var held: c.struct_stat = undefined;
     return fd >= 0 and c.fstat(fd, &held) == 0 and c.lstat(path, named) == 0 and

@@ -9,6 +9,7 @@ const c = @import("cbindings");
 const cef = @import("cef");
 const nowMs = @import("../../util/clock.zig").nowMs;
 const proto = @import("../protocol.zig");
+const download = @import("../download.zig");
 const host_mod = @import("../cefhost.zig");
 const Dl = Host.Dl;
 const Host = host_mod.Host;
@@ -50,13 +51,11 @@ pub fn downloadDecide(self: *Host, req: proto.DownloadDecide) void {
     if (d.decided or d.cancel_requested or d.terminal() or d.before_cb == null) return;
     var target = req.path;
     if (req.stage != 0) {
-        const staged = stagingFile(&d.staging, "webdl") orelse {
+        target = beginStage(self.gpa, d) catch {
             d.interrupt_reason = 1;
             self.cancelDl(d);
             return;
         };
-        d.staging_len = staged.len;
-        target = staged;
     }
     d.decided = true;
     d.dirty = true;
@@ -68,6 +67,13 @@ pub fn downloadDecide(self: *Host, req: proto.DownloadDecide) void {
         if (cb.cont) |f| f(cb, &path, 0);
         release(&cb.base);
     }
+}
+
+fn beginStage(gpa: std.mem.Allocator, d: *Dl) ![:0]const u8 {
+    var buf: [host_mod.STAGING_PATH_MAX]u8 = undefined;
+    const dir = host_mod.stagingDir() orelse return error.NoStaging;
+    try d.stage.begin(gpa, try std.fmt.bufPrint(&buf, "{s}/sketerm-webdl", .{dir}));
+    return d.stage.path.?;
 }
 
 /// `download_cancel`, and the decide-with-empty-path shape of the
@@ -238,10 +244,13 @@ pub fn flushDownloadProgress(self: *Host) void {
                 d.done = false;
                 d.failed = true;
                 if (d.interrupt_reason == 0) d.interrupt_reason = 40;
-            } else if (d.done and d.staging_len != 0 and !@import("../download.zig").stageComplete(&d.staging, d.received)) {
-                d.done = false;
-                d.failed = true;
-                d.interrupt_reason = 13;
+            } else if (d.done and d.stage.path != null) {
+                // Out of its directory, so the client's delivery consumes all there is; private, as /tmp is not.
+                d.stage.settle(self.gpa, d.received, 0o600) catch {
+                    d.done = false;
+                    d.failed = true;
+                    d.interrupt_reason = 13;
+                };
             }
             // Progress is only worth a frame once the client has a
             // row for it — but a TERMINAL state must reach an
@@ -255,14 +264,14 @@ pub fn flushDownloadProgress(self: *Host) void {
                 .done = if (d.done) 1 else 0,
                 .failed = if (d.failed) 1 else 0,
                 .req = d.req,
-                .path = if (d.failed) "" else d.staging[0..d.staging_len],
+                .path = if (d.done) d.stage.path orelse "" else "",
                 .interrupt_reason = d.interrupt_reason,
             });
         }
         if (d.terminal()) {
             var gone = self.downloads.swapRemove(i);
             gone.releaseCbs();
-            gone.dropTrash();
+            gone.dropTrash(self.gpa);
             continue;
         }
         i += 1;
@@ -305,7 +314,7 @@ pub fn dropDownloadsOf(self: *Host, view: u32) void {
         d.cancel_requested = true;
         var gone = self.downloads.swapRemove(i);
         gone.releaseCbs();
-        gone.dropTrash();
+        gone.dropTrash(self.gpa);
         if (gone.offered) self.post(proto.EvDownloadProgress{
             .view = view,
             .id = gone.id,
@@ -503,7 +512,7 @@ test "canceled offer cannot be resurrected by a late decision or engine completi
     d.offered = true;
     host.cancelDl(d);
     host.downloadDecide(.{ .view = 7, .id = 42, .path = "ignored", .stage = 1 });
-    try t.expect(!d.decided and d.staging_len == 0);
+    try t.expect(!d.decided and d.stage.path == null);
     d.done = true;
     d.dirty = true;
     try t.expect(hasActiveDownloads(&host, 7));
@@ -521,13 +530,15 @@ test "closing a view retires its unflushed staged completion" {
     var host = Host.init(t.allocator, &out);
     defer host.deinit();
     const d = dlSlot(&host, 7, 42).?;
-    const path = stagingFile(&d.staging, "webdl-test") orelse return error.SkipZigTest;
-    d.staging_len = path.len;
-    const saved = try t.allocator.dupeSentinel(u8, path, 0);
+    const target = beginStage(t.allocator, d) catch return error.SkipZigTest;
+    var engine: download.TestEngine = .{};
+    try engine.start(target);
+    try engine.finish(target);
+    const saved = try t.allocator.dupeSentinel(u8, std.fs.path.dirname(target).?, 0);
     defer t.allocator.free(saved);
-    defer _ = c.unlink(saved.ptr);
     d.offered = true;
     d.decided = true;
+    d.received = 4;
     d.done = true;
     d.dirty = true;
     host.dropDownloadsOf(7);
@@ -535,26 +546,38 @@ test "closing a view retires its unflushed staged completion" {
     try t.expect(!out.empty());
 }
 
-test "an empty staging placeholder cannot satisfy a nonempty download" {
+test "a staged download is delivered alone, and one cut short leaves nothing" {
     const t = std.testing;
-    var out = proto.Outbox.init(t.allocator);
-    defer out.deinit();
-    var host = Host.init(t.allocator, &out);
-    defer host.deinit();
-    const d = dlSlot(&host, 7, 42).?;
-    const path = stagingFile(&d.staging, "webdl-test") orelse return error.SkipZigTest;
-    d.staging_len = path.len;
-    const saved = try t.allocator.dupeSentinel(u8, path, 0);
-    defer t.allocator.free(saved);
-    defer _ = c.unlink(saved.ptr);
-    d.offered = true;
-    d.decided = true;
-    d.received = 64;
-    d.done = true;
-    d.dirty = true;
-    host.flushDownloadProgress();
-    try t.expect(c.access(saved.ptr, c.F_OK) != 0);
-    var reader = proto.Reader.init(out.front().?.bytes);
-    const ev = try proto.decode(proto.EvDownloadProgress, (try reader.next()).?.payload);
-    try t.expect(ev.done == 0 and ev.failed == 1 and ev.interrupt_reason == 13 and ev.path.len == 0);
+    for ([_]enum { delivered, short, interrupted }{ .delivered, .short, .interrupted }) |how| {
+        var out = proto.Outbox.init(t.allocator);
+        defer out.deinit();
+        var host = Host.init(t.allocator, &out);
+        defer host.deinit();
+        const d = dlSlot(&host, 7, 42).?;
+        const target = beginStage(t.allocator, d) catch return error.SkipZigTest;
+        const dir = try t.allocator.dupeSentinel(u8, std.fs.path.dirname(target).?, 0);
+        defer t.allocator.free(dir);
+        // The engine's own names: only this directory tells they are ours.
+        var engine: download.TestEngine = .{};
+        try engine.start(target);
+        if (how != .interrupted) try engine.finish(target);
+        d.offered = true;
+        d.decided = true;
+        d.received = if (how == .short) 64 else 4;
+        if (how == .interrupted) d.failed = true else d.done = true;
+        d.dirty = true;
+        host.flushDownloadProgress();
+        try t.expect(c.access(dir.ptr, c.F_OK) != 0);
+        var reader = proto.Reader.init(out.front().?.bytes);
+        const ev = try proto.decode(proto.EvDownloadProgress, (try reader.next()).?.payload);
+        if (how == .delivered) {
+            try t.expect(ev.done == 1 and ev.failed == 0);
+            const path = try t.allocator.dupeSentinel(u8, ev.path, 0);
+            defer t.allocator.free(path);
+            var st: c.struct_stat = undefined;
+            try t.expectEqual(@as(c_int, 0), c.stat(path.ptr, &st));
+            try t.expect(st.st_size == 4 and st.st_mode & 0o777 == 0o600);
+            _ = c.unlink(path.ptr);
+        } else try t.expect(ev.done == 0 and ev.failed == 1 and ev.path.len == 0);
+    }
 }

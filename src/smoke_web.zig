@@ -7889,6 +7889,42 @@ fn fcDecide(cl: *Client, dialog: u32, action: proto.FedcmAct, account: u32) void
     cl.send(proto.FedcmDecision{ .view = view_id, .dialog = dialog, .action = @intFromEnum(action), .account = account });
 }
 
+/// Serves the start of a download it could resume, then resets the connection once told to: the
+/// interruption Chromium keeps its partial file for (`ResumeMode::USER_CONTINUE`).
+const CutServer = struct {
+    lis: tcpserver.Listener = .{ .backlog = 4, .poll_ms = 100 },
+    cut: std.atomic.Value(bool) = .init(false),
+
+    const head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"cut\"\r\n" ++
+        "Accept-Ranges: bytes\r\nContent-Length: 4000000\r\n\r\n";
+
+    fn onConn(ctx: ?*anyopaque, afd: c_int) bool {
+        const self: *CutServer = @ptrCast(@alignCast(ctx.?));
+        var buf: [16384]u8 = @splat(0);
+        _ = c.recv(afd, &buf, buf.len, 0);
+        _ = c.send(afd, head.ptr, head.len, c.MSG_NOSIGNAL);
+        @memset(&buf, 'x');
+        for (0..8) |_| _ = c.send(afd, &buf, buf.len, c.MSG_NOSIGNAL);
+        const d = nowMs() + 30_000;
+        while (!self.cut.load(.acquire) and nowMs() < d) _ = c.usleep(20_000);
+        const hard = c.struct_linger{ .l_onoff = 1, .l_linger = 0 };
+        _ = c.setsockopt(afd, c.SOL_SOCKET, c.SO_LINGER, &hard, @sizeOf(c.struct_linger));
+        return false;
+    }
+};
+
+/// How many entries of /tmp are a helper's download stage.
+fn countStages() usize {
+    const d = c.opendir("/tmp") orelse fail("cannot list /tmp");
+    defer _ = c.closedir(d);
+    var n: usize = 0;
+    while (c.readdir(d)) |ent| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
+        if (std.mem.indexOf(u8, name, "sketerm-webdl-") != null) n += 1;
+    }
+    return n;
+}
+
 fn fcEmails(cl: *const Client) []const u8 {
     return cl.fc_emails[0..cl.fc_emails_len];
 }
@@ -12212,6 +12248,34 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (!std.mem.eql(u8, bytes[0..n], download_bytes)) fail("staged download: wrong bytes");
     }
     pass("stage 22j3 staged download reports a private helper path and delivers exact bytes");
+    // ── Stage 22j4: an interrupted staged download leaves nothing ──
+    {
+        var server = CutServer{};
+        if (!server.lis.start(&server, &CutServer.onConn)) fail("stage 22j4: the fixture did not start");
+        defer server.lis.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/cut.bin", .{server.lis.port}) catch unreachable;
+        const stages = countStages();
+        const offer0 = cl.dl_offer_seq;
+        cl.send(proto.DownloadStart{ .view = view_id, .req = 4244, .url = url });
+        if (!cl.waitSeq(&cl.dl_offer_seq, offer0, 20_000)) fail("stage 22j4: no offer");
+        const id = cl.dl_id;
+        cl.send(proto.DownloadDecide{ .view = view_id, .id = id, .path = "cut.bin", .stage = 1 });
+        {
+            const d = nowMs() + 20_000;
+            while ((cl.dl_prog_id != id or cl.dl_received == 0) and nowMs() < d) cl.pump(50);
+        }
+        if (cl.dl_prog_id != id or cl.dl_received == 0) fail("stage 22j4: the download never received a byte");
+        // Let the engine move its partial file to the name it will keep.
+        cl.pump(500);
+        if (countStages() == stages) fail("stage 22j4: the download is not staged where this stage looks");
+        server.cut.store(true, .release);
+        if (!cl.waitDlTerminal(id, 30_000)) fail("stage 22j4: the interruption was never reported");
+        if (cl.dl_failed != 1 or cl.dl_done != 0) fail("stage 22j4: a download cut short was reported done");
+        cl.pump(500);
+        if (countStages() != stages) fail("stage 22j4: the interrupted download left files in /tmp");
+    }
+    pass("stage 22j4 an interrupted staged download leaves nothing behind");
     runA11yStages(&cl);
 
     // ── Stage 28: cookies + site data ─────────────────────────────
