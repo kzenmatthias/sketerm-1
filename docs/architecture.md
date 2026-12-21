@@ -147,8 +147,9 @@ that ends.
 
 Zig's explicit allocation discipline, two domains:
 
-1. **App allocator** — the process `GeneralPurposeAllocator`. All
-   long-lived state (windows, tab trees, screens, scrollback, image
+1. **App allocator** — the process allocator from `util/gpa.zig`:
+   libc malloc in release builds, the leak-checking `DebugAllocator`
+   in the dev profile. All long-lived state (windows, tab trees, screens, scrollback, image
    textures). Main thread only in the GUI. A daemon session parses
    with its own general allocator too (`daemon_sessions.zig`); there
    is no per-drain arena. An `Event`'s variable-length payload (OSC,
@@ -531,6 +532,8 @@ taskbar application and can be set as the system default browser.
 Nested `CLAUDE.md` files carry the invariants for the subsystems that
 have earned them: `src/mux/`, `src/ipc/`, `src/web/`, `src/lsp/` and
 `src/ui/browser/`. Read the one for the subsystem before changing it.
+The first three keep their detail (measurements, wire behaviour, why a
+rule exists) in `docs/internals/{mux,ipc,web}.md`.
 
 Planning documents (`plan*.md`, `milestones.md`, `risks.md`,
 `references.md`, `mux-design.md`, `render-thread-analysis.md`) are

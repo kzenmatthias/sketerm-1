@@ -1748,6 +1748,17 @@ land — including for a download the client itself asked for.
   `ev_download_progress{id = 0, failed = 1, req}`. The one shape that
   cannot be routed is a view id belonging to no connection, because this
   wire routes replies BY view; a client only asks for views it holds.
+- **Every staged download gets a directory of its own** (`download.zig`
+  `Stage`), local and helper-side alike. Chromium does not write "the
+  target": it writes `name (1)` beside an existing one, gives the result
+  that file's mode, and keeps a resumable partial next to it. So never
+  pre-create the target, let the engine have the empty directory, and
+  remove the directory whole; the inode is compared first, so only the
+  one we made is ever emptied. The helper moves a finished stage to
+  `/tmp/sketerm-webdl-XXXXXX.data` (0600) and names it only on `done`.
+- **An auto-accepted remote download never replaces a file**: its
+  delivery asks for `no_replace` and takes the next free name, at most 20
+  times. A name the user picked is delivered as picked.
 - smoke-web stage 22j covers the held offer, the decided path and the
   cancel; stage 22j2 covers `download_start`, the echoed request id and
   the immediate refusal. smoke-mcp's download stage is the end-to-end
@@ -1802,7 +1813,11 @@ view's DevTools session, never through `cef_dialog_handler_t`:
   chooser's remembered input instead of arming. That is the person's
   path: the GUI cannot know a chooser is coming, so it picks afterwards.
   A stale id answers `upload_failed`.
-- **Every client of a view sees every `ev_upload`.** An observer's
+- **A page popup inherits its opener's watch** (`Host.inheritOpener`): its
+  page can open a chooser before any client has named the popup. Both
+  clients also ask for it themselves, for an older helper.
+- **The owner and the observers in control see every `ev_upload`**, a plain
+  watcher none. An observer's
   requests carry `upload_req_observer` (the top bit) so its outcome is
   never taken for the owner's; a controlling observer may send
   `upload_arm` (`observerAllows`), a view-only one may not. The GUI shows

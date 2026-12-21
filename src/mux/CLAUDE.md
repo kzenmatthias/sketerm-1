@@ -56,6 +56,19 @@ stacking them; client side, `Client` buffers delta payloads under a generation s
 `resync` — buffer discarded, consumer re-lists. Keep it that way: a busy directory must cost a
 re-list, never the daemon's memory.
 
+**Nothing a peer does may block the loop or grow a queue without end.** A worker's messages to
+its broker go through `daemon_control.controlTrySend`, and the caller handles a refusal; a
+redial from inside a server loop is bounded by `REDIAL_MS` (1 s). An EVENTS batch larger than
+`wire.MAX_EVENTS_BODY` is sent as a snapshot instead, a viewer with a backlog gets ONE snapshot
+once it drained, and a resize to the size a session already has answers only its sender. A
+`Client`'s queue is consumed by moving `wbuf_head`; sliding `wbuf` on every write made a large
+snapshot quadratic.
+
+**A copy resumed by path is a NEW job** under the request's own policy, which takes over the
+failed job's stage (`<id>.copy`; `keep_partial` is what keeps one) and starts again when the
+source changed. A helper process is adopted after a restart by its `--job` argv, never by pid
+alone: pids are reused.
+
 GUI side: `Terminal.initRemote` has no PTY/worker — the socket is watched via `g_unix_fd_add`,
 EVENTS apply directly, SNAPSHOT swaps `terminal.screen` wholesale and re-wires the sink.
 `writeRaw`/`requestResize` abstract PTY-vs-socket; **nothing in `src/ui` touches
