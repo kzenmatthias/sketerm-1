@@ -510,7 +510,7 @@ pub const TerminalSurface = struct {
         // The cursor is addressed against the LIVE screen; scrolled
         // back, its on-screen row shifts down by the view offset.
         const visible_row: f64 =
-            @as(f64, @floatFromInt(screen.row)) + @as(f64, @floatFromInt(screen.view_offset));
+            @as(f64, @floatFromInt(screen.row)) + @as(f64, @floatFromInt(screen.clampedViewOffset()));
         const px = pad + @as(f64, @floatFromInt(screen.col)) * @as(f64, @floatFromInt(atlas.cell_w));
         const py = pad + (visible_row + 1.0) * @as(f64, @floatFromInt(atlas.cell_h));
         return .{ .x = px / scale, .y = py / scale };
@@ -538,7 +538,7 @@ pub const TerminalSurface = struct {
         const col_f = (sx - pad) / @as(f64, @floatFromInt(atlas.?.cell_w));
         const row_f = (sy - pad) / @as(f64, @floatFromInt(atlas.?.cell_h));
         const visible_row: i32 = @intFromFloat(@max(0.0, row_f));
-        const view_off: i32 = @intCast(self.terminal.screen.view_offset);
+        const view_off: i32 = @intCast(self.terminal.screen.clampedViewOffset());
         return .{
             .col = @intFromFloat(@max(0.0, col_f)),
             .row = visible_row - view_off,
@@ -733,7 +733,7 @@ pub const TerminalSurface = struct {
         if (!self.is_focused) return false;
         const screen = self.terminal.screen;
         if (!screen.cursor_visible) return false;
-        if (screen.view_offset != 0) return false;
+        if (screen.clampedViewOffset() != 0) return false;
         if (screen.copy_cursor != null) return false;
         return true;
     }
