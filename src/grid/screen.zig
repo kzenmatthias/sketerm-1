@@ -4915,29 +4915,30 @@ pub const Screen = struct {
     /// malformed (top bits != 0b10). Caller has already verified
     /// `bytes.len == cp_len`.
     fn decodeUtf8Lookahead(bytes: []const u8, cp_len: usize) ?u32 {
-        switch (cp_len) {
-            2 => {
+        const cp: u32 = switch (cp_len) {
+            2 => cp: {
                 if ((bytes[1] & 0xC0) != 0x80) return null;
-                return (@as(u32, bytes[0] & 0x1F) << 6) | (bytes[1] & 0x3F);
+                break :cp (@as(u32, bytes[0] & 0x1F) << 6) | (bytes[1] & 0x3F);
             },
-            3 => {
+            3 => cp: {
                 if ((bytes[1] & 0xC0) != 0x80) return null;
                 if ((bytes[2] & 0xC0) != 0x80) return null;
-                return (@as(u32, bytes[0] & 0x0F) << 12) |
+                break :cp (@as(u32, bytes[0] & 0x0F) << 12) |
                     (@as(u32, bytes[1] & 0x3F) << 6) |
                     (bytes[2] & 0x3F);
             },
-            4 => {
+            4 => cp: {
                 if ((bytes[1] & 0xC0) != 0x80) return null;
                 if ((bytes[2] & 0xC0) != 0x80) return null;
                 if ((bytes[3] & 0xC0) != 0x80) return null;
-                return (@as(u32, bytes[0] & 0x07) << 18) |
+                break :cp (@as(u32, bytes[0] & 0x07) << 18) |
                     (@as(u32, bytes[1] & 0x3F) << 12) |
                     (@as(u32, bytes[2] & 0x3F) << 6) |
                     (bytes[3] & 0x3F);
             },
             else => return null,
-        }
+        };
+        return utf8.scalarOrReplacement(cp, cp_len);
     }
 
     fn runIsAscii(bytes: []const u8) bool {

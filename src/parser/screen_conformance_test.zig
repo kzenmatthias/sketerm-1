@@ -770,3 +770,24 @@ test "saved cursors resize with their own buffers and RIS clears both" {
     h.feed("\x1b[?47l\x1b8");
     try h.expectCursor(0, 0);
 }
+
+test "ill-formed UTF-8 prints U+FFFD whole or split across reads" {
+    for ([_][]const u8{ "\xC0\xAF", "\xE0\x80\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80" }) |bytes| {
+        for ([_]bool{ true, false }) |whole| {
+            var h = try Harness.init(std.testing.allocator, 8, 1);
+            defer h.deinit();
+            h.arm();
+            if (whole) {
+                h.feed("a");
+                h.feed(bytes);
+                h.feed("b");
+            } else {
+                h.feed("a");
+                for (bytes) |b| h.feed(&.{b});
+                h.feed("b");
+            }
+            try std.testing.expectEqual(@as(u32, 0xFFFD), h.screen.cellAt(0, 1).rune);
+            try std.testing.expectEqual(@as(u32, 'b'), h.screen.cellAt(0, 2).rune);
+        }
+    }
+}

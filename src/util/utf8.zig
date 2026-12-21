@@ -6,6 +6,20 @@
 
 const std = @import("std");
 
+/// The codepoint a complete `len`-byte sequence stands for, or U+FFFD
+/// when it is ill-formed: overlong, a surrogate, or past U+10FFFF. An
+/// overlong form must not pass as the character it imitates.
+pub fn scalarOrReplacement(cp: u32, len: usize) u32 {
+    const min: u32 = switch (len) {
+        2 => 0x80,
+        3 => 0x800,
+        4 => 0x10000,
+        else => 0,
+    };
+    const valid = cp >= min and cp <= 0x10FFFF and (cp < 0xD800 or cp > 0xDFFF);
+    return if (valid) cp else 0xFFFD;
+}
+
 pub const Decoder = struct {
     /// 0 = no codepoint in progress.
     expected: u3 = 0,
@@ -124,7 +138,7 @@ pub const Decoder = struct {
         self.buf = (self.buf << 6) | (b & 0x3F);
         self.have += 1;
         if (self.have == self.expected) {
-            const cp = self.buf;
+            const cp = scalarOrReplacement(self.buf, self.expected);
             self.reset();
             return cp;
         }
@@ -165,7 +179,7 @@ test "four-byte cp (emoji)" {
 test "invalid leading byte resync" {
     var d = Decoder{};
     try std.testing.expectEqual(@as(?u32, null), d.feed(0xC3)); // expects 1 more byte
-    try std.testing.expectEqual(@as(?u32, 'a'), d.feed('a'));   // resync via re-feed
+    try std.testing.expectEqual(@as(?u32, 'a'), d.feed('a')); // resync via re-feed
 }
 
 test "feedBatch ASCII-only fast path" {
@@ -243,6 +257,34 @@ test "feedBatch differential fuzzer vs std.unicode.utf8Decode" {
         var i: usize = 0;
         while (i < r.written) : (i += 1) {
             try std.testing.expectEqual(seq_out[i], batch_out[i]);
+        }
+    }
+}
+
+test "ill-formed sequences decode to U+FFFD, never to the character they imitate" {
+    const cases = [_]struct { bytes: []const u8, want: u32 }{
+        // Overlong NUL, '/', and U+07FF; a surrogate; past U+10FFFF.
+        .{ .bytes = "\xC0\x80", .want = 0xFFFD },
+        .{ .bytes = "\xE0\x80\xAF", .want = 0xFFFD },
+        .{ .bytes = "\xF0\x80\x80\xAF", .want = 0xFFFD },
+        .{ .bytes = "\xE0\x9F\xBF", .want = 0xFFFD },
+        .{ .bytes = "\xED\xA0\x80", .want = 0xFFFD },
+        .{ .bytes = "\xF4\x90\x80\x80", .want = 0xFFFD },
+        // The first and last of every length stay themselves.
+        .{ .bytes = "\xC2\x80", .want = 0x80 },
+        .{ .bytes = "\xDF\xBF", .want = 0x7FF },
+        .{ .bytes = "\xE0\xA0\x80", .want = 0x800 },
+        .{ .bytes = "\xED\x9F\xBF", .want = 0xD7FF },
+        .{ .bytes = "\xEE\x80\x80", .want = 0xE000 },
+        .{ .bytes = "\xEF\xBF\xBF", .want = 0xFFFF },
+        .{ .bytes = "\xF0\x90\x80\x80", .want = 0x10000 },
+        .{ .bytes = "\xF4\x8F\xBF\xBF", .want = 0x10FFFF },
+    };
+    for (cases) |case| {
+        var d = Decoder{};
+        for (case.bytes, 1..) |b, n| {
+            const want: ?u32 = if (n == case.bytes.len) case.want else null;
+            try std.testing.expectEqual(want, d.feed(b));
         }
     }
 }
