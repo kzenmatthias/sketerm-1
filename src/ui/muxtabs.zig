@@ -834,6 +834,11 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
     if (old.terminal.remote) |r| {
         if (!r.ephemeral) return 0;
     }
+    if (Window.paneDirtyCount(old) > 0) {
+        var kept: [256]u8 = undefined;
+        winmod.showToast(win, std.fmt.bufPrint(&kept, "'{s}' was not reattached: its pane has unsaved editor changes", .{job.session}) catch "Not reattached: the pane has unsaved editor changes");
+        return 0;
+    }
 
     const conn = job.conn.?;
     const remote = @import("../mux/client.zig").RemoteSpec.parse(job.host);
@@ -966,7 +971,10 @@ fn attachMuxPreparedMode(self: *Window, conn_in: @import("../mux/client.zig").Co
     // connection, so a failure must unlist it - leaving it listed with
     // no parent widget keeps a live fd watch and a phantom pane in every
     // later query (layout save, `cli list`, pane cycling).
-    const page = if (takeover) |old|
+    // Taking over a pane destroys its faces: unsaved editor buffers get
+    // the session in a tab of its own instead.
+    const replaced = if (takeover) |old| (if (Window.paneDirtyCount(old) == 0) old else null) else null;
+    const page = if (replaced) |old|
         self.swapPaneInPlace(old, pane) catch |err| {
             self.unlistPane(pane);
             return err;

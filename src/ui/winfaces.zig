@@ -304,13 +304,34 @@ pub fn openEditorOn(self: *Window, pane: *Pane, spec: ?[]const u8) !void {
     _ = try @import("editorview.zig").EditorView.attach(self.allocator, pane, spec);
 }
 
-/// Unsaved editor tabs across every pane of this window.
-pub fn editorDirtyTotal(self: *Window) usize {
-    var n: usize = 0;
-    for (self.panes.items) |p| {
-        if (@import("editorview.zig").EditorView.fromPane(p)) |ev| n += ev.dirtyCount();
+/// Unsaved editor tabs on one pane.
+pub fn paneDirtyCount(pane: *Pane) usize {
+    const ev = @import("editorview.zig").EditorView.fromPane(pane) orelse return 0;
+    return ev.dirtyCount();
+}
+
+pub const CloseToll = struct { windows: usize = 0, panes: usize = 0, dirty: usize = 0 };
+
+/// What closing this window ends. Closing the primary quits the
+/// application, so its toll counts every other window too.
+pub fn closeToll(self: *Window) CloseToll {
+    var toll: CloseToll = .{};
+    addToll(&toll, self);
+    if (!self.is_primary) return toll;
+    const app: ?*c.GtkApplication = @ptrCast(@alignCast(c.g_application_get_default()));
+    const wins = Window.liveWindows(self.allocator, app) catch return toll;
+    defer self.allocator.free(wins);
+    for (wins) |w| {
+        // A web popup holds one engine-opened page and never prompts.
+        if (w != self and !w.popup_window) addToll(&toll, w);
     }
-    return n;
+    return toll;
+}
+
+fn addToll(toll: *CloseToll, win: *Window) void {
+    toll.windows += 1;
+    toll.panes += win.panes.items.len;
+    for (win.panes.items) |p| toll.dirty += paneDirtyCount(p);
 }
 
 /// Put a browser face on `pane` itself (`sketerm files --here`):

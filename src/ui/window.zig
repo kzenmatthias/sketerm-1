@@ -472,7 +472,6 @@ pub const Window = struct {
     /// borrow this slice, so nothing else may reallocate it.
     symbol_specs: std.ArrayList(@import("../render/atlas.zig").Atlas.SymbolMapSpec) = .empty,
 
-
     pub fn init(allocator: std.mem.Allocator, app: ?*c.GtkApplication) !*Window {
         return initWithConfig(allocator, app, null, true);
     }
@@ -1410,7 +1409,8 @@ pub const Window = struct {
     pub const newEditorTabAt = winfaces.newEditorTabAt;
     pub const newEditorSplit = winfaces.newEditorSplit;
     pub const openEditorOn = winfaces.openEditorOn;
-    pub const editorDirtyTotal = winfaces.editorDirtyTotal;
+    pub const closeToll = winfaces.closeToll;
+    pub const paneDirtyCount = winfaces.paneDirtyCount;
     pub const openBrowserHere = winfaces.openBrowserHere;
     pub const newBrowserSplit = winfaces.newBrowserSplit;
     pub const transferService = winfaces.transferService;
@@ -2089,9 +2089,8 @@ pub const Window = struct {
             self.destroyToplevel();
             return;
         }
-        const parent = c.gtk_widget_get_parent(pane.widget()) orelse return;
-        const in_split = c.g_type_check_instance_is_a(@ptrCast(@alignCast(parent)), c.gtk_paned_get_type()) != 0;
-        if (!in_split) {
+        if (c.gtk_widget_get_parent(pane.widget()) == null) return;
+        if (!paneInSplit(pane)) {
             if (tabPageForPane(self, pane)) |page| {
                 self.unprompted_close = page;
                 _ = c.adw_tab_view_close_page(self.tab_view, page);
@@ -2998,17 +2997,22 @@ pub const Window = struct {
     /// the connection drops. Falls back to closing the pane only if
     /// the local shell spawn itself fails.
     pub fn detachPaneToShell(self: *Window, pane: *Pane) void {
+        if (pane.terminal.remote == null or deferPaneDiscard(self, pane, .detach)) return;
+        self.detachPaneToShellNow(pane);
+    }
+
+    fn detachPaneToShellNow(self: *Window, pane: *Pane) void {
         if (pane.terminal.remote == null) return;
         const fresh = self.spawnShellPaneOpts(null, null) catch {
             std.debug.print("sketerm: detach: local shell spawn failed — closing pane\n", .{});
-            self.closePane(pane);
+            self.closePaneUnprompted(pane);
             return;
         };
         const page = self.swapPaneInPlace(pane, fresh) catch {
             // No tab slot to land in (mid-teardown) — drop the fresh
             // pane again and close the remote one.
             self.unlistPane(fresh);
-            self.closePane(pane);
+            self.closePaneUnprompted(pane);
             return;
         };
         // The "⌁ session @ host" title is stale now; hand the tab
@@ -3276,7 +3280,11 @@ pub const Window = struct {
     /// focus onto a widget in a background tab, behind a browser/editor
     /// face, or inside a subtree hidden by zoom, so that route closed
     /// whatever happened to be focused instead, or nothing at all.
+    ///
+    /// Unsaved editor buffers on the pane ask first, so the pane can
+    /// still be there when this returns.
     pub fn closePane(self: *Window, target: *Pane) void {
+        if (deferPaneDiscard(self, target, .close)) return;
         self.closePaneImpl(target);
     }
 
@@ -3285,7 +3293,7 @@ pub const Window = struct {
     pub fn closeFocusedPane(self: *Window) void {
         const focus = c.gtk_window_get_focus(@ptrCast(self.app_window)) orelse return;
         const pane = self.paneForWidget(focus) orelse return;
-        self.closePaneImpl(pane);
+        self.closePane(pane);
     }
 
     /// Remove `pane` from its tab: the sibling subtree takes the
@@ -3521,7 +3529,6 @@ pub const Window = struct {
     pub const newWebTabFrom = wintabforest.newWebTabFrom;
     pub const newWebTabObserving = wintabforest.newWebTabObserving;
     pub const newWebTabForView = wintabforest.newWebTabForView;
-
 };
 
 fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
@@ -3920,6 +3927,54 @@ const PendingCloseTab = struct {
 /// Pending window close-request. Same idea.
 const PendingCloseWin = struct { win: *Window };
 
+/// Pending discard of one pane's editor. By id: the pane can close or
+/// move to another window while the question is open.
+const PendingPaneDiscard = struct {
+    allocator: std.mem.Allocator,
+    pane_id: u32,
+    then: Then,
+
+    const Then = enum { close, detach };
+};
+
+/// Whether removing `pane` waits for the user to give up its unsaved
+/// editor buffers. The tab close asks for a tab's last pane itself.
+fn deferPaneDiscard(self: *Window, pane: *Pane, then: PendingPaneDiscard.Then) bool {
+    if (Window.paneDirtyCount(pane) == 0) return false;
+    if (then == .close and !paneInSplit(pane)) return false;
+    if (pane.discard_prompt) return true;
+    const pending = self.allocator.create(PendingPaneDiscard) catch return true;
+    pending.* = .{ .allocator = self.allocator, .pane_id = pane.id, .then = then };
+    pane.discard_prompt = confirm.present(self.app_window, .{
+        .heading = "Discard unsaved changes?",
+        .body = "This pane has editor files with unsaved changes. Closing it discards them.",
+        .responses = &.{
+            .{ .id = "cancel", .label = "Cancel", .is_default = true, .is_close = true },
+            .{ .id = "close", .label = "Discard and Close", .appearance = .destructive },
+        },
+        .kick_root = self.app_window,
+    }, .{ .allocator = self.allocator, .cb = &onPaneDiscardResponse, .ctx = @ptrCast(pending) }) != null;
+    if (!pane.discard_prompt) self.allocator.destroy(pending);
+    return true;
+}
+
+fn onPaneDiscardResponse(user: ?*anyopaque, resp: []const u8) void {
+    const pending = cast.userData(PendingPaneDiscard, user);
+    defer pending.allocator.destroy(pending);
+    const ref = Window.remotectl.livePaneById(pending.pane_id) orelse return;
+    ref.pane.discard_prompt = false;
+    if (!std.mem.eql(u8, resp, "close")) return;
+    switch (pending.then) {
+        .close => ref.win.closePaneUnprompted(ref.pane),
+        .detach => ref.win.detachPaneToShellNow(ref.pane),
+    }
+}
+
+fn paneInSplit(pane: *Pane) bool {
+    const parent = c.gtk_widget_get_parent(pane.widget()) orelse return false;
+    return c.g_type_check_instance_is_a(@ptrCast(@alignCast(parent)), c.gtk_paned_get_type()) != 0;
+}
+
 /// Accept a pending tab close. Single funnel for every accept branch
 /// of the close-page gate, so the tree-style `tab_close_parent =
 /// close-subtree` policy applies uniformly: the tab's descendants
@@ -3963,8 +4018,7 @@ fn onClosePage(view: *c.AdwTabView, page: *c.AdwTabPage, user: ?*anyopaque) call
         var dirty: usize = 0;
         if (child != null) {
             for (self.panes.items) |p| {
-                if (!widgetIsAncestor(@ptrCast(child), p.widget())) continue;
-                if (@import("editorview.zig").EditorView.fromPane(p)) |ev| dirty += ev.dirtyCount();
+                if (widgetIsAncestor(@ptrCast(child), p.widget())) dirty += Window.paneDirtyCount(p);
             }
         }
         if (dirty > 0) {
@@ -4063,16 +4117,20 @@ fn deferWindowClose(self: *Window) bool {
     // worth a prompt: it closes like the browser popup it is.
     if (self.popup_window) return false;
 
+    const toll = self.closeToll();
+    const effect: []const u8 = if (toll.windows > 1) "Closing this window quits sketerm and" else "Closing the window";
+
     // Unsaved editor buffers veto the close regardless of the
     // confirm_close policy — silent loss of edits is never OK.
     {
-        const dirty = self.editorDirtyTotal();
+        const dirty = toll.dirty;
         if (dirty > 0) {
-            var body: [160:0]u8 = undefined;
-            const b = std.fmt.bufPrintSentinel(&body, "There {s} {d} editor file{s} with unsaved changes. Closing the window discards them.", .{
+            var body: [192:0]u8 = undefined;
+            const b = std.fmt.bufPrintSentinel(&body, "There {s} {d} editor file{s} with unsaved changes. {s} discards them.", .{
                 if (dirty == 1) @as([]const u8, "is") else @as([]const u8, "are"),
                 dirty,
                 if (dirty == 1) @as([]const u8, "") else @as([]const u8, "s"),
+                effect,
             }, 0) catch "There are editor files with unsaved changes.";
             const pending = self.allocator.create(PendingCloseWin) catch return true;
             pending.* = .{ .win = self };
@@ -4092,16 +4150,17 @@ fn deferWindowClose(self: *Window) bool {
     }
 
     if (self.config.confirm_close == .never) return false;
-    const npanes = self.panes.items.len;
+    const npanes = toll.panes;
     if (self.config.confirm_close == .multiple and npanes <= 1) return false;
 
     const body_buf = std.fmt.allocPrintSentinel(
         self.allocator,
-        "There {s} {d} {s} open. Closing the window will end every shell.",
+        "There {s} {d} {s} open. {s} ends every shell.",
         .{
             if (npanes == 1) @as([]const u8, "is") else @as([]const u8, "are"),
             npanes,
             if (npanes == 1) @as([]const u8, "shell") else @as([]const u8, "shells"),
+            effect,
         },
         0,
     ) catch return false;

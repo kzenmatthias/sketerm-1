@@ -938,6 +938,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_PANE_CLOSE_ONLY") != null) {
+        const app = drive orelse return fail("focused pane-close smoke has no display driver");
+        if (editorPaneCloseStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
+        say("editor pane close: focused stage passed");
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_NAMED_TITLE_ONLY") != null) {
         const app = drive orelse return fail("focused named-session title smoke has no display driver");
         if (namedSessionTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
@@ -1617,6 +1624,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // 5b. A pane whose shell EXITS (rather than being closed) applies
     // exit_action=close: it removes itself from the tick path.
     if (exitActionStage(allocator, sock_path)) |why| return failMsg(why);
+    if (drive) |app| {
+        if (editorPaneCloseStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
+        say("editor pane close: unsaved text in a split is asked about, kept on Cancel and dropped on Discard");
+    }
     say("exit_action: a pane whose shell exited closed itself, GUI healthy");
 
     // 6. Closing a split that wears a browser face must synchronously
@@ -17169,6 +17180,94 @@ fn waitPaneGone(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32
         _ = c.usleep(100_000);
         waited += 100;
     }
+}
+
+/// Closing one pane of a split must not destroy unsaved editor text: the
+/// caller is told so, Cancel keeps the pane and its text, and only
+/// Discard removes them.
+fn editorPaneCloseStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, rt: []const u8) ?[]const u8 {
+    var path_buf: [512:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/e2e-pane-close.txt", .{rt}, 0) catch return "pane close: path";
+    var buf: [700]u8 = undefined;
+    const open = std.fmt.bufPrint(&buf, "{{\"cmd\":\"new-editor-tab\",\"data\":\"{s}\"}}\n", .{path}) catch return "pane close: fmt";
+    const opened = roundtrip(allocator, sock_path, open) orelse return "pane close: new-editor-tab roundtrip";
+    defer allocator.free(opened);
+    const pane = parseNumAfter(opened, "\"pane\":") orelse return "pane close: new-editor-tab returned no pane";
+    pumpFor(app, 1_000); // the async load of the missing file
+
+    if (!paneCmdOk(allocator, sock_path, "split", pane, "\"direction\":\"h\"")) return "pane close: split failed";
+    pumpFor(app, 1_000);
+
+    if (!paneCmdOk(allocator, sock_path, "send-text", pane, "\"data\":\"kept words\"")) return "pane close: typing failed";
+    if (closeAsks(allocator, app, sock_path, pane)) |why| return why;
+    if (!dialogKeys(app, &.{"escape"})) return "pane close: Escape did not dismiss the question";
+    if (waitPaneGone(allocator, sock_path, pane, 0)) return "pane close: Cancel closed the pane";
+    if (!paneCmdOk(allocator, sock_path, "send-keys", pane, "\"data\":\"ctrl+s\"")) return "pane close: save failed";
+    if (!waitFileIs(app, path, "kept words")) return "pane close: the text did not survive a cancelled close";
+
+    if (!paneCmdOk(allocator, sock_path, "send-text", pane, "\"data\":\"lost words\"")) return "pane close: retyping failed";
+    if (closeAsks(allocator, app, sock_path, pane)) |why| return why;
+    if (!dialogKeys(app, &.{ "shift+tab", "return" })) return "pane close: the question ignored Shift+Tab and Return";
+    if (!waitPaneGone(allocator, sock_path, pane, 5_000)) return "pane close: Discard and Close left the pane open";
+    if (!waitFileIs(app, path, "kept words")) return "pane close: discarding wrote the file";
+    return null;
+}
+
+/// `close-pane` is refused and the question is on screen: its box covers
+/// about 6% of the window, the typed text and the caret under 1%.
+fn closeAsks(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, pane: u32) ?[]const u8 {
+    const win = mainWin(app).id;
+    _ = app.waitVisualSettle(win, 500, 5_000, 0.2, null); // the typing has painted
+    var ref = app.frameRef(win, true) orelse return "pane close: no baseline frame";
+    defer ref.deinit(allocator);
+    var buf: [96]u8 = undefined;
+    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{pane}) catch return "pane close: fmt";
+    const resp = roundtrip(allocator, sock_path, req) orelse return "pane close: close-pane roundtrip";
+    defer allocator.free(resp);
+    if (std.mem.indexOf(u8, resp, "\"error_code\":\"conflict\"") == null) return "pane close: closing a dirty split editor was not refused";
+    if (!app.waitChangeSince(win, &ref, 15_000, 3, null)) return "pane close: no question appeared";
+    _ = app.waitVisualSettle(win, 500, 5_000, 0.2, null); // past its opening animation
+    return null;
+}
+
+/// Press `keys` and wait for the question to leave the screen.
+fn dialogKeys(app: *appdrive.App, keys: []const []const u8) bool {
+    const win = mainWin(app).id;
+    var ref = app.frameRef(win, true) orelse return false;
+    defer ref.deinit(app.allocator);
+    for (keys) |key| {
+        app.pressKey(null, key) catch return false;
+        pumpFor(app, 300);
+    }
+    if (app.waitChangeSince(win, &ref, 15_000, 3, null)) return true;
+    if (app.screenshotPng(win, 0, null, 0)) |shot| {
+        defer app.allocator.free(shot.png);
+        writePng("/tmp/sketerm-e2e-pane-close-fail.png", shot.png);
+    } else |_| {}
+    return false;
+}
+
+/// `cmd` on `pane` with one more JSON member, answered ok.
+fn paneCmdOk(allocator: std.mem.Allocator, sock_path: [:0]const u8, cmd: []const u8, pane: u32, member: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"{s}\",\"pane\":{d},{s}}}\n", .{ cmd, pane, member }) catch return false;
+    const resp = roundtrip(allocator, sock_path, req) orelse return false;
+    defer allocator.free(resp);
+    return std.mem.indexOf(u8, resp, "\"ok\":true") != null;
+}
+
+fn waitFileIs(app: *appdrive.App, path: [:0]const u8, want: []const u8) bool {
+    var tries: u32 = 0;
+    while (tries < 50) : (tries += 1) {
+        if (c.fopen(path.ptr, "rb")) |f| {
+            var content: [64]u8 = undefined;
+            const n = c.fread(&content, 1, content.len, f);
+            _ = c.fclose(f);
+            if (std.mem.eql(u8, content[0..n], want)) return true;
+        }
+        pumpFor(app, 200);
+    }
+    return false;
 }
 
 /// The editor tab is the active tab and fills the window, so a click in

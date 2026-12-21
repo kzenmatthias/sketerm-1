@@ -974,7 +974,9 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         }
     } else if (eql(u8, req.cmd, "close-pane")) {
         const pane = reqPane(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");
+        const unsaved = Window.paneDirtyCount(pane) > 0;
         ownerWindow(self, pane).closePane(pane);
+        if (unsaved) return ipc_protocol.writeErr(out, allocator, .conflict, "the pane has unsaved editor changes; sketerm asked the user before closing it");
         try ipc_protocol.writeOk(out, allocator, null, {});
     } else if (eql(u8, req.cmd, "set-title")) {
         const text = req.title orelse req.data orelse return ipc_protocol.writeErr(out, allocator, .invalid_request, "set-title requires title");
@@ -1767,7 +1769,8 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
     const t = token orelse return ipc_protocol.writeErr(
         out,
         allocator,
-        .unavailable, "the web view cannot take that request now (helper not connected, or one of the same kind is still in flight)",
+        .unavailable,
+        "the web view cannot take that request now (helper not connected, or one of the same kind is still in flight)",
     );
     return ipc_protocol.writeOkFlat(out, allocator, .{ .token = t });
 }

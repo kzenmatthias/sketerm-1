@@ -278,6 +278,9 @@ pub const Pane = struct {
     /// the terminal face shows again. Owned; freed in deinit.
     face_title: ?[]u8 = null,
 
+    /// A "Discard unsaved changes?" question about this pane is open.
+    discard_prompt: bool = false,
+
     /// Optional group name. When the Window's groupsend mode is `.group`,
     /// keystrokes typed in any pane with the same group name are
     /// fanned out across the group. Owned by the Window (Config arena).
