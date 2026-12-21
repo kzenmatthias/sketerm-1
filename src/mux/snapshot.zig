@@ -1090,6 +1090,23 @@ pub fn keepViewerColors(fresh: *Screen, viewer: *const Screen) void {
     if (fresh.cursor_color[3] == 0) fresh.cursor_color = viewer.cursor_color;
 }
 
+/// Hand a viewer's own settings, which no snapshot carries, to a screen
+/// fresh out of one: they come from its config and its window, and are
+/// next pushed when either changes. Colours have rules of their own, see
+/// `keepViewerColors`.
+pub fn keepViewerSettings(fresh: *Screen, viewer: *const Screen) void {
+    fresh.word_chars = viewer.word_chars;
+    fresh.cell_pixel_w = viewer.cell_pixel_w;
+    fresh.cell_pixel_h = viewer.cell_pixel_h;
+    fresh.mute_responses = viewer.mute_responses;
+    fresh.allow_clipboard_read = viewer.allow_clipboard_read;
+    fresh.color_scheme_dark = viewer.color_scheme_dark;
+    fresh.scroll_on_output = viewer.scroll_on_output;
+    fresh.track_activity = viewer.track_activity;
+    fresh.kitty_images.budget_bytes = viewer.kitty_images.budget_bytes;
+    fresh.kitty_images.debug = viewer.kitty_images.debug;
+}
+
 pub const StagedRestore = struct {
     screen: *Screen,
     replacement_pool: *Pool,

@@ -1828,12 +1828,7 @@ pub const Terminal = struct {
         defer restored.deinit();
         const fresh = restored.screen;
         try fresh.setScrollbackCapacity(self.screen.scrollback_capacity);
-        fresh.word_chars = self.screen.word_chars;
-        fresh.cell_pixel_w = self.screen.cell_pixel_w;
-        fresh.cell_pixel_h = self.screen.cell_pixel_h;
-        fresh.mute_responses = self.screen.mute_responses;
-        fresh.allow_clipboard_read = self.screen.allow_clipboard_read;
-        fresh.color_scheme_dark = self.screen.color_scheme_dark;
+        mux_snapshot.keepViewerSettings(fresh, self.screen);
         mux_snapshot.keepViewerColors(fresh, self.screen);
         restored.commitReplacing(&self.screen);
         self.wireScreenSink();
@@ -4475,4 +4470,112 @@ test "a rejected resize is reported and leaves a pending rename alone" {
     try std.testing.expectEqual(@as(u32, 1), Capture.calls);
     try std.testing.expectEqualStrings(mux_wire.TERMINAL_SIZE_PROTOCOL_ERROR, Capture.body[0..Capture.len]);
     try std.testing.expect(remote.pending_rename != null);
+}
+
+/// A Terminal over no transport, for frames handed to it directly.
+const FrameRig = struct {
+    remote: Terminal.Remote,
+    term: Terminal,
+    paints: u32 = 0,
+
+    fn init(self: *FrameRig) !void {
+        const a = std.testing.allocator;
+        self.* = .{
+            .remote = .{
+                .conn = .{ .allocator = a, .fd = -1, .proto = mux_wire.PROTO_VERSION },
+                .session = @constCast("work"),
+                .origin_name = @constCast("work"),
+                .predictor = predict_mod.Predictor.init(a),
+            },
+            .term = .{ .drain = undefined, .allocator = a, .pool = undefined, .screen = undefined },
+        };
+        self.term.pool = try Pool.init(a);
+        self.term.screen = try Screen.init(a, &self.term.pool, 8, 2);
+        _ = try DrainHandle.registerTest(&self.term);
+        self.term.remote = &self.remote;
+        self.term.user_ctx = @ptrCast(self);
+        self.term.on_render_request = countPaint;
+    }
+
+    fn deinit(self: *FrameRig) void {
+        self.term.drain.retire();
+        self.term.screen.deinit();
+        self.term.pool.deinit();
+        self.remote.predictor.deinit();
+    }
+
+    fn countPaint(ctx: ?*anyopaque) void {
+        const self: *FrameRig = @ptrCast(@alignCast(ctx.?));
+        self.paints += 1;
+    }
+
+    fn feed(self: *FrameRig, evs: []const Event) !void {
+        const a = std.testing.allocator;
+        var w = mux_wire.Writer.init(a);
+        defer w.deinit();
+        var head: [12]u8 = undefined;
+        std.mem.writeInt(u64, head[0..8], self.remote.event_seq, .little);
+        std.mem.writeInt(u32, head[8..12], @intCast(evs.len), .little);
+        try w.buf.appendSlice(a, &head);
+        for (evs) |ev| try w.putEvent(ev);
+        self.term.handleRemoteFrame(.{ .ftype = .events, .payload = w.buf.items });
+    }
+
+    fn sync(on: bool) Event {
+        var csi = Event.Csi{ .private = '?', .final = if (on) 'h' else 'l', .n_params = 1 };
+        csi.params[0] = 2026;
+        return .{ .csi = csi };
+    }
+
+    /// Run the main loop for up to `ms`, or until a paint is requested.
+    fn pump(self: *FrameRig, ms: i64) void {
+        const until = clock.nowMs() + ms;
+        while (self.paints == 0 and clock.nowMs() < until) {
+            if (c.g_main_context_iteration(null, 0) == 0) _ = c.usleep(1000);
+        }
+    }
+};
+
+test "a snapshot swap keeps the viewer's own screen settings" {
+    const a = std.testing.allocator;
+    var rig: FrameRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const mine = rig.term.screen;
+    mine.word_chars = "-_/";
+    mine.cell_pixel_w = 9;
+    mine.cell_pixel_h = 19;
+    mine.mute_responses = true;
+    mine.allow_clipboard_read = true;
+    mine.color_scheme_dark = !mine.color_scheme_dark;
+    const dark = mine.color_scheme_dark;
+    mine.scroll_on_output = true;
+    mine.track_activity = !mine.track_activity;
+    const track = mine.track_activity;
+    mine.kitty_images.budget_bytes = 12345;
+    mine.kitty_images.debug = true;
+
+    // The daemon's screen, at another size and with none of that set.
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    const daemon = try Screen.init(a, &pool, 10, 3);
+    defer daemon.deinit();
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try payload.appendSlice(a, &@as([9]u8, @splat(0)));
+    try mux_snapshot.serialize(daemon, &payload, a);
+    try rig.term.applyRemoteSnapshot(payload.items);
+
+    const now = rig.term.screen;
+    try std.testing.expectEqual(@as(u16, 10), now.cols);
+    try std.testing.expectEqualStrings("-_/", now.word_chars);
+    try std.testing.expectEqual(@as(u32, 9), now.cell_pixel_w);
+    try std.testing.expectEqual(@as(u32, 19), now.cell_pixel_h);
+    try std.testing.expect(now.mute_responses);
+    try std.testing.expect(now.allow_clipboard_read);
+    try std.testing.expectEqual(dark, now.color_scheme_dark);
+    try std.testing.expect(now.scroll_on_output);
+    try std.testing.expectEqual(track, now.track_activity);
+    try std.testing.expectEqual(@as(usize, 12345), now.kitty_images.budget_bytes);
+    try std.testing.expect(now.kitty_images.debug);
 }
