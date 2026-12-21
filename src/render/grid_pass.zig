@@ -19,6 +19,7 @@ const gl = @import("gl.zig");
 const atlas_mod = @import("atlas.zig");
 const Atlas = atlas_mod.Atlas;
 const Screen = @import("../grid/screen.zig").Screen;
+const CMD_ZONE_CAP = @import("../grid/screen.zig").CMD_ZONE_CAP;
 const StylePool = @import("../grid/style_pool.zig").Pool;
 const StyleEntry = @import("../grid/style_pool.zig").Entry;
 const Cell = @import("../grid/cell.zig").Cell;
@@ -725,11 +726,8 @@ pub const GridPass = struct {
             // zones live, so a scrolled-away failure stays findable.
             const total_rows: f32 = @floatFromInt(sb_count + screen.rows);
             if (total_rows > 0 and self.canvas_w > 8) {
-                var zi: u16 = 0;
-                while (zi < screen.cmd_zones_len) : (zi += 1) {
-                    const z = screen.cmdZone(zi).?;
-                    if (z.exit == 0) continue;
-                    const drow = screen.rowForLineIdFast(z.start_id) orelse continue;
+                var rows_buf: [CMD_ZONE_CAP]i32 = undefined;
+                for (screen.failedZoneRows(&rows_buf)) |drow| {
                     const buf_pos: f32 = @floatFromInt(drow + @as(i32, @intCast(sb_count)));
                     const frac = std.math.clamp(buf_pos / total_rows, 0.0, 1.0);
                     const ty = frac * (self.canvas_h - 4);
@@ -1942,6 +1940,55 @@ test "the first idle frame after a visual bell drops the flash quad" {
     try gp.buildVerticesAt(screen, &pool, &atlas, false, false, clean, 200_001);
     try testing.expectEqual(baseline, gp.vbuf.items.len);
     try testing.expect(gp.vbuf_valid);
+}
+
+test "failed-command ticks mark the zones still in the buffer and only those" {
+    var pool = try StylePool.init(testing.allocator);
+    defer pool.deinit();
+    const screen = try Screen.init(testing.allocator, &pool, 8, 4);
+    defer screen.deinit();
+    screen.cursor_visible = false;
+    try screen.setScrollbackCapacity(6);
+    screen.row = 3;
+    const evicted = screen.lineIdAt(0).?;
+    for (0..10) |_| screen.lineFeed();
+    try testing.expectEqual(@as(?i32, null), screen.rowForLineId(evicted));
+    // A line out of birth order, as a reverse scroll leaves behind,
+    // which the ordered search cannot find.
+    std.mem.swap(u64, &screen.scrollback.items[1].id, &screen.scrollback.items[4].id);
+    const ids = [_]struct { id: u64, exit: i32 }{
+        .{ .id = evicted, .exit = 1 },
+        .{ .id = screen.lineIdAt(-6).?, .exit = 1 },
+        .{ .id = screen.lineIdAt(-5).?, .exit = 0 },
+        .{ .id = screen.scrollback.items[1].id, .exit = 2 },
+        .{ .id = screen.lineIdAt(2).?, .exit = 1 },
+    };
+    for (ids, 0..) |z, i| screen.cmd_zones[i] = .{ .start_id = z.id, .end_id = z.id + 1, .exit = z.exit };
+    screen.cmd_zones_len = ids.len;
+
+    var gp = GridPass.init(testing.allocator);
+    defer gp.deinit();
+    gp.pad = 4;
+    gp.canvas_w = 200;
+    gp.canvas_h = 104;
+    var atlas: Atlas = undefined;
+    atlas.cell_w = 8;
+    atlas.cell_h = 16;
+    atlas.ascent = 12;
+    atlas.pages = @splat(.{});
+    try gp.buildVertices(screen, &pool, &atlas, false, true, &.{ false, false, false, false });
+
+    // Ten rows over 100 px; the scrollbar shares the edge, not the red.
+    var ticks: std.ArrayList(i32) = .empty;
+    defer ticks.deinit(testing.allocator);
+    for (0..gp.vbuf.items.len / 6) |i| {
+        const b = quadBounds(gp.vbuf.items, i);
+        if (b.x0 != 196 or gp.vbuf.items[i * 6].color[0] != 0.90) continue;
+        try ticks.append(testing.allocator, @as(i32, @intFromFloat(@round(b.y0 / 10))) - 6);
+    }
+    std.mem.sort(i32, ticks.items, {}, std.sort.asc(i32));
+    const swapped = screen.rowForLineId(ids[3].id).?;
+    try testing.expectEqualSlices(i32, &.{ -6, swapped, 2 }, ticks.items);
 }
 
 test "a failed atlas rebuild cannot cache a partial overlay on the next idle frame" {

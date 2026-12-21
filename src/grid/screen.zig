@@ -1410,7 +1410,13 @@ pub const Screen = struct {
 
     /// Binary-search common ordered history, falling back for reordered IDs; use resolveLineIdRows for batches.
     pub fn rowForLineIdFast(self: *const Screen, line_id: u64) ?i32 {
-        if (line_id == 0 or self.use_alt) return self.rowForLineId(line_id);
+        return self.rowForLineIdOrdered(line_id) orelse self.rowForLineId(line_id);
+    }
+
+    /// `rowForLineIdFast` without its walk of all history when the
+    /// search misses, which every evicted line does.
+    fn rowForLineIdOrdered(self: *const Screen, line_id: u64) ?i32 {
+        if (line_id == 0 or self.use_alt) return null;
         for (self.active, 0..) |l, i| {
             if (l.id == line_id) return @intCast(i);
         }
@@ -1428,7 +1434,32 @@ pub const Screen = struct {
                 if (mid_id < line_id) lo = mid + 1 else hi = mid;
             }
         }
-        return self.rowForLineId(line_id);
+        return null;
+    }
+
+    /// The start rows of the failed command zones still in the buffer,
+    /// in no particular order.
+    pub fn failedZoneRows(self: *const Screen, out: *[CMD_ZONE_CAP]i32) []i32 {
+        var n: usize = 0;
+        var missed: [CMD_ZONE_CAP]LineIdRequest = undefined;
+        var n_missed: usize = 0;
+        for (self.cmd_zones[0..self.cmd_zones_len]) |z| {
+            if (z.exit == 0) continue;
+            if (self.rowForLineIdOrdered(z.start_id)) |row| {
+                out[n] = row;
+                n += 1;
+            } else {
+                missed[n_missed] = .{ .line_id = z.start_id };
+                n_missed += 1;
+            }
+        }
+        // One walk of history for all of them, not one each.
+        self.resolveLineIdRows(missed[0..n_missed]);
+        for (missed[0..n_missed]) |request| {
+            out[n] = request.row orelse continue;
+            n += 1;
+        }
+        return out[0..n];
     }
 
     pub const LineIdRequest = struct {
@@ -1461,7 +1492,7 @@ pub const Screen = struct {
         for (0..lines.len + sb_count) |index| {
             const active = index < lines.len;
             const ln = if (active) &lines[index] else self.scrollbackLine(@intCast(index - lines.len));
-            if (ln.id == 0) continue;
+            if (ln.id < requests[0].line_id or ln.id > requests[requests.len - 1].line_id or ln.id == 0) continue;
             var lo: usize = 0;
             var hi = requests.len;
             while (lo < hi) {
