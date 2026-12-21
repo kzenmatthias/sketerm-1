@@ -117,8 +117,9 @@ pub fn onUpload(self: *WebFace, ev: proto.EvUpload) void {
         }
         return;
     }
-    if (ev.outcome != proto.upload_unanswered or ev.chooser == 0 or self.widgets_dead) return;
+    if (ev.outcome != proto.upload_unanswered or self.widgets_dead) return;
     if (self.observed and !self.obs_control) return;
+    if (ev.chooser == 0) return self.toast("This page asked for direct access to your files, which this browser cannot give.");
     // The helper reads the files on ITS machine: a pick is delivered there first.
     const remote = self.cl.isRemote();
     if (remote and !self.cl.has(.upload_staging))

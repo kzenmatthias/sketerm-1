@@ -1820,6 +1820,11 @@ view's DevTools session, never through `cef_dialog_handler_t`:
   chooser's remembered input instead of arming. That is the person's
   path: the GUI cannot know a chooser is coming, so it picks afterwards.
   A stale id answers `upload_failed`.
+- **`showOpenFilePicker()`, `showSaveFilePicker()` and
+  `showDirectoryPicker()` are intercepted too, and cannot be answered.** The
+  page's promise rejects with an `AbortError`, the event names no node, so
+  the report carries `chooser` 0 and the GUI says why nothing opens instead
+  of offering a picker whose pick would go nowhere.
 - **A page popup inherits its opener's watch** (`Host.inheritOpener`): its
   page can open a chooser before any client has named the popup. Both
   clients also ask for it themselves, for an older helper.

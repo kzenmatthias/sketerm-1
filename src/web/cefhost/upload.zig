@@ -248,7 +248,9 @@ pub fn browserGone(host: *Host, v: *View) void {
 /// `Page.fileChooserOpened`. An armed chooser is only recorded here
 /// (its answer is a DevTools method, sent from `pump`); an unarmed one
 /// is reported at once, while the act that opened it is still settling.
-fn onChooser(ctx: *anyopaque, _: []const u8, params: []const u8) void {
+/// `showOpenFilePicker()` and its siblings open one with no input behind it:
+/// nothing can fill it, so it is reported without a name to answer it by.
+pub fn onChooser(ctx: *anyopaque, _: []const u8, params: []const u8) void {
     const v: *View = @ptrCast(@alignCast(ctx));
     const host = host_mod.g_host orelse return;
     const Opened = struct { mode: []const u8 = "", backendNodeId: i64 = 0 };
@@ -274,7 +276,7 @@ fn onChooser(ctx: *anyopaque, _: []const u8, params: []const u8) void {
                 .outcome = proto.upload_unanswered,
                 .multiple = @intFromBool(multiple),
                 .count = 0,
-                .chooser = st.pending_id,
+                .chooser = if (st.pending_node != 0) st.pending_id else 0,
             });
         },
         // A second chooser while the first is being answered: the page's own queue.

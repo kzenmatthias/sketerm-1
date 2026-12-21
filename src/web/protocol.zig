@@ -2634,7 +2634,9 @@ pub const EvUpload = struct {
     /// Files set; 0 unless `outcome` is answered.
     count: u32,
     /// With `upload_unanswered`: what an `upload_arm.chooser` names to
-    /// answer this chooser after the fact. The OPTIONAL TRAILING field.
+    /// answer this chooser after the fact; 0 = it cannot be answered (the
+    /// page asked through `showOpenFilePicker()` or a sibling, which has no
+    /// input to fill). The OPTIONAL TRAILING field.
     chooser: u32 = 0,
 };
 

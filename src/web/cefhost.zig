@@ -5323,6 +5323,36 @@ test "a chooser is reported to the owner and an observer in control, never to a 
     try t.expectEqual(@as(u32, 0), try conns.uploads(3));
 }
 
+test "a chooser without an input behind it is reported as one nobody can answer" {
+    const t = std.testing;
+    var out = proto.Outbox.init(t.allocator);
+    defer out.deinit();
+    var host = Host.init(t.allocator, &out);
+    defer host.deinit();
+    g_host = &host;
+    defer g_host = null;
+    const v = try host.registerView(ViewConstructionTest.req(252, 0));
+    v.upload.watch = true;
+    // `showOpenFilePicker()` names no node; an `<input type=file>` does.
+    host_upload.onChooser(v, "Page.fileChooserOpened", "{\"frameId\":\"F\",\"mode\":\"selectSingle\"}");
+    host_upload.onChooser(v, "Page.fileChooserOpened", "{\"frameId\":\"F\",\"mode\":\"selectSingle\",\"backendNodeId\":7}");
+    var choosers: [2]u32 = undefined;
+    var n: usize = 0;
+    while (out.front()) |msg| {
+        var reader = proto.Reader.init(msg.bytes);
+        while (try reader.next()) |frame| {
+            if (frame.tag != .ev_upload) continue;
+            try t.expect(n < choosers.len);
+            choosers[n] = (try proto.decode(proto.EvUpload, frame.payload)).chooser;
+            n += 1;
+        }
+        out.advance(msg.bytes.len);
+    }
+    try t.expectEqual(@as(usize, 2), n);
+    try t.expectEqual(@as(u32, 0), choosers[0]);
+    try t.expect(choosers[1] != 0);
+}
+
 test "engine-closed inspector frees its target slot and extension popup is retired once" {
     const t = std.testing;
     for ([_]bool{ false, true }) |inspector| {
