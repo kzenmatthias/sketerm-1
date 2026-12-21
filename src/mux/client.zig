@@ -475,11 +475,20 @@ pub const Conn = struct {
     tombstone_req: u32 = 0,
 
     pub fn connect(allocator: std.mem.Allocator, sock_path: []const u8) !Conn {
+        return connectWithin(allocator, sock_path, null);
+    }
+
+    /// `connect`, waiting at most `timeout_ms` (null = for ever) for room
+    /// in the backlog of a daemon that stopped accepting.
+    fn connectWithin(allocator: std.mem.Allocator, sock_path: []const u8, timeout_ms: ?i64) !Conn {
         const fd = @import("../util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
         if (fd < 0) return error.SocketFailed;
         errdefer _ = c.close(fd);
         var addr: c.struct_sockaddr_un = undefined;
         try sockpath.fillSockaddrUn(&addr, sock_path);
+        // Linux bounds an AF_UNIX connect by the send timeout; Darwin
+        // refuses at once on a full backlog, so nothing waits there.
+        if (timeout_ms) |ms| setSendTimeout(fd, @max(ms, 1));
         if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) {
             // No socket file, or nobody listening on it: no daemon runs
             // there (never started, or retired), as opposed to one that
@@ -489,7 +498,14 @@ pub const Conn = struct {
                 else => error.ConnectFailed,
             };
         }
+        if (timeout_ms != null) setSendTimeout(fd, 0);
         return .{ .allocator = allocator, .fd = fd };
+    }
+
+    /// 0 = wait for ever, the default.
+    fn setSendTimeout(fd: c_int, ms: i64) void {
+        const tv: c.struct_timeval = .{ .tv_sec = @intCast(@divTrunc(ms, 1000)), .tv_usec = @intCast(@rem(ms, 1000) * 1000) };
+        _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
     }
 
     /// Connect to a specific daemon socket and complete the
@@ -501,11 +517,12 @@ pub const Conn = struct {
         return connectProbedWithin(allocator, sock_path, PROBE_MS);
     }
 
-    /// `connectProbed` whose welcome wait is `timeout_ms` (a hook that must
+    /// `connectProbed` that takes at most `timeout_ms` (a hook that must
     /// never hold up its client).
     pub fn connectProbedWithin(allocator: std.mem.Allocator, sock_path: []const u8, timeout_ms: i64) !Conn {
-        const conn = try Conn.connect(allocator, sock_path);
-        return probeWithin(allocator, conn, timeout_ms);
+        const deadline = nowMs() + timeout_ms;
+        const conn = try connectWithin(allocator, sock_path, timeout_ms);
+        return probeWithin(allocator, conn, @max(deadline - nowMs(), 1));
     }
 
     /// Connect to the local daemon, spawning it (sibling binary,
@@ -564,13 +581,18 @@ pub const Conn = struct {
 
     /// The per-user daemon when one runs already: never starts one and
     /// never signals an orphan, so a background retry has no side effect.
+    /// Takes at most `REDIAL_MS`.
     /// @throws error.NoDaemon when none listens on the default socket.
     pub fn connectLocalExisting(allocator: std.mem.Allocator) !Conn {
         if (builtin.is_test) return error.TestNeedsPrivateDaemon;
         const path = try sockpath.defaultSocketPath(allocator);
         defer allocator.free(path);
-        return probe(allocator, try Conn.connect(allocator, path));
+        return connectProbedWithin(allocator, path, REDIAL_MS);
     }
+
+    /// `connectLocalExisting` runs inside a server's only loop, which
+    /// answers nothing meanwhile; a daemon this slow is tried again later.
+    const REDIAL_MS: i64 = 1_000;
 
     /// Like `connectLocalAutostart`, but against `sock_path` when given —
     /// a PRIVATE daemon instance (its aux sockets live next to the socket),
@@ -2563,6 +2585,43 @@ test "panel requester connect, hello, and attach share one absolute deadline" {
     );
     try t.expect(nowMs() - start < 500);
     try t.expectEqual(@as(c_int, -1), active.fd.load(.acquire));
+}
+
+test "a bounded connect gives up on a daemon that stopped accepting" {
+    const t = std.testing;
+    var path_buf: [256:0]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-full-backlog-{d}.sock", .{c.getpid()}, 0);
+    _ = c.unlink(path.ptr);
+    defer _ = c.unlink(path.ptr);
+    const listener = try panelAttachListener(path);
+    defer _ = c.close(listener);
+    var addr: c.struct_sockaddr_un = undefined;
+    try sockpath.fillSockaddrUn(&addr, path);
+    var waiting: [64]c_int = undefined;
+    var n: usize = 0;
+    defer for (waiting[0..n]) |fd| {
+        _ = c.close(fd);
+    };
+    while (n < waiting.len) {
+        waiting[n] = @import("../util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
+        n += 1;
+        _ = c.fcntl(waiting[n - 1], c.F_SETFL, c.O_NONBLOCK);
+        if (c.connect(waiting[n - 1], @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) break;
+    } else return error.SkipZigTest; // no full backlog to wait on here
+
+    // Makes room late, so an unbounded connect fails here instead of hanging.
+    const Relief = struct {
+        fn run(fd: c_int) void {
+            _ = c.usleep(1_500_000);
+            const accepted = c.accept(fd, null, null);
+            if (accepted >= 0) _ = c.close(accepted);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Relief.run, .{listener});
+    defer thread.join();
+    const start = nowMs();
+    try t.expectError(error.ConnectFailed, Conn.connectProbedWithin(t.allocator, path, 100));
+    try t.expect(nowMs() - start < 1_000);
 }
 
 test "a panel connect that lost the stop race is cancelled before it dials" {
