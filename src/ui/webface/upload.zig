@@ -94,10 +94,11 @@ fn failJob(self: *WebFace, why: []const u8) void {
 
 /// Have the helper intercept and report this view's file choosers. A
 /// no-op until the helper's capabilities are known, and for a view this
-/// face does not own.
+/// face does not own. A page popup is its own; a helper that does not
+/// hand it the opener's watch is told here.
 pub fn syncUploadWatch(self: *WebFace) void {
     const cl = self.cl;
-    if (self.upload_watched or self.attached or !self.view_live or !cl.hello_done or !cl.has(.upload)) return;
+    if (self.upload_watched or (self.attached and !self.popup_owned) or !self.view_live or !cl.hello_done or !cl.has(.upload)) return;
     cl.post(proto.UploadWatch{ .view = self.view, .enabled = 1 });
     self.upload_watched = true;
 }

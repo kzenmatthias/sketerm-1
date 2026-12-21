@@ -2033,6 +2033,22 @@ pub const Host = struct {
         return self.next_engine_view;
     }
 
+    /// Make `pv` a page popup of `opener`, with what it must share with it.
+    fn inheritOpener(pv: *View, opener: *const View) void {
+        // `registerView` derives these from dispatch state, which is
+        // zero inside a CEF callback. An owner of 0 also disables the
+        // cross-client ownership guard in `find`, so a popup must
+        // inherit the opener's.
+        pv.owner = opener.owner;
+        pv.inline_view = opener.inline_view;
+        pv.page_popup = true;
+        pv.opener_view = opener.id;
+        pv.popup_allow = opener.popup_allow;
+        // Its page can open a file chooser before any client asks for
+        // the watch, and one nobody intercepts stalls the page.
+        pv.upload.watch = opener.upload.watch;
+    }
+
     /// Prepare a REAL popup for the engine to create.
     ///
     /// Runs inside `on_before_popup`, which must answer synchronously,
@@ -2071,17 +2087,9 @@ pub const Host = struct {
             .context = opener.context,
             .max_fps = opener.max_fps,
         }) catch return false;
-        // `registerView` derives these from dispatch state, which is
-        // zero inside a CEF callback. An owner of 0 also disables the
-        // cross-client ownership guard in `find`, so a popup must
-        // inherit the opener's.
-        pv.owner = opener.owner;
-        pv.inline_view = opener.inline_view;
-        pv.page_popup = true;
-        pv.opener_view = opener.id;
+        inheritOpener(pv, opener);
         pv.popup_disposition = @intFromEnum(d);
         pv.popup_chromeless = chromeless;
-        pv.popup_allow = opener.popup_allow;
         _ = user_gesture;
         _ = url;
         _ = frame_name;
@@ -2114,14 +2122,9 @@ pub const Host = struct {
             .context = opener.context,
             .max_fps = opener.max_fps,
         }) catch return 0;
-        // Outside a dispatch `registerView` reads no owner; see `openPopupFor`.
-        pv.owner = opener.owner;
-        pv.inline_view = opener.inline_view;
-        pv.page_popup = true;
-        pv.opener_view = opener.id;
+        inheritOpener(pv, opener);
         pv.popup_disposition = @intFromEnum(proto.Disposition.popup);
         pv.popup_chromeless = true;
-        pv.popup_allow = opener.popup_allow;
         const id = pv.id;
         host_icpt.inheritPopupPolicy(self.gpa, id, opener.id) catch {
             self.destroyView(id);
@@ -5254,6 +5257,24 @@ test "engine-closed page popup retires streams dependents and pending state" {
         out.advance(msg.bytes.len);
     }
     try t.expectEqual(@as(usize, 1), stream_ends);
+}
+
+test "a page popup keeps its opener's file chooser watch" {
+    const t = std.testing;
+    var out = proto.Outbox.init(t.allocator);
+    defer out.deinit();
+    var host = Host.init(t.allocator, &out);
+    defer host.deinit();
+    const opener = try host.registerView(ViewConstructionTest.req(251, 0));
+    for ([_]bool{ true, false }) |watch| {
+        opener.upload.watch = watch;
+        var info = std.mem.zeroes(cef.cef_window_info_t);
+        try t.expect(host.openPopupFor(opener, 1, &info, null, .new_tab, 1, "https://popup.test/", ""));
+        const pv = host.pending_popups[0].view.?;
+        try t.expectEqual(watch, pv.upload.watch);
+        host.pending_popups[0] = .{};
+        host.destroyView(pv.id);
+    }
 }
 
 test "engine-closed inspector frees its target slot and extension popup is retired once" {

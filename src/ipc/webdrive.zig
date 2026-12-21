@@ -4913,6 +4913,8 @@ pub const Engine = struct {
                     // Each popup is a window of its own, sized by its page.
                     if (self.findView(ev.popup_view)) |pv| self.syncScreen(pv) catch {};
                     self.send(proto.ViewShow{ .view = ev.popup_view }) catch {};
+                    // Nobody else answers its choosers either, and an older helper does not carry the opener's watch over.
+                    if (self.has(.upload)) self.send(proto.UploadWatch{ .view = ev.popup_view, .enabled = 1 }) catch {};
                 } else if (self.findView(ev.popup_view)) |v| {
                     self.abandonView(v);
                 }
@@ -6233,10 +6235,11 @@ test "ev_view_create_failed marks the view and its close rolls the context back"
     }
 }
 
-test "an adopted page popup is claimed with view_show so the helper keeps it past its adopt timeout" {
+test "an adopted page popup is claimed with view_show, and its file choosers are watched" {
     const gpa = std.testing.allocator;
     var p = try Pair.init(gpa);
     defer p.deinit();
+    p.eng.caps.insert(.upload);
     var buf: [8192]u8 = undefined;
 
     const opener = try p.eng.openViewIn("https://claude.test/login", 800, 600, .default, null);
@@ -6260,8 +6263,12 @@ test "an adopted page popup is claimed with view_show so the helper keeps it pas
     try std.testing.expect(p.eng.findView(popup_id) != null);
     // The helper destroys a popup no client frame names within 8s, and
     // a human typing into it through the presenter names nothing.
-    const shown = frameOf(proto.ViewShow, p.drain(&buf)) orelse return error.TestExpectedEqual;
+    const sent = p.drain(&buf);
+    const shown = frameOf(proto.ViewShow, sent) orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(popup_id, shown.view);
+    // An unwatched chooser stalls the page, in a popup like anywhere else.
+    const watch = frameOf(proto.UploadWatch, sent) orelse return error.TestExpectedEqual;
+    try std.testing.expect(watch.view == popup_id and watch.enabled == 1);
 
     // A repeated announcement re-claims; it does not adopt twice.
     p.eng.dispatch(.{ .tag = .ev_page_popup, .payload = payload.items });

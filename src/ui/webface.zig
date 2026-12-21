@@ -1689,6 +1689,7 @@ pub const WebFace = struct {
             cl.register(self);
             if (cl.state != .ready) self.onAttachedLost();
             self.syncFrameEncode();
+            self.syncUploadWatch();
             return self;
         }
         self.view = g_next_view;
@@ -4263,6 +4264,36 @@ test "a canceled download leaves no file, whichever side won the race" {
         try t.expectEqual(@as(usize, 0), face.downloads.items.len);
         const z = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir.path()}, 0);
         try t.expectEqual(@as(c_int, 0), c.rmdir(z.ptr));
+    }
+}
+
+/// A connected client whose frames go nowhere; `closeTestLink` ends it.
+fn openTestLink(cl: *Client, gpa: std.mem.Allocator) !c_int {
+    var pair: [2]c_int = undefined;
+    if (@import("../util/platform.zig").socketpairCloexec(&pair) != 0) return error.SkipZigTest;
+    cl.prepare(gpa);
+    cl.fd = pair[0];
+    cl.state = .ready;
+    cl.hello_done = true;
+    cl.caps.insert(.upload);
+    return pair[1];
+}
+
+fn closeTestLink(cl: *Client, peer: c_int) void {
+    _ = c.close(cl.fd);
+    _ = c.close(peer);
+    cl.out.deinit();
+}
+
+test "a page popup's file choosers are watched, an inspector's are not" {
+    const t = std.testing;
+    var cl: Client = .{};
+    const peer = try openTestLink(&cl, t.allocator);
+    defer closeTestLink(&cl, peer);
+    for ([_]bool{ true, false }) |popup| {
+        var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true, .attached = true, .popup_owned = popup, .view_live = true };
+        face.syncUploadWatch();
+        try t.expectEqual(popup, face.upload_watched);
     }
 }
 

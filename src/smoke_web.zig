@@ -1572,6 +1572,13 @@ const Client = struct {
     pp_title: [256]u8 = @splat(0),
     pp_title_len: usize = 0,
 
+    /// The last `ev_upload`.
+    up_seq: u32 = 0,
+    up_view: u32 = 0,
+    up_req: u32 = 0,
+    up_outcome: u8 = 0,
+    up_chooser: u32 = 0,
+
     print_ok: u8 = 0,
     print_seq: u32 = 0,
     print_path: [1024]u8 = @splat(0),
@@ -2338,6 +2345,14 @@ const Client = struct {
                     std.debug.print("  [console v{d} l{d}] {s}\n", .{ m.view, m.level, m.msg });
                 }
             },
+            .ev_upload => {
+                const u = proto.decode(proto.EvUpload, frame.payload) catch fail("ev_upload decode");
+                self.up_view = u.view;
+                self.up_req = u.req;
+                self.up_outcome = u.outcome;
+                self.up_chooser = u.chooser;
+                self.up_seq += 1;
+            },
             .ev_page_popup => {
                 const p = proto.decode(proto.EvPagePopup, frame.payload) catch fail("ev_page_popup decode");
                 self.pp_owner = p.owner_view;
@@ -2817,9 +2832,13 @@ const Client = struct {
         const fb = self.fb orelse fail("no frame_buffer announced");
         const x: i32 = @intCast(fb.w / 2);
         const y: i32 = @intCast(fb.h / 2);
-        self.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.move), .x = x, .y = y, .button = 0, .clicks = 0, .mods = 0 });
-        self.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.down), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
-        self.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.up), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
+        self.clickAt(view_id, x, y);
+    }
+
+    fn clickAt(self: *Client, view: u32, x: i32, y: i32) void {
+        self.send(proto.InputPointer{ .view = view, .kind = @intFromEnum(proto.PointerKind.move), .x = x, .y = y, .button = 0, .clicks = 0, .mods = 0 });
+        self.send(proto.InputPointer{ .view = view, .kind = @intFromEnum(proto.PointerKind.down), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
+        self.send(proto.InputPointer{ .view = view, .kind = @intFromEnum(proto.PointerKind.up), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
     }
 
     /// Send one `frame_repaint` and wait for ITS answer: the outcome, how
@@ -7925,6 +7944,10 @@ fn countStages() usize {
     return n;
 }
 
+/// Turn the page into one large file input, so a click anywhere opens its chooser.
+const chooser_js = "document.body.onclick=null;document.body.innerHTML=" ++
+    "'<input type=file style=\"position:fixed;left:0;top:0;width:100%;height:100%\">';1";
+
 fn fcEmails(cl: *const Client) []const u8 {
     return cl.fc_emails[0..cl.fc_emails_len];
 }
@@ -10368,6 +10391,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const opener_url = std.fmt.bufPrint(&opener_url_buf, "http://127.0.0.1:{d}/", .{opener.lis.port}) catch fail("stage 6c opener url");
 
         cl.send(proto.PopupPolicySet{ .view = view_id, .mode = proto.popup_mode_allow });
+        cl.send(proto.UploadWatch{ .view = view_id, .enabled = 1 });
         cl.popup_len = 0;
         cl.pp_opened_seq = 0;
         cl.pp_closed_seq = 0;
@@ -10439,10 +10463,31 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (cl.pp_opened_seq != 2) fail("stage 6d popup: no ev_page_popup{opened} for the featureless popup");
         if (cl.pp_chromeless != 0) fail("stage 6d popup: a featureless window.open was reported chromeless");
         if (cl.pp_view == popup_view_1) fail("stage 6d popup: the second popup reused the first popup's view id");
+        // Its file chooser is intercepted because the opener's is: nobody
+        // sends `upload_watch` for the popup here, and an un-intercepted
+        // chooser would leave the page unable to answer the eval below.
+        {
+            const pv = cl.pp_view;
+            cl.send(proto.ViewShow{ .view = pv });
+            cl.send(proto.InputFocus{ .view = pv, .focused = 1 });
+            _ = cl.evalWaitView(pv, chooser_js, false, 15_000);
+            const up0 = cl.up_seq;
+            var tries: u8 = 0;
+            while (tries < 5 and cl.up_seq == up0) : (tries += 1) {
+                cl.clickAt(pv, 60, 40);
+                _ = cl.waitSeq(&cl.up_seq, up0, 1_500);
+            }
+            if (cl.up_seq == up0) fail("stage 6d popup: a file chooser opened in a popup was never reported");
+            if (cl.up_view != pv or cl.up_req != 0 or cl.up_chooser == 0) fail("stage 6d popup: the popup's chooser was reported for another view or request");
+            if (std.mem.indexOf(u8, cl.evalWaitView(pv, "'still'+'alive'", false, 15_000), "stillalive") == null)
+                fail("stage 6d popup: the popup's page stalled on its file chooser");
+        }
         // The client retires it, the way a user closing the tab does.
         cl.send(proto.ViewDestroy{ .view = cl.pp_view });
         _ = cl.drive(500, 0);
-        pass("stage 6d featureless popup (chromeless = 0)");
+        pass("stage 6d featureless popup (chromeless = 0, its file chooser intercepted like the opener's)");
+
+        cl.send(proto.UploadWatch{ .view = view_id, .enabled = 0 });
 
         // ── Stage 6e: BLOCK mode cancels and reports the request ─────
         cl.send(proto.PopupPolicySet{ .view = view_id, .mode = proto.popup_mode_block });
