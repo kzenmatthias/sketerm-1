@@ -807,28 +807,23 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
     }
     d.received = ev.received;
     if (ev.total > 0) d.total = ev.total;
+    if (d.canceled and (ev.failed != 0 or ev.done != 0)) {
+        // A cancel can lose the race to a finished file; the whole stage goes either way.
+        self.removeDownload(d);
+        return;
+    }
     if (ev.failed != 0) {
-        if (d.canceled) {
-            self.removeDownload(d);
-            return;
-        }
         self.failDownload(d, download_policy.failureReason(ev.interrupt_reason));
         return;
     }
     if (ev.done != 0) {
-        if (d.canceled) {
-            // A cancel that lost the race: the engine renamed its finished
-            // file over our placeholder, so rebind the pin to that inode or
-            // the discard in free() refuses it and a hidden stage stays behind.
-            _ = d.stage.complete(ev.received);
-            self.removeDownload(d);
-            return;
-        }
         if (d.source_host.len != 0 and ev.path.len == 0) {
             self.failDownload(d, "The remote helper did not report the saved file's location.");
             return;
         }
-        if (d.stage.path != null and !d.stage.complete(d.received)) return self.failDownload(d, download_policy.failureReason(13));
+        // The transfer may outlive this pane, so its file must not need the stage's directory.
+        if (d.staged and d.stage.path != null) d.stage.settle(self.allocator, d.received, null) catch |err|
+            return self.failDownload(d, download_policy.failureReason(if (err == error.Incomplete) 13 else 1));
         d.downloaded = true;
         if (d.auto) {
             publishAuto(self, d);

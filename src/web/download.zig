@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("cbindings");
 const pathz = @import("../util/pathz.zig");
+const platform = @import("../util/platform.zig");
 
 pub fn failureReason(code: i32) []const u8 {
     return switch (code) {
@@ -71,46 +72,34 @@ pub fn stageComplete(path: [*:0]const u8, received: u64) bool {
     return c.lstat(path, &st) == 0 and st.st_mode & c.S_IFMT == c.S_IFREG and st.st_size == received;
 }
 
+fn sameInode(fd: c_int, path: [*:0]const u8, named: *c.struct_stat) bool {
+    var held: c.struct_stat = undefined;
+    return fd >= 0 and c.fstat(fd, &held) == 0 and c.lstat(path, named) == 0 and
+        named.st_dev == held.st_dev and named.st_ino == held.st_ino;
+}
+
 /// Keep the inode alive across retries so even unlink plus inode reuse cannot fool a path check.
-pub const StagePin = struct {
+const StagePin = struct {
     fd: c_int = -1,
     completed_size: ?u64 = null,
 
-    pub fn create(self: *StagePin, template: [:0]u8) !void {
-        const fd = c.mkstemp(template.ptr);
-        if (fd < 0) return error.CreateFailed;
-        if (c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC) < 0) {
-            _ = c.unlink(template.ptr);
-            _ = c.close(fd);
-            return error.CreateFailed;
-        }
-        self.fd = fd;
-    }
-
-    pub fn close(self: *StagePin) void {
+    fn close(self: *StagePin) void {
         if (self.fd >= 0) _ = c.close(self.fd);
         self.* = .{};
     }
 
     fn sameFile(self: *const StagePin, path: [*:0]const u8, size: ?u64) bool {
-        var held: c.struct_stat = undefined;
         var named: c.struct_stat = undefined;
-        return self.fd >= 0 and c.fstat(self.fd, &held) == 0 and c.lstat(path, &named) == 0 and
-            named.st_mode & c.S_IFMT == c.S_IFREG and named.st_dev == held.st_dev and named.st_ino == held.st_ino and
+        return sameInode(self.fd, path, &named) and named.st_mode & c.S_IFMT == c.S_IFREG and
             (size == null or named.st_size == size.?);
     }
 
-    pub fn matches(self: *const StagePin, path: [*:0]const u8) bool {
+    fn matches(self: *const StagePin, path: [*:0]const u8) bool {
         return self.sameFile(path, self.completed_size);
     }
 
-    pub fn discard(self: *StagePin, path: [*:0]const u8) void {
-        if (self.sameFile(path, null)) _ = c.unlink(path);
-        self.close();
-    }
-
-    /// Chromium may rename its own file over the placeholder; bind once at completion, never again on retry.
-    pub fn complete(self: *StagePin, path: [*:0]const u8, received: u64) bool {
+    /// Bind once at completion, never again on retry.
+    fn complete(self: *StagePin, path: [*:0]const u8, received: u64) bool {
         if (self.completed_size == null) {
             const fd = c.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
             if (fd < 0) return false;
@@ -122,16 +111,34 @@ pub const StagePin = struct {
     }
 };
 
-/// The file the engine writes one download into, owned together with the proof that it is ours.
+/// Where the engine writes one download: a file in a directory only this stage made, owned with the proof of both.
+///
+/// Chromium names, renames and abandons files by rules of its own: an existing target makes it write
+/// "name (1)" beside it and gives that target's mode to the finished file, and an interruption leaves a
+/// partial file it could resume. So it is told a name that does not exist, in a directory of its own, and
+/// until the file is complete whatever is in there is ours to remove. Afterwards only that inode is.
 pub const Stage = struct {
     path: ?[:0]u8 = null,
+    /// The directory; -1 once the file left it.
+    dir: c_int = -1,
     pin: StagePin = .{},
 
-    /// Reserve a fresh `<prefix>-XXXXXX`.
+    const leaf = "/data";
+
+    /// Make a fresh directory `<prefix>-XXXXXX` for the engine to write `path` in.
     pub fn begin(self: *Stage, a: std.mem.Allocator, prefix: []const u8) !void {
-        const tmp = try std.fmt.allocPrintSentinel(a, "{s}-XXXXXX", .{prefix}, 0);
+        const tmp = try std.fmt.allocPrintSentinel(a, "{s}-XXXXXX" ++ leaf, .{prefix}, 0);
         errdefer a.free(tmp);
-        try self.pin.create(tmp);
+        const cut = tmp.len - leaf.len;
+        tmp[cut] = 0;
+        if (c.mkdtemp(tmp.ptr) == null) return error.CreateFailed;
+        const fd = c.open(tmp.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+        if (fd < 0) {
+            _ = c.rmdir(tmp.ptr);
+            return error.CreateFailed;
+        }
+        tmp[cut] = '/';
+        self.dir = fd;
         self.path = tmp;
     }
 
@@ -143,6 +150,7 @@ pub const Stage = struct {
         try self.begin(a, prefix);
     }
 
+    /// The engine finished: a file of `received` bytes is at `path`, and from here on it is the one we own.
     pub fn complete(self: *Stage, received: u64) bool {
         const p = self.path orelse return false;
         return self.pin.complete(p.ptr, received);
@@ -153,23 +161,58 @@ pub const Stage = struct {
         return self.pin.matches(p.ptr);
     }
 
+    /// `complete`, then move the file out beside its directory, so whoever consumes it leaves nothing behind
+    /// even after this stage is gone. `mode` replaces the file's own.
+    pub fn settle(self: *Stage, a: std.mem.Allocator, received: u64, mode: ?c.mode_t) !void {
+        const p = self.path orelse return error.MissingStage;
+        if (!self.complete(received)) return error.Incomplete;
+        if (self.dir < 0) return;
+        if (mode) |m| if (c.fchmod(self.pin.fd, m) != 0) return error.PublishFailed;
+        const out = try std.fmt.allocPrintSentinel(a, "{s}.data", .{p[0 .. p.len - leaf.len]}, 0);
+        errdefer a.free(out);
+        if (platform.renameNoReplace(p.ptr, out.ptr) != .ok) return error.PublishFailed;
+        self.dropDir(true);
+        a.free(p);
+        self.path = out;
+    }
+
+    fn dropDir(self: *Stage, finished: bool) void {
+        const p = self.path orelse return;
+        if (self.dir < 0) return;
+        const cut = p.len - leaf.len;
+        p[cut] = 0;
+        var named: c.struct_stat = undefined;
+        if (sameInode(self.dir, p.ptr, &named)) {
+            if (finished) _ = c.rmdir(p.ptr) else pathz.removeTree(p[0..cut]);
+        }
+        p[cut] = '/';
+        _ = c.close(self.dir);
+        self.dir = -1;
+    }
+
     /// Let go of the file and leave it where it is.
     pub fn release(self: *Stage, a: std.mem.Allocator) void {
         self.pin.close();
+        if (self.dir >= 0) _ = c.close(self.dir);
+        self.dir = -1;
         if (self.path) |p| a.free(p);
         self.path = null;
     }
 
     pub fn discard(self: *Stage, a: std.mem.Allocator) void {
-        if (self.path) |p| self.pin.discard(p.ptr);
+        const p = self.path orelse return;
+        const finished = self.pin.fd >= 0;
+        if (self.pin.sameFile(p.ptr, null)) _ = c.unlink(p.ptr);
+        self.dropDir(finished);
         self.release(a);
     }
 
-    /// Move the completed file to the first free `name` beside it; the name chosen at offer time is not a reservation.
+    /// Move the completed file to the first free `name` beside the stage; the name chosen at offer time is not a reservation.
     pub fn publish(self: *Stage, a: std.mem.Allocator, name: []const u8, received: u64) ![]u8 {
         const tmp = self.path orelse return error.MissingStage;
         if (!self.complete(received)) return error.Incomplete;
-        const dir = std.fs.path.dirname(tmp) orelse return error.BadDestination;
+        const own = std.fs.path.dirname(tmp) orelse return error.BadDestination;
+        const dir = std.fs.path.dirname(own) orelse return error.BadDestination;
         var buf: [4096]u8 = undefined;
         var z: [4096]u8 = undefined;
         for (0..100) |_| {
@@ -180,8 +223,9 @@ pub const Stage = struct {
                 a.free(owned);
                 return error.Incomplete;
             }
-            switch (@import("../util/platform.zig").renameNoReplace(tmp.ptr, target_z)) {
+            switch (platform.renameNoReplace(tmp.ptr, target_z)) {
                 .ok => {
+                    self.dropDir(true);
                     self.release(a);
                     return owned;
                 },
@@ -261,10 +305,15 @@ test "competing auto-saves keep both files and skip a dangling link" {
     defer first.discard(t.allocator);
     try second.beginBeside(t.allocator, target);
     defer second.discard(t.allocator);
+    for ([_]*Stage{ &first, &second }) |save| {
+        var engine: TestEngine = .{};
+        try engine.start(save.path.?);
+        try engine.finish(save.path.?);
+    }
     try t.expect(c.symlink("missing", target.ptr) == 0);
-    const one = try first.publish(t.allocator, "a.bin", 0);
+    const one = try first.publish(t.allocator, "a.bin", 4);
     defer t.allocator.free(one);
-    const two = try second.publish(t.allocator, "a.bin", 0);
+    const two = try second.publish(t.allocator, "a.bin", 4);
     defer t.allocator.free(two);
     try t.expect(std.mem.endsWith(u8, one, "/a (1).bin"));
     try t.expect(std.mem.endsWith(u8, two, "/a (2).bin"));
@@ -292,11 +341,9 @@ test "auto-save retry and dismissal leave a same-size replacement alone" {
         defer save.discard(t.allocator);
         const tmp = try t.allocator.dupeSentinel(u8, save.path.?, 0);
         defer t.allocator.free(tmp);
-        // Simulate Chromium replacing the empty reservation before the first publish.
-        try t.expect(c.unlink(tmp.ptr) == 0);
-        const data = c.fopen(tmp.ptr, "wb") orelse return error.CreateFailed;
-        try t.expect(c.fwrite("DATA", 1, 4, data) == 4);
-        try t.expect(c.fclose(data) == 0);
+        var engine: TestEngine = .{};
+        try engine.start(tmp);
+        try engine.finish(tmp);
         var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
         try t.expectError(error.OutOfMemory, save.publish(failing.allocator(), "save.bin", 4));
         try t.expect(c.unlink(tmp.ptr) == 0);
@@ -320,7 +367,9 @@ test "auto-save retry publishes the original completed file and releases its pin
     var save: Stage = .{};
     try save.beginBeside(t.allocator, dest);
     defer save.discard(t.allocator);
-    try t.expect(c.write(save.pin.fd, "DATA", 4) == 4);
+    var engine: TestEngine = .{};
+    try engine.start(save.path.?);
+    try engine.finish(save.path.?);
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
     try t.expectError(error.OutOfMemory, save.publish(failing.allocator(), "save.bin", 4));
     const path = try save.publish(t.allocator, "save.bin", 4);
@@ -342,7 +391,9 @@ test "unfinished and completed auto-save cleanup removes only the owned file" {
         defer save.discard(t.allocator);
         const tmp = try t.allocator.dupeSentinel(u8, save.path.?, 0);
         defer t.allocator.free(tmp);
-        try t.expect(c.write(save.pin.fd, "DATA", 4) == 4);
+        var engine: TestEngine = .{};
+        try engine.start(tmp);
+        try engine.finish(tmp);
         if (completed) {
             var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
             try t.expectError(error.OutOfMemory, save.publish(failing.allocator(), "save.bin", 4));
@@ -351,28 +402,113 @@ test "unfinished and completed auto-save cleanup removes only the owned file" {
         save.discard(t.allocator);
         try t.expect(c.fcntl(fd, c.F_GETFD) < 0);
         try t.expect(c.access(tmp.ptr, c.F_OK) != 0 and c.access(dest.ptr, c.F_OK) != 0);
+        const dir = try std.fmt.bufPrintSentinel(&buf, "{s}", .{std.fs.path.dirname(tmp).?}, 0);
+        try t.expect(c.access(dir.ptr, c.F_OK) != 0);
     }
 }
 
-test "a canceled auto-save the engine finished anyway is removed once its pin is rebound" {
+test "a stage removes only the directory it made, and a settled file outlives it" {
     const t = std.testing;
-    const td = pathz.TempDir.make("dl-cancel-race") orelse return error.SkipZigTest;
+    const td = pathz.TempDir.make("dl-stage") orelse return error.SkipZigTest;
     defer td.remove();
     var buf: [512]u8 = undefined;
-    const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
+    var stage: Stage = .{};
+    // Somebody else's directory now has the name: nothing in it is ours.
+    try stage.begin(t.allocator, try std.fmt.bufPrint(&buf, "{s}/s", .{td.path()}));
+    const path = try t.allocator.dupeSentinel(u8, stage.path.?, 0);
+    defer t.allocator.free(path);
+    const dir = try t.allocator.dupeSentinel(u8, std.fs.path.dirname(path).?, 0);
+    defer t.allocator.free(dir);
+    const away = try std.fmt.bufPrintSentinel(&buf, "{s}/away", .{td.path()}, 0);
+    try t.expect(c.rename(dir.ptr, away.ptr) == 0 and c.mkdir(dir.ptr, 0o700) == 0);
+    var theirs: TestEngine = .{};
+    try theirs.start(path);
+    stage.discard(t.allocator);
+    try expectBytes(path.ptr, "DATA");
+    pathz.removeTree(dir);
+    try t.expectEqual(@as(c_int, 0), c.rmdir(away.ptr));
+
+    // Settled, the file is all there is, under the mode asked for.
+    try stage.begin(t.allocator, try std.fmt.bufPrint(&buf, "{s}/s", .{td.path()}));
+    var engine: TestEngine = .{};
+    try engine.start(stage.path.?);
+    try engine.finish(stage.path.?);
+    try t.expectError(error.Incomplete, stage.settle(t.allocator, 5, null));
+    stage.discard(t.allocator);
+    try stage.begin(t.allocator, try std.fmt.bufPrint(&buf, "{s}/s", .{td.path()}));
+    try engine.start(stage.path.?);
+    try engine.finish(stage.path.?);
+    try stage.settle(t.allocator, 4, 0o600);
+    var st: c.struct_stat = undefined;
+    try t.expectEqual(@as(c_int, 0), c.stat(stage.path.?.ptr, &st));
+    try t.expectEqual(@as(c_uint, 0o600), @as(c_uint, @intCast(st.st_mode)) & 0o777);
+    try t.expect(stage.matches());
+    const settled = try std.fmt.bufPrintSentinel(&buf, "{s}", .{stage.path.?}, 0);
+    stage.release(t.allocator);
+    try expectBytes(settled.ptr, "DATA");
+    // Its reader consumes it, and nothing is left.
+    try t.expect(c.unlink(settled.ptr) == 0);
+    try t.expectEqual(@as(c_int, 0), c.rmdir((try std.fmt.bufPrintSentinel(&buf, "{s}", .{td.path()}, 0)).ptr));
+}
+
+/// What Chromium 158 does with a target path (`download_file_impl.cc`, `download_file_utils.cc`), for tests:
+/// partial data goes to a uniquified sibling when the target exists, and the finished file is renamed over the
+/// target and takes the mode of whatever it replaced.
+pub const TestEngine = struct {
+    buf: [512]u8 = undefined,
+    partial: [:0]const u8 = "",
+
+    pub fn start(self: *TestEngine, target: [:0]const u8) !void {
+        const taken = c.access(target.ptr, c.F_OK) == 0;
+        self.partial = try std.fmt.bufPrintSentinel(&self.buf, "{s}{s}", .{ target, if (taken) " (1)" else "" }, 0);
+        const f = c.fopen(self.partial.ptr, "wb") orelse return error.CreateFailed;
+        defer _ = c.fclose(f);
+        if (c.fwrite("DATA", 1, 4, f) != 4) return error.WriteFailed;
+    }
+
+    pub fn finish(self: *TestEngine, target: [:0]const u8) !void {
+        var replaced: c.struct_stat = undefined;
+        const over = c.stat(target.ptr, &replaced) == 0;
+        if (c.rename(self.partial.ptr, target.ptr) != 0) return error.RenameFailed;
+        if (over) _ = c.chmod(target.ptr, replaced.st_mode & 0o7777);
+    }
+};
+
+test "an interrupted download leaves nothing of the engine's behind" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("dl-partial") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
     var save: Stage = .{};
-    try save.beginBeside(t.allocator, dest);
-    defer save.discard(t.allocator);
-    const tmp = try t.allocator.dupeSentinel(u8, save.path.?, 0);
-    defer t.allocator.free(tmp);
-    // Chromium renames its finished file over the empty reservation.
-    var engine_buf: [512]u8 = undefined;
-    const engine = try std.fmt.bufPrintSentinel(&engine_buf, "{s}/save.bin.crdownload", .{td.path()}, 0);
-    const data = c.fopen(engine.ptr, "wb") orelse return error.CreateFailed;
-    try t.expect(c.fwrite("DATA", 1, 4, data) == 4);
-    try t.expect(c.fclose(data) == 0);
-    try t.expect(c.rename(engine.ptr, tmp.ptr) == 0);
-    try t.expect(save.complete(4));
+    try save.beginBeside(t.allocator, try std.fmt.bufPrint(&buf, "{s}/save.bin", .{td.path()}));
+    var engine: TestEngine = .{};
+    try engine.start(save.path.?);
     save.discard(t.allocator);
-    try t.expect(c.access(tmp.ptr, c.F_OK) != 0 and c.access(dest.ptr, c.F_OK) != 0);
+    // Only an empty directory can be removed.
+    const z = try std.fmt.bufPrintSentinel(&buf, "{s}", .{td.path()}, 0);
+    try t.expectEqual(@as(c_int, 0), c.rmdir(z.ptr));
+}
+
+test "a published download has the mode of any new file" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("dl-mode") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    const plain = try std.fmt.bufPrintSentinel(&buf, "{s}/plain", .{td.path()}, 0);
+    const f = c.fopen(plain.ptr, "wb") orelse return error.CreateFailed;
+    _ = c.fclose(f);
+    var want: c.struct_stat = undefined;
+    try t.expectEqual(@as(c_int, 0), c.stat(plain.ptr, &want));
+    var save: Stage = .{};
+    try save.beginBeside(t.allocator, plain);
+    defer save.discard(t.allocator);
+    var engine: TestEngine = .{};
+    try engine.start(save.path.?);
+    try engine.finish(save.path.?);
+    const path = try save.publish(t.allocator, "save.bin", 4);
+    defer t.allocator.free(path);
+    var got: c.struct_stat = undefined;
+    const z = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
+    try t.expectEqual(@as(c_int, 0), c.stat(z.ptr, &got));
+    try t.expectEqual(want.st_mode & 0o777, got.st_mode & 0o777);
 }

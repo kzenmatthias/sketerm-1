@@ -4235,6 +4235,37 @@ test "helper loss removes unfinished local staging but leaves completed delivery
     }
 }
 
+test "a canceled download leaves no file, whichever side won the race" {
+    const t = std.testing;
+    const policy = @import("../web/download.zig");
+    // The helper turns a completion it already canceled into a failure; a
+    // cancel it never saw in time still reports `done`.
+    for ([_]bool{ true, false }) |failed| {
+        const dir = @import("../util/pathz.zig").TempDir.make("dl-cancel") orelse return error.SkipZigTest;
+        defer dir.remove();
+        var cl: Client = .{};
+        var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
+        defer face.downloads.deinit(t.allocator);
+        defer for (face.downloads.items) |d| d.free(t.allocator);
+        var buf: [512]u8 = undefined;
+        const dest = try std.fmt.bufPrint(&buf, "{s}/a.bin", .{dir.path()});
+        face.recordFailedRequest(1, dest, "about:blank", "");
+        const d = face.downloads.items[0];
+        d.id = 7;
+        d.auto = true;
+        d.state = .downloading;
+        try d.stage.beginBeside(t.allocator, dest);
+        var engine: policy.TestEngine = .{};
+        try engine.start(d.stage.path.?);
+        try engine.finish(d.stage.path.?);
+        d.canceled = true;
+        face.onDownloadProgress(.{ .view = 0, .id = 7, .received = 4, .total = 4, .done = @intFromBool(!failed), .failed = @intFromBool(failed), .interrupt_reason = if (failed) 40 else 0 });
+        try t.expectEqual(@as(usize, 0), face.downloads.items.len);
+        const z = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir.path()}, 0);
+        try t.expectEqual(@as(c_int, 0), c.rmdir(z.ptr));
+    }
+}
+
 test "download and PDF file URIs preserve reserved filename characters" {
     const path = "/tmp/report#1? 100%.pdf";
     const file = c.g_file_new_for_path(path) orelse return error.OutOfMemory;

@@ -12170,6 +12170,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (cl.dl_done != 1) fail("stage 22j2: the asked-for download ended failed");
         if (cl.dl_prog_req != ASKED_REQ)
             fail("stage 22j2: the progress frame did not carry the request id");
+        // The mode a GUI stage relies on: a target that did not exist gets the umask's, not a temp file's 0600.
+        var asked_st: c.struct_stat = undefined;
+        const mask = c.umask(0o022);
+        _ = c.umask(mask);
+        if (c.stat(asked_path.ptr, &asked_st) != 0 or asked_st.st_mode & 0o777 != 0o666 & ~mask)
+            fail("stage 22j2: the downloaded file does not have the mode of any new file");
         const af = c.fopen(asked_path.ptr, "rb") orelse fail("stage 22j2: no file at the decided path");
         var agot: [64]u8 = @splat(0);
         const an = c.fread(&agot, 1, agot.len, af);
