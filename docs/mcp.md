@@ -424,7 +424,9 @@ It replaces the tar + `scp_put` per host + unpack per host loop.
   an empty path, a target that exists as a file, a local target nested
   with `local_dir`, the same destination twice, and (tar mode) a path
   that is a file on one side and a directory on the other. Symlinks in
-  `local_dir` are copied as links and never followed.
+  `local_dir` are copied as links and never followed, and a link at the
+  destination is replaced, never written through, also where it points to
+  a directory.
 - **dry_run** changes and creates nothing; each target reports what it
   would send and delete (`sent`/`deleted`) and the text lane lists the
   first paths.

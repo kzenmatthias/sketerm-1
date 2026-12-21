@@ -603,7 +603,8 @@ pub fn inspectScript(arena: Allocator, path: []const u8, manifest: bool, create:
 
 /// The tar-mode apply, reading the archive on stdin: extract into a fresh
 /// staging dir inside the target, verify EVERY staged file's sha256
-/// against the control file before anything lands, then apply in order;
+/// against the control file before anything lands, then apply in order; a
+/// link to a directory is removed first, or `mv` would land inside it;
 /// keep-newer leaves a destination modified after the staged copy
 /// (`find -newer`, the portable test). `self_name` is this script's remote
 /// copy in the home (see `selfName`), removed first.
@@ -637,6 +638,7 @@ pub fn applyScript(arena: Allocator, path: []const u8, nonce: []const u8, keep_n
         \\    if [ -d "$d" ] && [ ! -L "$d" ]; then echo "SKA_CONFLICT $r"; continue; fi
         \\    if [ "$K" = 1 ] && [ "$k" = V ] && [ -e "$d" ] && [ -n "$(find "$d" -prune -newer "$src" 2>/dev/null)" ]; then echo "SKA_KEPT $r"; continue; fi
         \\    [ "$k" = V ] && chmod "$m" "$src"
+        \\    if [ -L "$d" ] && [ -d "$d" ]; then rm -f "$d"; fi
         \\    if mv -f "$src" "$d"; then echo "SKA_SENT $r"; else echo "SKA_MVFAIL $r"; fi ;;
         \\  X) if [ -d "$P/$r" ] && [ ! -L "$P/$r" ]; then rmdir "$P/$r" 2>/dev/null && echo "SKA_DEL $r"; else rm -f "$P/$r" && echo "SKA_DEL $r"; fi ;;
         \\  esac
@@ -1071,4 +1073,40 @@ test "redirectArgv and remoteFileLine keep the script off the remote shell's par
     const line = try remoteFileLine(ar, "echo 'x'\n", ".sk_sync_1.sh");
     try t.expect(std.mem.indexOfScalar(u8, line, '\'') == null);
     try t.expect(std.mem.endsWith(u8, line, "| base64 -d > ~/.sk_sync_1.sh; sh ~/.sk_sync_1.sh"));
+}
+
+test "the apply script replaces a link to a directory, never writes through it" {
+    const pathz = @import("../util/pathz.zig");
+    if (!pathz.executableOnPath("tar") or !pathz.executableOnPath("sha256sum")) return error.SkipZigTest;
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const td = pathz.TempDir.make("syncapply") orelse return error.SkipZigTest;
+    defer td.remove();
+    const sh = struct {
+        fn f(al: Allocator, comptime fmt: []const u8, args: anytype) !void {
+            const z = try al.dupeSentinel(u8, try std.fmt.allocPrint(al, fmt, args), 0);
+            if (c.system(z.ptr) != 0) return error.ShellFailed;
+        }
+    }.f;
+    // Here `latest` and `cfg` are a link and a file; there both are links to
+    // directories, and `real` is a directory that must never be removed.
+    try sh(ar, "cd {s} && mkdir src dst dst/v1 dst/v2 dst/real && ln -s v2 src/latest && echo new > src/cfg && ln -s v1 dst/latest && ln -s v1 dst/cfg && echo keep > dst/real/keep", .{td.path()});
+    const root = try std.fmt.allocPrint(ar, "{s}/src", .{td.path()});
+    const w = try walkLocal(ar, root, .{}, true);
+    var remote: std.StringHashMapUnmanaged(Remote) = .empty;
+    const other = hexSha("v1\n");
+    try remote.put(ar, "latest", .{ .kind = .link, .mtime = 1, .sha = &other });
+    try remote.put(ar, "cfg", .{ .kind = .link, .mtime = 1, .sha = &other });
+    const plan = try diff(ar, w, &remote, .{}, false, false);
+    try t.expectEqual(@as(usize, 2), plan.send.len);
+    const tar_path = try std.fmt.allocPrint(ar, "{s}/x.tar", .{td.path()});
+    try writeTar(ar, tar_path, root, plan, std.math.maxInt(i64));
+    const script = try applyScript(ar, try std.fmt.allocPrint(ar, "{s}/dst", .{td.path()}), "0123abcd", false, null);
+    const out_path = try std.fmt.allocPrint(ar, "{s}/out", .{td.path()});
+    try sh(ar, "{s}", .{(try redirectArgv(ar, &.{ "sh", "-c", script }, tar_path, out_path))[2]});
+    const applied = try parseApply(ar, try @import("../util/readfile.zig").cappedAlloc(ar, out_path, 1 << 20));
+    try t.expect(applied.done and applied.err == null);
+    try t.expectEqual(@as(usize, 2), applied.sent.items.len);
+    try sh(ar, "cd {s}/dst && test \"$(readlink latest)\" = v2 && test ! -L cfg && test \"$(cat cfg)\" = new && test -z \"$(ls v1)\" && test -z \"$(ls v2)\" && test -f real/keep", .{td.path()});
 }
