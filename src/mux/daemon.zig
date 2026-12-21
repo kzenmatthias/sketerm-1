@@ -7147,6 +7147,7 @@ pub const Daemon = struct {
             .untrusted = s.isCast(),
             .session_name = s.name,
             .kitty_drop_warned = &s.kitty_drop_warned,
+            .watched = self.viewerCount(s) > 0,
         };
     }
 
@@ -7206,14 +7207,7 @@ pub const Daemon = struct {
         if (!broadcast) return;
         // Real terminal output this drain → the session is active now.
         s.last_activity_ms = nowMs();
-        var any_attached = false;
-        for (self.clients.items) |cl| {
-            if (terminalViewer(cl, s)) {
-                any_attached = true;
-                break;
-            }
-        }
-        if (any_attached) self.sampleForeground(s);
+        if (total_events.watched) self.sampleForeground(s);
         publish: {
             if (total_events.serialization_failed) {
                 for (self.clients.items) |cl| self.requireSnapshot(cl, s);
@@ -7227,7 +7221,7 @@ pub const Daemon = struct {
                 log.warn("event sequence exhausted; snapshot resync scheduled (session '{s}')", .{s.name});
                 break :publish;
             };
-            if (!any_attached) {
+            if (!total_events.watched) {
                 s.seq = next_seq;
                 break :publish;
             }
@@ -7776,6 +7770,9 @@ pub const EventCollector = struct {
     screen: *Screen,
     writer: wire.Writer,
     count: u32 = 0,
+    /// Someone will receive this batch. Unwatched output is applied and
+    /// counted (the sequence must advance) but not serialized.
+    watched: bool = true,
     /// The current batch cannot be represented as a contiguous event stream,
     /// or not in one frame every peer reads; a snapshot replaces it.
     serialization_failed: bool = false,
@@ -7904,7 +7901,9 @@ pub const EventCollector = struct {
             .execute => |b| r.feedControl(b, self.wall_ms),
             else => {},
         };
-        if (!self.serialization_failed) {
+        if (!self.watched) {
+            self.count += 1;
+        } else if (!self.serialization_failed) {
             const fits = if (self.writer.putEvent(fwd)) |_| self.writer.buf.items.len <= wire.MAX_EVENTS_BODY else |_| false;
             if (fits) {
                 self.count += 1;
@@ -8403,6 +8402,29 @@ test "untrusted ingestion drops file-medium kitty APCs without reading the file"
     try t.expectEqual(@as(u32, 0), batch.count);
     // Untrusted content never reached the filesystem: the file lives.
     try t.expectEqual(@as(c_int, 0), c.access(@ptrCast(&tmpl), c.F_OK));
+}
+
+test "output nobody watches advances the sequence without being serialized" {
+    const t = std.testing;
+    const harness = try EventIngestTestHarness.init(t.allocator);
+    defer harness.deinit();
+    for (&harness.clients) |*cl| cl.attached = null;
+    var batch = harness.daemon.ingestBegin(&harness.session);
+    ingestBytes(&harness.session, &batch, "\x1b[1mhi\r\n");
+    const events = batch.count;
+    try t.expect(events > 1);
+    try t.expectEqual(@as(usize, 0), batch.writer.buf.capacity);
+    harness.daemon.ingestFinish(&harness.session, &batch, true);
+    try t.expectEqual(@as(u64, events), harness.session.seq);
+    try t.expectEqual(@as(u32, 'h'), harness.screen.active[0].cells[0].rune);
+
+    // A viewer from here on continues at exactly that sequence.
+    harness.clients[0].attached = &harness.session;
+    var next_batch = harness.daemon.ingestBegin(&harness.session);
+    ingestBytes(&harness.session, &next_batch, "x");
+    harness.daemon.ingestFinish(&harness.session, &next_batch, true);
+    const summary = try expectEventFrames(t.allocator, &harness.clients[0], events, events + 1, "x");
+    try t.expectEqual(EventIngestFrameSummary{ .events = 1 }, summary);
 }
 
 test "one client frame allocation failure snapshots only that client" {
