@@ -83,7 +83,7 @@ pub fn handleAppA11y(self: *Daemon, cl: *Client, payload: []const u8) void {
             if (done)
                 cl.queueJson(.app_a11y_tree, .{ .ok = true })
             else
-                cl.queueJson(.app_a11y_tree, .{ .@"error" = "a11y op failed (node gone, interface unsupported, or bus error)" });
+                cl.queueJson(.app_a11y_tree, .{ .@"error" = "a11y op failed (node gone, interface unsupported, the app refused it: an insensitive widget or no such action, or a bus error)" });
             return;
         }
     }

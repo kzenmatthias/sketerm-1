@@ -343,7 +343,8 @@ pub const Hub = struct {
 
     /// org.a11y.atspi.Action.DoAction(index) on the node `id` (a tree
     /// "id" value). Index 0 is the toolkit's default action (press /
-    /// activate / toggle). False on any failure.
+    /// activate / toggle). False on any failure, and when the toolkit
+    /// answers that it did not act (an insensitive widget, no such index).
     pub fn doAction(self: *Hub, allocator: std.mem.Allocator, id: []const u8, index: i32) bool {
         var path_buf: [256]u8 = undefined;
         const ref = splitId(id, &path_buf) orelse return false;
@@ -352,7 +353,7 @@ pub const Hub = struct {
         var bw = dbus.Writer.init(allocator);
         defer bw.deinit();
         bw.putI32(index) catch return false;
-        const r = bus.call(.{
+        return bus.accepted(.{
             .mtype = .method_call,
             .path = ref.path,
             .interface = "org.a11y.atspi.Action",
@@ -360,9 +361,7 @@ pub const Hub = struct {
             .destination = ref.dest,
             .signature = "i",
             .body = bw.buf.items,
-        }) catch return false;
-        allocator.free(r.body);
-        return true;
+        });
     }
 
     /// org.a11y.atspi.EditableText.SetTextContents on node `id` —
@@ -376,7 +375,7 @@ pub const Hub = struct {
         var bw = dbus.Writer.init(allocator);
         defer bw.deinit();
         bw.putString(text) catch return false;
-        const r = bus.call(.{
+        return bus.accepted(.{
             .mtype = .method_call,
             .path = ref.path,
             .interface = "org.a11y.atspi.EditableText",
@@ -384,9 +383,7 @@ pub const Hub = struct {
             .destination = ref.dest,
             .signature = "s",
             .body = bw.buf.items,
-        }) catch return false;
-        allocator.free(r.body);
-        return true;
+        });
     }
 
     /// org.a11y.atspi.Text state of node `id`: full text (owned by the
@@ -789,7 +786,42 @@ const Conn = struct {
     fn call(self: *Conn, msg_in: dbus.Message) !dbus.Message {
         return self.client.call(msg_in, self.deadline_ms);
     }
+
+    /// Call a method whose reply is one boolean, "it was done". A reply
+    /// without one counts as done.
+    fn accepted(self: *Conn, msg: dbus.Message) bool {
+        const r = self.call(msg) catch return false;
+        defer self.client.allocator.free(r.body);
+        var rd = dbus.Reader.init(r.body);
+        return (rd.u32v() catch 1) != 0;
+    }
 };
+
+test "an action the toolkit answers false to was not performed" {
+    const t = std.testing;
+    for ([_]struct { body: []const u8, done: bool }{
+        .{ .body = &.{ 0, 0, 0, 0 }, .done = false },
+        .{ .body = &.{ 1, 0, 0, 0 }, .done = true },
+        .{ .body = &.{}, .done = true },
+    }) |case| {
+        var pair: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer _ = c.close(pair[1]);
+        var conn = Conn{ .client = .{ .allocator = t.allocator, .fd = pair[0] }, .deadline_ms = nowMs() + 2_000 };
+        defer conn.deinit();
+        // The reply waits in the socket: the call's serial is the client's next.
+        const reply = try dbus.marshal(t.allocator, .{
+            .mtype = .method_return,
+            .serial = 1,
+            .reply_serial = conn.client.serial,
+            .signature = if (case.body.len > 0) "b" else null,
+            .body = case.body,
+        });
+        defer t.allocator.free(reply);
+        try t.expectEqual(@as(isize, @intCast(reply.len)), c.write(pair[1], reply.ptr, reply.len));
+        try t.expectEqual(case.done, conn.accepted(.{ .mtype = .method_call, .path = "/a", .member = "DoAction" }));
+    }
+}
 
 // ── recursive tree serializer ───────────────────────────────────
 
