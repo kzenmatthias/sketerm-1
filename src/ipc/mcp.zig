@@ -28,6 +28,8 @@ pub const png_util = @import("../util/png.zig");
 pub const mcpassets = @import("mcpassets.zig");
 pub const mcpfilter = @import("mcpfilter.zig");
 pub const strz = @import("../util/strz.zig");
+const pathz = @import("../util/pathz.zig");
+const readfile = @import("../util/readfile.zig");
 const argcheck = @import("argcheck.zig");
 const mcp_tools = @import("mcp_tools.zig");
 pub const panelstore = @import("panelstore.zig");
@@ -2351,20 +2353,15 @@ pub fn paneScreenshotPng(
     backend: Backend,
     pane: ?u32,
 ) !union(enum) { png: []const u8, err: []const u8 } {
-    const path_z = std.fmt.allocPrint(arena, "/tmp/sketerm-shot-{d}-{d}.png\x00", .{ c.getpid(), backend.nowMs(backend.ctx) }) catch return error.OutOfMemory;
-    const path = path_z[0 .. path_z.len - 1];
+    // A private directory, removed on every way out: a GUI that answers after
+    // the caller gave up then has nowhere to leave the picture.
+    const dir = pathz.TempDir.make("shot") orelse return .{ .err = "cannot create a temporary directory for the screenshot" };
+    defer dir.remove();
+    const path = try std.fmt.allocPrint(arena, "{s}/pane.png", .{dir.path()});
     const reply = try ipcParsed(arena, backend, .{ .cmd = "screenshot", .pane = pane, .data = path });
     if (!reply.ok) return .{ .err = reply.err };
-    const f = c.fopen(path_z.ptr, "rb") orelse return .{ .err = "screenshot file vanished" };
-    defer _ = c.fclose(f);
-    _ = c.fseek(f, 0, c.SEEK_END);
-    const len: usize = @intCast(@max(0, c.ftell(f)));
-    _ = c.fseek(f, 0, c.SEEK_SET);
-    const buf = arena.alloc(u8, len) catch return error.OutOfMemory;
-    const rd = c.fread(buf.ptr, 1, len, f);
-    _ = c.unlink(path_z.ptr);
-    if (rd != len) return .{ .err = "short read of screenshot" };
-    return .{ .png = buf };
+    const png = readfile.cappedAlloc(arena, path, 256 << 20) catch return .{ .err = "the screenshot file could not be read" };
+    return .{ .png = png };
 }
 
 pub fn objInt(v: ?std.json.Value, key: []const u8) i64 {
@@ -3394,4 +3391,45 @@ test "a trace line cut inside a character is still logged as text" {
     const entry = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), text, .{});
     if (entry.object.get("line").? != .string) return error.LineIsNotAString;
     try t.expectEqual(McpLog.LINE_MAX - 1, entry.object.get("line").?.string.len);
+}
+
+test "a pane screenshot leaves no file behind, however late the GUI writes it" {
+    const t = std.testing;
+    // A GUI that writes the PNG but whose answer never arrives, and then
+    // writes it once more after the caller gave up.
+    const Late = struct {
+        path: [256]u8 = undefined,
+        len: usize = 0,
+
+        fn write(self: *@This()) void {
+            @import("../util/atomicwrite.zig").writeFile(self.path[0..self.len], "png", 0o600) catch {};
+        }
+        fn talk(ctx: *anyopaque, _: std.mem.Allocator, line: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const at = (std.mem.indexOf(u8, line, "\"data\":\"") orelse return error.NoPath) + 8;
+            const path = line[at..std.mem.indexOfScalarPos(u8, line, at, '"').?];
+            @memcpy(self.path[0..path.len], path);
+            self.len = path.len;
+            self.write();
+            return error.Timeout;
+        }
+    };
+    var late = Late{};
+    var fake = FakeBackend{ .responses = &.{}, .allocator = t.allocator };
+    var backend = fake.backend();
+    backend.ctx = @ptrCast(&late);
+    backend.talk = Late.talk;
+    backend.nowMs = struct {
+        fn f(_: *anyopaque) i64 {
+            return 1;
+        }
+    }.f;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    try t.expectError(error.Timeout, paneScreenshotPng(arena_state.allocator(), backend, 1));
+    try t.expect(late.len > 0);
+    late.write();
+    const left = mcp_term.fileSize(late.path[0..late.len]);
+    @import("../util/pathz.zig").unlinkPath(late.path[0..late.len]);
+    try t.expectEqual(@as(?u64, null), left);
 }
