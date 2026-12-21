@@ -63,6 +63,14 @@ fn drawsOnBlank(cell: Cell, pool: *const Pool) bool {
     return pool.get(cell.style_ref).drawsOnBlank();
 }
 
+/// Nothing on the row to keep, by the rule `trimKeeping` applies.
+pub fn isBlankRow(cells: []const Cell, pool: *const Pool) bool {
+    for (cells) |cell| {
+        if (cell.rune != 0 or drawsOnBlank(cell, pool)) return false;
+    }
+    return true;
+}
+
 /// Exclude the structural blank left when a wide pair wrapped early.
 pub fn logicalRowLen(rows: []const Line, row: usize, pool: *const Pool) usize {
     const cells = rows[row].cells;

@@ -764,7 +764,7 @@ test "saved cursors resize with their own buffers and RIS clears both" {
     h.feed("\x1b[?1048l!");
     try h.expectLine(2, "away!");
     h.feed("\x1b[?1049l!");
-    try h.expectLine(0, "main!");
+    try h.expectLine(1, "main!");
     h.feed("\x1b[?47h\x1bc\x1b8");
     try h.expectCursor(0, 0);
     h.feed("\x1b[?47l\x1b8");

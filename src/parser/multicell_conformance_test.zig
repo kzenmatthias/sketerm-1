@@ -223,6 +223,7 @@ test "scrolling a region and resizing keep marks on surviving cells" {
     try std.testing.expectEqual(@as(usize, 4), h.screen.clusters.count());
     h.select(0, 0, 4, 1);
     try h.expectSelection("a\u{301}\n\nc\u{303}\nd\u{304}\ne\u{305}");
+    h.feed("\x1b[5;1H");
     try h.screen.resize(6, 3);
     h.select(0, 0, 2, 1);
     try h.expectSelection("c\u{303}\nd\u{304}\ne\u{305}");

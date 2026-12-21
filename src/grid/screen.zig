@@ -553,10 +553,11 @@ pub const Screen = struct {
         link_id: u8 = 0,
         overstrike: bool = false,
 
-        fn resizeClipped(self: *SavedCursor, old_cols: u16, cols: u16, dropped: u16) void {
-            if (self.pending_wrap and self.row >= dropped and cols > old_cols) self.col = old_cols;
-            if (cols != old_cols or self.row < dropped) self.pending_wrap = false;
-            self.row -|= dropped;
+        fn resizeClipped(self: *SavedCursor, old_cols: u16, cols: u16, rows: u16, dropped: u16) void {
+            const kept = self.row >= dropped and self.row - dropped < rows;
+            if (self.pending_wrap and kept and cols > old_cols) self.col = old_cols;
+            if (cols != old_cols or !kept) self.pending_wrap = false;
+            self.row = @min(self.row -| dropped, rows -| 1);
             self.col = @min(self.col, cols -| 1);
         }
     };
@@ -1573,10 +1574,12 @@ pub const Screen = struct {
         const reflow_main = cols_changed and !self.use_alt;
 
         // ── Stage ────────────────────────────────────────────────
+        const main_drop = self.mainShrinkDrop(new_rows);
+        const alt_drop = self.rows -| new_rows;
         var staged_active: ?StagedBuffer = null;
         errdefer if (staged_active) |*s| s.abort(self.allocator);
         if (!reflow_main) {
-            staged_active = try StagedBuffer.stage(self.allocator, self.active, new_cols, new_rows);
+            staged_active = try StagedBuffer.stage(self.allocator, self.active, main_drop, new_cols, new_rows);
         }
 
         // Tab stops are the one piece the commit phase cannot roll back,
@@ -1591,7 +1594,7 @@ pub const Screen = struct {
         if (self.alt) |alt_buf| {
             // The alt buffer always truncates/pads — apps that use it
             // handle their own resize.
-            staged_alt = try StagedBuffer.stage(self.allocator, alt_buf, new_cols, new_rows);
+            staged_alt = try StagedBuffer.stage(self.allocator, alt_buf, alt_drop, new_cols, new_rows);
         }
 
         // While the alternate screen is active, the main buffer is resized
@@ -1639,21 +1642,18 @@ pub const Screen = struct {
             };
         } else {
             const surviving = if (self.use_alt) staged_alt.?.rows else staged_active.?.rows;
-            const shift: i32 = self.rows -| new_rows;
-            self.shiftClusterRows(0, self.rows -| 1, -shift, surviving);
+            const drop = if (self.use_alt) alt_drop else main_drop;
+            self.shiftClusterRows(0, self.rows -| 1, -@as(i32, drop), surviving);
             // A wider alt buffer exposes the insertion point that used to
             // sit just past the margin. Keep the final glyph intact.
-            if (self.pending_wrap and self.row >= shift and new_cols > self.cols) self.col = self.cols;
-            if (cols_changed or self.row < shift) self.pending_wrap = false;
-            self.saved.resizeClipped(self.cols, new_cols, self.rows -| new_rows);
-            // The shrink branch drops rows from the TOP and shifts
-            // surviving content up — move the cursor with its line, or it
-            // ends up pointing rows below the content it was on (the
-            // clamp below alone is not enough).
-            if (new_rows < self.rows) {
-                const drop = self.rows - new_rows;
-                self.row -|= drop;
-            }
+            if (self.pending_wrap and self.row >= drop and new_cols > self.cols) self.col = self.cols;
+            if (cols_changed or self.row < drop) self.pending_wrap = false;
+            self.saved.resizeClipped(self.cols, new_cols, new_rows, main_drop);
+            // Dropped rows leave off the TOP and shift surviving content
+            // up — move the cursor with its line, or it ends up pointing
+            // rows below the content it was on (the clamp below alone is
+            // not enough).
+            self.row -|= drop;
             // `self.active` is ALWAYS the main buffer: `toggleAltScreen`
             // flips `use_alt` and reads through `buf()`, it never swaps
             // this slot. So rows shifted off its top belong in scrollback
@@ -1666,7 +1666,7 @@ pub const Screen = struct {
             staged_active = null;
         }
         if (staged_alt) |*staged| {
-            if (self.alt_saved) |*alt_saved| alt_saved.resizeClipped(self.cols, new_cols, self.rows -| new_rows);
+            if (self.alt_saved) |*alt_saved| alt_saved.resizeClipped(self.cols, new_cols, new_rows, alt_drop);
             var alt_mut = self.alt.?;
             staged.commit(self, &alt_mut, false);
             self.alt = alt_mut;
@@ -1682,6 +1682,21 @@ pub const Screen = struct {
         if (self.col >= new_cols) self.col = if (new_cols == 0) 0 else new_cols - 1;
         self.dirty = true;
         if (self.in_band_resize) self.sendResizeReport();
+    }
+
+    /// Main-buffer rows a height-only shrink scrolls out at the top: what
+    /// no longer fits once the blank rows below the text are given up,
+    /// but never the cursor's own row. `reflowMain` keeps the same rows.
+    /// Under the alternate screen the main cursor may be unknown (DECSET
+    /// 47 saves none), so there all the text is kept.
+    fn mainShrinkDrop(self: *const Screen, new_rows: u16) u16 {
+        const reflow = @import("reflow.zig");
+        const cursor: ?u16 = if (!self.use_alt) self.row else if (self.saved.explicit) self.saved.row else null;
+        const min_used: usize = if (cursor) |row| @as(usize, row) + 1 else 0;
+        var used = self.active.len;
+        while (used > min_used and reflow.isBlankRow(self.active[used - 1].cells, self.pool)) used -= 1;
+        const drop: u16 = @intCast(used -| new_rows);
+        return if (self.use_alt) drop else @min(drop, self.row);
     }
 
     /// Soft-wrap reflow of scrollback + active. Assumes self.use_alt
@@ -1756,14 +1771,11 @@ pub const Screen = struct {
             break :blk reflow.cursorAfterRechunk(logicals.items, all_rows, pos, saved_wrap, new_cols);
         } else null;
 
-        // The active screen is the bottom new_rows of all_rows; pad
+        // The active screen is the bottom new_rows of all_rows, or fewer
+        // from the bottom when the cursor's row would scroll out; pad
         // with blank rows if there are fewer logical rows than fit.
-        var sb_rows: usize = 0;
-        var active_first: usize = 0;
-        if (all_rows.len > new_rows) {
-            sb_rows = all_rows.len - new_rows;
-            active_first = sb_rows;
-        }
+        const sb_rows = @min(all_rows.len -| new_rows, new_pos.row);
+        const active_first = sb_rows;
 
         // Build the complete active replacement before transferring any
         // ownership out of the current Screen.
@@ -1842,7 +1854,7 @@ pub const Screen = struct {
 
         // Staged before the retained images are re-anchored in place, so
         // a failure here leaves both exactly as they were.
-        var staged_tiles = try self.stageReflowedTiles(combined.items, logicals.items, all_rows, sb_rows, new_cols);
+        var staged_tiles = try self.stageReflowedTiles(combined.items, logicals.items, all_rows, sb_rows, new_rows, new_cols);
         errdefer staged_tiles.deinit();
         try self.reanchorRetainedImages(combined.items, logicals.items, all_rows, sb_rows, new_rows, new_cols);
         self.ph_tiles.deinit();
@@ -1856,7 +1868,8 @@ pub const Screen = struct {
         if (new_saved) |pos| {
             self.saved.row = @intCast(@min(pos.row -| sb_rows, new_rows -| 1));
             self.saved.col = if (pos.row < sb_rows) 0 else pos.col;
-            self.saved.pending_wrap = pos.row >= sb_rows and pos.pending_wrap and (self.saved.autowrap or saved_wrap);
+            self.saved.pending_wrap = pos.row >= sb_rows and pos.row - sb_rows < new_rows and
+                pos.pending_wrap and (self.saved.autowrap or saved_wrap);
         }
         if (self.last_print_cp != 0) self.movePrintBase(probes[count].activeKey(new_active, sb_rows));
         if (self.ph_last != null) self.moveLastPlaceholder(probes[used - 1].activeKey(new_active, sb_rows));
@@ -1980,13 +1993,14 @@ pub const Screen = struct {
     /// The placeholder tile table re-keyed onto the reflowed rows, built
     /// off to the side. Tiles of lines outside the reflow (the alternate
     /// screen) keep their keys; tiles whose line fell out of the kept
-    /// scrollback are dropped.
+    /// scrollback, or off the bottom, are dropped.
     fn stageReflowedTiles(
         self: *Screen,
         combined: []const Line,
         logicals: []const @import("reflow.zig").Logical,
         all_rows: []const Line,
         sb_rows: usize,
+        new_rows: u16,
         new_cols: u16,
     ) !std.AutoHashMap(PlaceholderKey, PlaceholderTile) {
         var staged = std.AutoHashMap(PlaceholderKey, PlaceholderTile).init(self.allocator);
@@ -2008,7 +2022,7 @@ pub const Screen = struct {
         const first_kept = sb_rows - @min(sb_rows, self.scrollback_capacity);
         for (probes, tiles) |p, tile| {
             const key: PlaceholderKey = if (p.dest_row) |row| key: {
-                if (row < first_kept) continue;
+                if (row < first_kept or row >= sb_rows + new_rows) continue;
                 break :key .{ .line_id = all_rows[row].id, .col = p.dest_col };
             } else .{ .line_id = p.line_id, .col = p.col };
             staged.putAssumeCapacity(key, tile);
@@ -2038,13 +2052,10 @@ pub const Screen = struct {
                 ri.ev.anchor_id = 0;
                 continue;
             };
-            ri.ev.anchor_id = if (dest_row < first_kept) 0 else all_rows[dest_row].id;
+            const kept = dest_row >= first_kept and dest_row < sb_rows + new_rows;
+            ri.ev.anchor_id = if (kept) all_rows[dest_row].id else 0;
             ri.ev.col = p.dest_col;
-            if (dest_row >= sb_rows and dest_row - sb_rows < new_rows) {
-                ri.ev.row = @intCast(dest_row - sb_rows);
-            } else {
-                ri.ev.row = 0;
-            }
+            ri.ev.row = if (kept and dest_row >= sb_rows) @intCast(dest_row - sb_rows) else 0;
         }
         var kept: usize = 0;
         for (self.retained_images.items) |ri| {
@@ -2090,14 +2101,16 @@ pub const Screen = struct {
         /// counter, which staging must not advance.
         fresh_from: usize,
 
+        /// `drop` rows leave off the top; what then still does not fit
+        /// is cut off the bottom.
         fn stage(
             allocator: std.mem.Allocator,
             src: []const Line,
+            drop: u16,
             new_cols: u16,
             new_rows: u16,
         ) !StagedBuffer {
-            const drop = if (src.len > new_rows) src.len - new_rows else 0;
-            const keep = src.len - drop;
+            const keep = @min(src.len - drop, new_rows);
 
             const rows = try allocator.alloc(Line, new_rows);
             var rows_ready: usize = 0;
@@ -5599,7 +5612,7 @@ fn prepareReflowFailureScreen(screen: *Screen, scenario: ReflowFailureScenario) 
     }
     screen.appendCluster(1, 1, 0x0301);
     screen.appendCluster(1, 1, 0x200D);
-    screen.row = 1;
+    screen.row = if (scenario == .scrollback) 2 else 1;
     screen.col = if (scenario == .active_padding or scenario == .alt_allocated) 2 else 4;
     screen.saved = .{ .explicit = true, .row = 2, .col = 1 };
     screen.scroll_top = 1;
@@ -6337,13 +6350,14 @@ test "rows-only shrink keeps cursor on its content line" {
     s.printCp('$');
     s.saved = .{ .explicit = true, .row = 4 };
     try std.testing.expectEqual(@as(u16, 4), s.row);
-    // Height-only shrink: the top 2 rows drop into scrollback and the
-    // '$' line shifts from row 4 to row 2 — the cursor must follow.
+    // Height-only shrink: the blank row below the text goes first, then
+    // the top row drops into scrollback and the '$' line shifts from
+    // row 4 to row 3 — the cursor must follow.
     try s.resize(4, 4);
-    try std.testing.expectEqual(@as(u16, 2), s.row);
+    try std.testing.expectEqual(@as(u16, 3), s.row);
     try std.testing.expectEqual(@as(u16, 1), s.col);
-    try std.testing.expectEqual(@as(u16, 2), s.saved.row);
-    try std.testing.expectEqual(@as(u32, '$'), s.cellAt(2, 0).rune);
+    try std.testing.expectEqual(@as(u16, 3), s.saved.row);
+    try std.testing.expectEqual(@as(u32, '$'), s.cellAt(3, 0).rune);
 }
 
 test "alt-screen rows shrink keeps cursor on its content line" {
@@ -9881,6 +9895,7 @@ test "retained reanchor matches explicit wide-cell position oracle" {
         s.active[2].cells[2] = .{ .flags = cell_mod.FLAG_WIDE_CONT };
         s.active[2].continues_above = true;
         s.active[3].cells[0].rune = 'z';
+        s.row = 3;
         const px = [_]u8{ 1, 2, 3, 4 };
         for (0..12) |index| {
             const source = 11 - index;
@@ -9948,6 +9963,8 @@ test "retained reanchor drops destinations evicted by the new history cap" {
     defer s.deinit();
     try s.setScrollbackCapacity(1);
     s.retain_images = true;
+    s.row = 1;
+    s.col = 7;
     for (s.active) |*ln| for (ln.cells) |*cell| {
         cell.rune = 'x';
     };

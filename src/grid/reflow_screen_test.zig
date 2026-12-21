@@ -337,7 +337,7 @@ test "1049 restores the main insertion point after widening and dropping rows" {
     defer h.deinit();
     h.arm();
     h.feed("\x1b[3;1Hab\u{754c}\x1b[?1049hfoo");
-    try h.screen.resize(7, 3);
+    try h.screen.resize(7, 2);
     h.feed("\x1b[?1049l!");
     try h.expectLine(1, "ab\u{754c}!");
     try h.expectWidePairsWellFormed();
@@ -446,4 +446,55 @@ test "reflow: scrollback past 65535 rows keeps cursor and clusters placed" {
     try h.expectCursor(3, 8);
     try std.testing.expectEqual(@as(u32, 'r'), h.screen.cellAt(3, 7).rune);
     try std.testing.expectEqual(@as(usize, 1), h.screen.clusterAt(3, 7).len);
+}
+
+test "a height shrink gives up blank rows before it scrolls text away" {
+    // The width does not change in the first pass and does in the second:
+    // the reflow path and the height-only path must agree.
+    for ([_]u16{ 10, 12 }) |cols| {
+        var h = try Harness.init(std.testing.allocator, 10, 24);
+        defer h.deinit();
+        h.arm();
+        h.feed("one\r\ntwo\r\nthree\r\n$ ");
+        try h.screen.resize(cols, 12);
+        try h.expectLine(0, "one");
+        try h.expectLine(2, "three");
+        try h.expectCursor(3, 2);
+        try std.testing.expectEqual(@as(u32, 0), h.screen.scrollbackCount());
+
+        // Two rows more than fit: exactly those two scroll out.
+        h.feed("x\r\nfour\r\nfive");
+        try h.screen.resize(if (cols == 10) 10 else 14, 4);
+        try std.testing.expectEqual(@as(u32, 2), h.screen.scrollbackCount());
+        try h.expectLine(0, "three");
+        try h.expectLine(3, "five");
+        try h.expectCursor(3, 4);
+    }
+}
+
+test "a height shrink keeps the cursor's row when text sits below it" {
+    for ([_]u16{ 10, 12 }) |cols| {
+        var h = try Harness.init(std.testing.allocator, 10, 6);
+        defer h.deinit();
+        h.arm();
+        h.feed("a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[2;2H");
+        try h.screen.resize(cols, 3);
+        try h.expectLine(0, "b");
+        try h.expectLine(2, "d");
+        try h.expectCursor(0, 1);
+        try std.testing.expectEqual(@as(u32, 1), h.screen.scrollbackCount());
+    }
+}
+
+test "a height shrink under an alt-screen app keeps the shell's text in place" {
+    var h = try Harness.init(std.testing.allocator, 10, 24);
+    defer h.deinit();
+    h.arm();
+    h.feed("one\r\ntwo\r\n$ \x1b[?1049hvim");
+    try h.screen.resize(10, 12);
+    h.feed("\x1b[?1049l");
+    try h.expectLine(0, "one");
+    try h.expectLine(2, "$");
+    try h.expectCursor(2, 2);
+    try std.testing.expectEqual(@as(u32, 0), h.screen.scrollbackCount());
 }
