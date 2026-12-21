@@ -106,24 +106,33 @@ pub fn parse(arena: std.mem.Allocator, json: []const u8) !Map {
             n += 1;
         }
         if (n != 1 and n != 4 and n != 5) return error.BadMappings;
-        gen_col += fields[0];
-        var seg: Segment = .{ .gen_col = @intCast(@max(gen_col, 0)) };
+        try advance(&gen_col, fields[0]);
+        var seg: Segment = .{ .gen_col = try position(@max(gen_col, 0)) };
         if (n >= 4) {
-            src += fields[1];
-            src_line += fields[2];
-            src_col += fields[3];
-            if (src < 0 or src_line < 0 or src_col < 0) return error.BadMappings;
-            seg.src = @intCast(src);
-            seg.src_line = @intCast(src_line);
-            seg.src_col = @intCast(src_col);
+            try advance(&src, fields[1]);
+            try advance(&src_line, fields[2]);
+            try advance(&src_col, fields[3]);
+            seg.src = try position(src);
+            seg.src_line = try position(src_line);
+            seg.src_col = try position(src_col);
         }
         if (n == 5) {
-            name += fields[4];
-            seg.name = @intCast(name);
+            try advance(&name, fields[4]);
+            seg.name = try position(name);
         }
         try segments.append(arena, seg);
     }
     return .{ .sources = sources, .names = raw.names, .segments = segments.items, .line_starts = line_starts.items };
+}
+
+/// Add a delta the page's map chose to a running position.
+fn advance(at: *i64, delta: i64) !void {
+    at.* = std.math.add(i64, at.*, delta) catch return error.BadMappings;
+}
+
+/// `v` as a line, column or index: never negative, and one more still fits.
+fn position(v: i64) !u31 {
+    return std.math.cast(u31, v) orelse error.BadMappings;
 }
 
 fn sortLine(segs: []Segment) void {
@@ -250,4 +259,24 @@ test "the trailing comment and data urls name the map" {
     try std.testing.expectEqualStrings("{\"version\":3}", (try dataUrl(arena_state.allocator(), "data:application/json;base64,eyJ2ZXJzaW9uIjozfQ==")).?);
     try std.testing.expectEqualStrings("{}", (try dataUrl(arena_state.allocator(), "data:application/json,{}")).?);
     try std.testing.expect((try dataUrl(arena_state.allocator(), "https://x/y.map")) == null);
+}
+
+test "a mapping whose numbers fit no position is refused, not truncated" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // "g" carries 5 zero bits, so this is near 2^59; "ggggggE" is 2^31.
+    const huge = "gggggggggggf";
+    for ([_][]const u8{
+        huge,
+        huge ++ "AAA",
+        "A" ++ huge ++ "AA",
+        "AA" ++ huge ++ "A",
+        "AAA" ++ huge,
+        "AAAA" ++ huge,
+        "AAggggggEA",
+    }) |m| {
+        const json = try std.fmt.allocPrint(arena, "{{\"version\":3,\"sources\":[\"a.js\"],\"names\":[\"n\"],\"mappings\":\"{s}\"}}", .{m});
+        try std.testing.expectError(error.BadMappings, parse(arena, json));
+    }
 }
