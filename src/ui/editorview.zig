@@ -612,6 +612,8 @@ pub const EditorView = struct {
     /// The needle is regex mode and did not compile; the count label
     /// says so instead of reporting an honest-looking "No results".
     find_bad_pattern: bool = false,
+    /// A rescan of a large document waiting for typing to pause.
+    find_timer: c_uint = 0,
 
     // External-change banner (inline, above the canvas — never a
     // modal: it fires while the user is typing).
@@ -1767,6 +1769,7 @@ pub const EditorView = struct {
         self.stopBlink();
         self.stopScrollbarSync();
         editorjournal.stopTimer(self);
+        editorfind.stopTimer(self);
         self.detachIm();
         // LSP popovers are parented to the GLArea with
         // gtk_widget_set_parent and MUST be unparented before it
@@ -1786,6 +1789,7 @@ pub const EditorView = struct {
         self.stopBlink();
         self.stopScrollbarSync();
         editorjournal.stopTimer(self);
+        editorfind.stopTimer(self);
         self.stopNoteExpiry();
         self.detachIm();
     }
@@ -1923,6 +1927,7 @@ pub const EditorView = struct {
         self.stopBlink();
         self.stopScrollbarSync();
         editorjournal.stopTimer(self);
+        editorfind.stopTimer(self);
         self.stopNoteExpiry();
         editorjournal.dropRecovery(self);
         self.clearPreedit();
@@ -3481,7 +3486,7 @@ pub const EditorView = struct {
         // the fresh tree.
         tab.sel_stack.clear();
         self.syncFolds(tab);
-        if (self.find_open) editorfind.recompute(self, tab, false);
+        if (self.find_open) editorfind.onEdited(self, tab);
         // The edit was already captured by the LSP document observer
         // (Document slot 2); this only arms the debounce that flushes
         // it, and lets an open completion list follow the caret.

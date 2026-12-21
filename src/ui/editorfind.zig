@@ -141,6 +141,7 @@ pub fn close(view: *EditorView) void {
 /// Re-run the search for the active needle. `select` moves the current
 /// match to the one nearest the caret.
 pub fn recompute(view: *EditorView, tab: *ETab, select: bool) void {
+    stopTimer(view);
     const needle = entryText(view.find_entry);
     if (tab.needle.len > 0) view.allocator.free(tab.needle);
     tab.needle = view.allocator.dupe(u8, needle) catch &.{};
@@ -159,6 +160,36 @@ pub fn recompute(view: *EditorView, tab: *ETab, select: bool) void {
     }
     updateCount(view, tab);
     view.queueRender();
+}
+
+/// Documents up to this size are searched again on every edit; a scan of one is well under a frame.
+const RESCAN_NOW_BYTES: usize = 256 * 1024;
+
+/// The pause in typing after which a larger one is.
+const RESCAN_PAUSE_MS: c_uint = 150;
+
+/// The document changed under an open bar.
+pub fn onEdited(view: *EditorView, tab: *ETab) void {
+    if (tab.doc.rope.len() <= RESCAN_NOW_BYTES) return recompute(view, tab, false);
+    stopTimer(view);
+    // The old offsets no longer hold; an empty needle makes a step search at once.
+    tab.clearMatches();
+    if (tab.needle.len > 0) view.allocator.free(tab.needle);
+    tab.needle = &.{};
+    view.find_timer = c.g_timeout_add(RESCAN_PAUSE_MS, @ptrCast(&onRescan), @ptrCast(view));
+}
+
+fn onRescan(user: ?*anyopaque) callconv(.c) c.gboolean {
+    const view = cast.userData(EditorView, user);
+    view.find_timer = 0;
+    if (view.find_open) if (view.active) |tab| recompute(view, tab, false);
+    return 0;
+}
+
+pub fn stopTimer(view: *EditorView) void {
+    if (view.find_timer == 0) return;
+    _ = c.g_source_remove(view.find_timer);
+    view.find_timer = 0;
 }
 
 /// Label text for the match counter; `buf` backs the formatted cases.
@@ -375,4 +406,28 @@ test "editorfind: the counter says what the search found" {
     try std.testing.expectEqualStrings("No results", countText(&buf, false, 2, 0, null));
     try std.testing.expectEqualStrings("2 of 5", countText(&buf, false, 2, 5, 1));
     try std.testing.expectEqualStrings("5 matches", countText(&buf, false, 2, 5, null));
+}
+
+test "editorfind: an edit to a large document drops the matches and waits for a pause" {
+    const t = std.testing;
+    var view: EditorView = .{ .allocator = t.allocator, .pass = undefined, .widgets_dead = true };
+    defer stopTimer(&view);
+    var tab: ETab = undefined;
+    tab.view = &view;
+    const text = try t.allocator.alloc(u8, RESCAN_NOW_BYTES + 1);
+    defer t.allocator.free(text);
+    @memset(text, 'x');
+    tab.doc = try @import("../editor/document.zig").Document.initFromBytes(t.allocator, text);
+    defer tab.doc.deinit();
+    tab.matches = try t.allocator.dupe(search.Match, &.{.{ .start = 0, .end = 1 }});
+    tab.current_match = 0;
+    tab.needle = try t.allocator.dupe(u8, "x");
+    onEdited(&view, &tab);
+    // Offsets from before the edit must not be drawn or replaced, and an
+    // empty needle is what makes Enter rescan at once.
+    try t.expect(tab.matches.len == 0 and tab.current_match == null and tab.needle.len == 0);
+    const timer = view.find_timer;
+    try t.expect(timer != 0);
+    onEdited(&view, &tab);
+    try t.expect(view.find_timer != 0 and view.find_timer != timer);
 }
