@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Atlas = @import("atlas.zig").Atlas;
+const c = @import("../c.zig").c;
 
 const FONT_CANDIDATES = [_][*:0]const u8{
     "/usr/share/fonts/TTF/Hack-Regular.ttf",
@@ -324,7 +325,6 @@ test "colrv1: repeated rasterisation leaks no C-heap memory (cairo surfaces)" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
     const gp = @import("../parser/glyph_protocol.zig");
-    const c = @import("../c.zig").c;
     var atlas = openAnyFont(a) catch |e| {
         if (e == error.NoFontAvailable) return error.SkipZigTest;
         return e;
@@ -446,4 +446,24 @@ test "overlay page eviction cannot replace a cell glyph in the same frame" {
     try std.testing.expectEqual(current.u0, inst.glyph_uv0[0]);
     try std.testing.expectEqual(current.v0, inst.glyph_uv0[1]);
     try std.testing.expectEqual(@as(f32, @floatFromInt(current.layer)), inst.glyph_layer);
+}
+
+test "a codepoint no font covers loads no fallback face" {
+    const a = std.testing.allocator;
+    var atlas = openAnyFont(a) catch |e| {
+        if (e == error.NoFontAvailable) return error.SkipZigTest;
+        return e;
+    };
+    defer atlas.deinit();
+    // Noncharacters: fontconfig still answers with its closest font,
+    // and only now and then is that one that maps them.
+    var covered: usize = 0;
+    for (1..16) |plane| {
+        const cp: u32 = @intCast(plane << 16 | 0xFFFE);
+        const face = atlas.findFallbackFace(cp) orelse continue;
+        try std.testing.expect(c.FT_Get_Char_Index(face, cp) != 0);
+        covered += 1;
+    }
+    try std.testing.expect(covered < 15);
+    try std.testing.expect(atlas.fallback_faces.items.len <= covered);
 }

@@ -1320,20 +1320,20 @@ pub const Atlas = struct {
 
         /// COLR composite mode (0..27) → cairo operator, spec order.
         const OPERATORS = [28]c_uint{
-            c.CAIRO_OPERATOR_CLEAR,     c.CAIRO_OPERATOR_SOURCE,
-            c.CAIRO_OPERATOR_DEST,      c.CAIRO_OPERATOR_OVER,
-            c.CAIRO_OPERATOR_DEST_OVER, c.CAIRO_OPERATOR_IN,
-            c.CAIRO_OPERATOR_DEST_IN,   c.CAIRO_OPERATOR_OUT,
-            c.CAIRO_OPERATOR_DEST_OUT,  c.CAIRO_OPERATOR_ATOP,
-            c.CAIRO_OPERATOR_DEST_ATOP, c.CAIRO_OPERATOR_XOR,
-            c.CAIRO_OPERATOR_ADD,       c.CAIRO_OPERATOR_SCREEN,
-            c.CAIRO_OPERATOR_OVERLAY,   c.CAIRO_OPERATOR_DARKEN,
-            c.CAIRO_OPERATOR_LIGHTEN,   c.CAIRO_OPERATOR_COLOR_DODGE,
+            c.CAIRO_OPERATOR_CLEAR,      c.CAIRO_OPERATOR_SOURCE,
+            c.CAIRO_OPERATOR_DEST,       c.CAIRO_OPERATOR_OVER,
+            c.CAIRO_OPERATOR_DEST_OVER,  c.CAIRO_OPERATOR_IN,
+            c.CAIRO_OPERATOR_DEST_IN,    c.CAIRO_OPERATOR_OUT,
+            c.CAIRO_OPERATOR_DEST_OUT,   c.CAIRO_OPERATOR_ATOP,
+            c.CAIRO_OPERATOR_DEST_ATOP,  c.CAIRO_OPERATOR_XOR,
+            c.CAIRO_OPERATOR_ADD,        c.CAIRO_OPERATOR_SCREEN,
+            c.CAIRO_OPERATOR_OVERLAY,    c.CAIRO_OPERATOR_DARKEN,
+            c.CAIRO_OPERATOR_LIGHTEN,    c.CAIRO_OPERATOR_COLOR_DODGE,
             c.CAIRO_OPERATOR_COLOR_BURN, c.CAIRO_OPERATOR_HARD_LIGHT,
             c.CAIRO_OPERATOR_SOFT_LIGHT, c.CAIRO_OPERATOR_DIFFERENCE,
-            c.CAIRO_OPERATOR_EXCLUSION, c.CAIRO_OPERATOR_MULTIPLY,
-            c.CAIRO_OPERATOR_HSL_HUE,   c.CAIRO_OPERATOR_HSL_SATURATION,
-            c.CAIRO_OPERATOR_HSL_COLOR, c.CAIRO_OPERATOR_HSL_LUMINOSITY,
+            c.CAIRO_OPERATOR_EXCLUSION,  c.CAIRO_OPERATOR_MULTIPLY,
+            c.CAIRO_OPERATOR_HSL_HUE,    c.CAIRO_OPERATOR_HSL_SATURATION,
+            c.CAIRO_OPERATOR_HSL_COLOR,  c.CAIRO_OPERATOR_HSL_LUMINOSITY,
         };
 
         /// Straight (r, g, b, a) in 0..1 for a palette reference;
@@ -1697,7 +1697,7 @@ pub const Atlas = struct {
     /// in the map). Best-effort negative caching: under allocation
     /// pressure we may re-query fontconfig, but correctness is
     /// preserved. Returns null when fontconfig has nothing.
-    fn findFallbackFace(self: *Atlas, cp: u32) ?c.FT_Face {
+    pub fn findFallbackFace(self: *Atlas, cp: u32) ?c.FT_Face {
         if (self.cp_to_fallback.get(cp)) |entry| {
             if (entry) |idx| return self.fallback_faces.items[idx];
             return null;
@@ -1757,7 +1757,9 @@ pub const Atlas = struct {
             self.markNoFallback(cp);
             return null;
         }
-        if (!setFaceSize(fb_face, self.pixel_size)) {
+        // fontconfig substitutes rather than failing: a face without the
+        // glyph is no use, and one would pile up per uncovered codepoint.
+        if (c.FT_Get_Char_Index(fb_face, cp) == 0 or !setFaceSize(fb_face, self.pixel_size)) {
             _ = c.FT_Done_Face(fb_face);
             self.markNoFallback(cp);
             return null;
