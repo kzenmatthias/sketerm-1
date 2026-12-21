@@ -1370,6 +1370,14 @@ pub const Fs = struct {
 
     // ── atomic save ─────────────────────────────────────────────
 
+    /// Install errors an older daemon reports AFTER its rename landed, on a filesystem that refuses a directory
+    /// fsync (FUSE, NFS, CIFS). Taking them at their word made the next save conflict with this one.
+    const INSTALLED_ANYWAY = [_][]const u8{
+        "cannot open destination parent",
+        "cannot fsync destination parent",
+        "installed but stat failed",
+    };
+
     /// Install the staged file `path_tmp` over `dest`: the daemon
     /// inherits the destination's mode/owner, fsyncs, renames, and
     /// fsyncs the destination's parent.
@@ -1394,6 +1402,11 @@ pub const Fs = struct {
             if (std.mem.eql(u8, rep.@"error", "conflict")) {
                 self.conflict = if (rep.entry) |e| InstallResult.of(e) else .{};
                 return Error.Conflict;
+            }
+            for (INSTALLED_ANYWAY) |text| {
+                if (!std.mem.eql(u8, rep.@"error", text)) continue;
+                self.conflict = null;
+                return InstallResult.of(self.statPath(scratch.allocator(), dest) catch return Error.BadReply);
             }
             return Error.FsOpFailed;
         }
@@ -2024,4 +2037,21 @@ test "fs reply wait returns its documented timeout when the daemon stops replyin
     try t.expectError(Error.Timeout, fs.awaitReply(scratch.allocator(), req, 75));
     try t.expect(nowMs() - start < 500);
     try t.expect(fs.usable());
+}
+
+test "install trusts the rename an older daemon made before its directory sync failed" {
+    const t = std.testing;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    var fs = Fs.initConn(t.allocator, .{ .allocator = t.allocator, .fd = pair[0] });
+    defer fs.deinit();
+    var peer = client.Conn{ .allocator = t.allocator, .fd = pair[1] };
+    defer peer.deinit();
+    // Queued ahead of the requests, whose nonces count up from `next_req`.
+    try peer.sendJson(.fs_reply, .{ .req = fs.next_req, .ok = false, .@"error" = "cannot fsync destination parent" });
+    try peer.sendJson(.fs_reply, .{ .req = fs.next_req + 1, .ok = true, .entry = .{ .name = "f", .kind = "file", .mtime_ns = 77 } });
+    try t.expectEqual(@as(i64, 77), (try fs.install("/d/.f.tmp", "/d/f", null)).mtime_ns);
+    // A failure before the rename is still a failure.
+    try peer.sendJson(.fs_reply, .{ .req = fs.next_req, .ok = false, .@"error" = "cannot fsync staged file" });
+    try t.expectError(Error.FsOpFailed, fs.install("/d/.f.tmp", "/d/f", null));
 }

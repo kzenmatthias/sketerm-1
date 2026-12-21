@@ -1327,7 +1327,7 @@ fn entryAt(arena: std.mem.Allocator, path: []const u8) ?fsserve.Entry {
 /// The destination's permission bits and ownership are inherited (a
 /// save must not turn a 0755 script into a 0644 one), the staged file
 /// is fsynced before the rename and the destination's parent
-/// directory after it, and a destination whose mtime_ns no longer
+/// directory (best effort) after it, and a destination whose mtime_ns no longer
 /// matches `expected_mtime_ns` is refused as `conflict` with a fresh
 /// entry so the caller can show the external change. Every failure
 /// after the staged-file check leaves the temp in place — the caller
@@ -1392,21 +1392,14 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
         return fsReplyErr(cl, r.req, text);
     }
 
-    const parent = std.fs.path.dirname(dest) orelse return fsReplyErr(cl, r.req, "destination has no parent");
-    var dz: [4096]u8 = undefined;
-    const dfd = c.open(
-        pathZ(&dz, parent) catch return fsReplyErr(cl, r.req, "destination parent path too long"),
-        c.O_RDONLY | c.O_DIRECTORY,
-    );
-    if (dfd < 0) return fsReplyErr(cl, r.req, "cannot open destination parent");
-    defer _ = c.close(dfd);
-    if (c.fsync(dfd) != 0) return fsReplyErr(cl, r.req, "cannot fsync destination parent");
+    // The rename stands, so nothing past it may answer "failed": the
+    // client would keep its old baseline and refuse its own save later.
+    syncParentDir(dest, "install");
 
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
-    const e = entryAt(arena_state.allocator(), dest) orelse
-        return fsReplyErr(cl, r.req, "installed but stat failed");
-    cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = e });
+    // Without an entry the client says the save could not be confirmed.
+    cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = entryAt(arena_state.allocator(), dest) });
 }
 
 /// The file service and its client over a socketpair, for tests that need the two together.
@@ -1526,6 +1519,24 @@ test "install follows a link an older client staged beside" {
     _ = try svc.fs.install(staged, link, null);
     try t.expect(testIsLink(link));
     try testExpectFile(real, "new");
+}
+
+test "a save whose directory cannot be synced is still a save" {
+    const t = std.testing;
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    var td = pathz.TempDir.make("savesync") orelse return error.SkipZigTest;
+    defer td.remove();
+    var f: TestFile = .{};
+    const path = try f.at(td.path(), "file");
+    // Searchable and writable but not readable: the rename works, opening the directory to sync it does not.
+    try t.expect(c.chmod(td.pathZ(), 0o300) == 0);
+    defer _ = c.chmod(td.pathZ(), 0o700);
+    var svc: TestService = undefined;
+    try svc.start(t.allocator);
+    defer svc.stop();
+    const saved = try svc.fs.writeFileAtomic(path, "landed", null);
+    try testExpectFile(path, "landed");
+    try t.expect(saved.mtime_ns != 0);
 }
 
 pub const AppEntry = struct {
