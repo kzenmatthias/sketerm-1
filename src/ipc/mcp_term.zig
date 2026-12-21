@@ -1000,30 +1000,6 @@ fn termClose(arena: std.mem.Allocator, _: std.json.Value, t: *termdrive.Term, _:
 
 // ── File transfer + port forwards ─────────────────────────────────
 
-/// Streaming SHA-256 of a local file; null when unreadable.
-pub fn sha256File(path: []const u8) ?[64]u8 {
-    var pbuf: [4096]u8 = undefined;
-    const path_z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return null;
-    const f = c.fopen(path_z.ptr, "rb") orelse return null;
-    defer _ = c.fclose(f);
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = c.fread(&buf, 1, buf.len, f);
-        if (n == 0) break;
-        h.update(buf[0..n]);
-    }
-    var digest: [32]u8 = undefined;
-    h.final(&digest);
-    var hex: [64]u8 = undefined;
-    const alphabet = "0123456789abcdef";
-    for (digest, 0..) |b, i| {
-        hex[i * 2] = alphabet[b >> 4];
-        hex[i * 2 + 1] = alphabet[b & 0xf];
-    }
-    return hex;
-}
-
 pub fn fileSize(path: []const u8) ?u64 {
     var pbuf: [4096]u8 = undefined;
     const path_z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return null;
@@ -1032,46 +1008,79 @@ pub fn fileSize(path: []const u8) ?u64 {
     return @intCast(@max(st.st_size, 0));
 }
 
-/// Local copy with checksum + atomic rename (the host==null transfer path).
-pub fn localCopyAtomic(arena: std.mem.Allocator, src: []const u8, dst: []const u8) !union(enum) { ok: struct { bytes: u64, sha: [64]u8 }, err: []const u8 } {
-    var sbuf: [4096]u8 = undefined;
-    const src_z = std.fmt.bufPrintSentinel(&sbuf, "{s}", .{src}, 0) catch return .{ .err = "path too long" };
+/// Local copy with checksum + atomic rename (the host==null transfer path),
+/// given up at `deadline_ms`. The copy gets the source's mode, as scp's does.
+pub fn localCopyAtomic(arena: std.mem.Allocator, src: []const u8, dst: []const u8, deadline_ms: i64) !UpOutcome {
     const part = try std.fmt.allocPrint(arena, "{s}.sketerm-part", .{dst});
+    var sbuf: [4096]u8 = undefined;
+    var pbuf: [4096]u8 = undefined;
     var dbuf: [4096]u8 = undefined;
-    const part_z = std.fmt.bufPrintSentinel(&dbuf, "{s}", .{part}, 0) catch return .{ .err = "path too long" };
-    const in = c.fopen(src_z.ptr, "rb") orelse return .{ .err = "cannot read the source file" };
-    defer _ = c.fclose(in);
-    const out = c.fopen(part_z.ptr, "wb") orelse return .{ .err = "cannot write the destination (parent dir missing or not writable?)" };
+    const src_z = pathz.pathZ(&sbuf, src) catch return copyFail(.invalid_args, "path too long");
+    const part_z = pathz.pathZ(&pbuf, part) catch return copyFail(.invalid_args, "path too long");
+    const dst_z = pathz.pathZ(&dbuf, dst) catch return copyFail(.invalid_args, "path too long");
+    // O_NONBLOCK: opening a FIFO nobody writes to would block for good.
+    const in = c.open(src_z, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK);
+    if (in < 0) return copyFail(.io_failed, "cannot read the source file");
+    defer _ = c.close(in);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(in, &st) != 0 or (st.st_mode & c.S_IFMT) != c.S_IFREG)
+        return copyFail(.invalid_args, "the source is not a regular file");
+    _ = c.unlink(part_z);
+    const out = c.open(part_z, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c_uint, @intCast(st.st_mode & 0o777)));
+    if (out < 0) return copyFail(.io_failed, "cannot write the destination (parent dir missing or not writable?)");
+    var landed = false;
+    defer if (!landed) {
+        _ = c.unlink(part_z);
+    };
+    const copied = copyUntil(in, out, deadline_ms);
+    const closed = c.close(out) == 0;
+    const sum = switch (copied) {
+        .late => return copyFail(.timeout, COPY_LATE),
+        .read_failed => return copyFail(.io_failed, "reading the source file failed"),
+        .write_failed => return copyFail(.io_failed, "short write copying the file (disk full?)"),
+        .ok => |sum| sum,
+    };
+    if (!closed) return copyFail(.io_failed, "short write copying the file (disk full?)");
+    const written = filehash.sha256FileUntil(part, deadline_ms) orelse
+        return if (nowMs() >= deadline_ms) copyFail(.timeout, COPY_LATE) else copyFail(.io_failed, "cannot hash the copied file");
+    if (!std.mem.eql(u8, &sum.hex, &written.hex)) return copyFail(.io_failed, "checksum mismatch after local copy");
+    if (c.rename(part_z, dst_z) != 0) return copyFail(.io_failed, "atomic rename to the destination failed");
+    landed = true;
+    return .{ .ok = .{ .bytes = sum.size, .sha = sum.hex } };
+}
+
+const COPY_LATE = "the copy did not finish within timeout_ms; nothing was put in place";
+
+fn copyFail(code: mcp.ErrCode, msg: []const u8) UpOutcome {
+    return .{ .fail = .{ .code = code, .msg = msg } };
+}
+
+/// Copy `in` to `out`, hashing what was read, until EOF or `deadline_ms`.
+fn copyUntil(in: c_int, out: c_int, deadline_ms: i64) union(enum) { ok: filehash.Sha256, late, read_failed, write_failed } {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
     var total: u64 = 0;
-    var buf: [65536]u8 = undefined;
-    var write_failed = false;
+    var buf: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = c.fread(&buf, 1, buf.len, in);
-        if (n == 0) break;
-        if (c.fwrite(&buf, 1, n, out) != n) {
-            write_failed = true;
-            break;
+        if (nowMs() >= deadline_ms) return .late;
+        const n = c.read(in, &buf, buf.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            return .read_failed;
         }
-        total += n;
+        if (n == 0) break;
+        var rest = buf[0..@intCast(n)];
+        h.update(rest);
+        total += rest.len;
+        while (rest.len > 0) {
+            const w = c.write(out, rest.ptr, rest.len);
+            if (w < 0) {
+                if (std.posix.errno(w) == .INTR) continue;
+                return .write_failed;
+            }
+            rest = rest[@intCast(w)..];
+        }
     }
-    const flush_bad = c.fclose(out) != 0;
-    if (write_failed or flush_bad) {
-        _ = c.unlink(part_z.ptr);
-        return .{ .err = "short write copying the file (disk full?)" };
-    }
-    const src_sha = sha256File(src) orelse return .{ .err = "cannot hash the source file" };
-    const part_sha = sha256File(part) orelse return .{ .err = "cannot hash the copied file" };
-    if (!std.mem.eql(u8, &src_sha, &part_sha)) {
-        _ = c.unlink(part_z.ptr);
-        return .{ .err = "checksum mismatch after local copy" };
-    }
-    var fbuf: [4096]u8 = undefined;
-    const dst_z = std.fmt.bufPrintSentinel(&fbuf, "{s}", .{dst}, 0) catch return .{ .err = "path too long" };
-    if (c.rename(part_z.ptr, dst_z.ptr) != 0) {
-        _ = c.unlink(part_z.ptr);
-        return .{ .err = "atomic rename to the destination failed" };
-    }
-    return .{ .ok = .{ .bytes = total, .sha = src_sha } };
+    return .{ .ok = .{ .hex = std.fmt.bytesToHex(h.finalResult(), .lower), .size = total } };
 }
 
 /// Ask the kernel for a free loopback TCP port.
@@ -1483,16 +1492,16 @@ pub fn scpTool(arena: std.mem.Allocator, upload: bool, args: std.json.Value) ![]
     if (host == null) {
         const src = if (upload) local else remote;
         const dst = if (upload) remote else local;
-        switch (try localCopyAtomic(arena, src, dst)) {
+        switch (try localCopyAtomic(arena, src, dst, xfer_deadline)) {
             .ok => |r| return xferOk(arena, if (upload) "upload" else "download", dst, r.bytes, &r.sha),
-            .err => |e| return mcp.errRes(arena, .io_failed, e),
+            .fail => |f| return mcp.errRes(arena, f.code, f.msg),
         }
     }
     const h = host.?;
 
     if (upload) {
         const one = [_]UpTarget{.{ .host = h, .path = remote }};
-        const r = (try uploadTargets(arena, local, &one, argStr(args, "verify_command"), xfer_deadline))[0];
+        const r = (try uploadTargets(arena, local, &one, argStr(args, "verify_command"), xfer_deadline)).outcomes[0];
         return switch (r) {
             .ok => |o| xferOk(arena, "upload", remote, o.bytes, &o.sha),
             .fail => |f| mcp.errRes(arena, f.code, f.msg),
@@ -1516,7 +1525,9 @@ pub fn scpTool(arena: std.mem.Allocator, upload: bool, args: std.json.Value) ![]
                 return mcp.errRes(arena, .io_failed, try std.fmt.allocPrint(arena, "scp failed (status {d}):\n{s}", .{ r.status, r.output }));
         },
     }
-    const part_sha = sha256File(part) orelse return mcp.errRes(arena, .io_failed, "downloaded file vanished before hashing");
+    const part_hash = filehash.sha256FileUntil(part, nowMs() + legBudget(xfer_deadline, 30_000)) orelse
+        return mcp.errRes(arena, .io_failed, try std.fmt.allocPrint(arena, "the download could not be hashed in time, so it is unverified (kept at {s}); retry with a larger timeout_ms", .{part}));
+    const part_sha = part_hash.hex;
     const bytes = fileSize(part);
     const script = try std.fmt.allocPrint(arena, "sha256sum {s} 2>/dev/null | cut -c1-64\n", .{try quoted(arena, remote)});
     const verify_argv = remoteShArgv(arena, h, script) catch
@@ -1550,6 +1561,10 @@ pub const UpOutcome = union(enum) {
     fail: struct { code: mcp.ErrCode, msg: []const u8 },
 };
 
+/// An upload's outcomes in target order, and the local file's hash when it
+/// could be read.
+const Upload = struct { outcomes: []UpOutcome, sha: ?[64]u8 = null };
+
 /// Most `scp_put` targets in one call.
 pub const MAX_TARGETS = 32;
 /// Transfers in flight at once: targets are independent hosts and paths,
@@ -1560,21 +1575,23 @@ const UPLOAD_PARALLEL = 4;
 /// Upload `local` to every target with the one-target guarantees (scp to a
 /// staged name, remote SHA-256 against the local hash, optional
 /// `verify_command`, atomic `mv`); a failed target never stops the others.
-fn uploadTargets(arena: std.mem.Allocator, local: []const u8, targets: []const UpTarget, verify_command: ?[]const u8, deadline_ms: i64) ![]UpOutcome {
+fn uploadTargets(arena: std.mem.Allocator, local: []const u8, targets: []const UpTarget, verify_command: ?[]const u8, deadline_ms: i64) !Upload {
     const out = try arena.alloc(UpOutcome, targets.len);
-    const local_sha = sha256File(local) orelse {
-        for (out) |*o| o.* = .{ .fail = .{ .code = .io_failed, .msg = "cannot read/hash the local file" } };
-        return out;
+    const hashed = filehash.sha256FileUntil(local, deadline_ms) orelse {
+        const why = if (nowMs() >= deadline_ms)
+            copyFail(.timeout, "the local file could not be hashed within timeout_ms; nothing was sent")
+        else
+            copyFail(.invalid_args, "the local file cannot be read, or is not a regular file");
+        @memset(out, why);
+        return .{ .outcomes = out };
     };
+    const local_sha = hashed.hex;
     const bytes = fileSize(local);
     var pending: std.ArrayList(usize) = .empty;
     var scp_argvs: std.ArrayList([]const []const u8) = .empty;
     for (targets, out, 0..) |tg, *o, i| {
         const h = tg.host orelse {
-            o.* = switch (try localCopyAtomic(arena, local, tg.path)) {
-                .ok => |r| .{ .ok = .{ .bytes = r.bytes, .sha = r.sha } },
-                .err => |e| .{ .fail = .{ .code = .io_failed, .msg = e } },
-            };
+            o.* = try localCopyAtomic(arena, local, tg.path, deadline_ms);
             continue;
         };
         var argv: std.ArrayList([]const u8) = .empty;
@@ -1615,7 +1632,7 @@ fn uploadTargets(arena: std.mem.Allocator, local: []const u8, targets: []const U
             .run => |r| try classifyMove(arena, r.output, bytes, &local_sha),
         };
     }
-    return out;
+    return .{ .outcomes = out, .sha = local_sha };
 }
 
 /// Checksum + optional caller validation + atomic move in ONE remote script
@@ -1669,7 +1686,8 @@ fn scpPutTargets(arena: std.mem.Allocator, local: []const u8, v: std.json.Value,
         tg.* = .{ .path = path.?.string, .host = if (host) |h| (if (h == .string) h.string else null) else null };
     }
     const timeout_ms: i64 = mcp.waitCap(argInt(args, "timeout_ms"), 120_000);
-    const outcomes = try uploadTargets(arena, local, targets, argStr(args, "verify_command"), nowMs() + timeout_ms);
+    const upload = try uploadTargets(arena, local, targets, argStr(args, "verify_command"), nowMs() + timeout_ms);
+    const outcomes = upload.outcomes;
 
     const Item = struct {
         host: ?[]const u8,
@@ -1704,7 +1722,7 @@ fn scpPutTargets(arena: std.mem.Allocator, local: []const u8, v: std.json.Value,
     try res.fact("succeeded", ok);
     try res.fact("failed", targets.len - ok);
     try res.fact("all_ok", ok == targets.len);
-    if (sha256File(local)) |sha| try res.fact("sha256", @as([]const u8, &sha));
+    if (upload.sha) |sha| try res.fact("sha256", @as([]const u8, &sha));
     try res.textf("upload of {s} to {d} target(s): {d} ok, {d} failed", .{ local, targets.len, ok, targets.len - ok });
     try res.section("targets", lines.written());
     return res.finish();
@@ -1895,7 +1913,11 @@ pub fn fileSyncTool(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 
     if (any_tar) for (walk.entries) |*e| {
         if (e.kind != .file) continue;
         const p = try std.fmt.allocPrint(arena, "{s}/{s}", .{ local_dir, e.rel });
-        e.sha = (filehash.sha256File(p) orelse return mcp.errRes(arena, .io_failed, try std.fmt.allocPrint(arena, "cannot hash {s}", .{e.rel}))).hex;
+        const h = filehash.sha256FileUntil(p, deadline) orelse return if (nowMs() >= deadline)
+            mcp.errRes(arena, .timeout, "hashing local_dir did not finish within timeout_ms; nothing was sent")
+        else
+            mcp.errRes(arena, .io_failed, try std.fmt.allocPrint(arena, "cannot hash {s}", .{e.rel}));
+        e.sha = h.hex;
     };
 
     // Inspect every target: refuse / and the home as the HOST resolves
@@ -1966,8 +1988,12 @@ pub fn fileSyncTool(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 
                     continue;
                 }
                 const tar_path = try outPath(arena, scratch.path(), "t", i);
-                filesync.writeTar(arena, tar_path, local_dir, tg.plan) catch |err| {
-                    tg.failed(.io_failed, if (err == error.Changed) "a local file changed while the archive was written; retry" else "cannot write the local archive");
+                filesync.writeTar(arena, tar_path, local_dir, tg.plan, deadline) catch |err| {
+                    switch (err) {
+                        error.TimedOut => tg.failed(.timeout, "writing the archive did not finish within timeout_ms; nothing was sent"),
+                        error.Changed => tg.failed(.io_failed, "a local file changed while the archive was written; retry"),
+                        else => tg.failed(.io_failed, "cannot write the local archive"),
+                    }
                     continue;
                 };
                 var raw: [8]u8 = undefined;
@@ -2840,15 +2866,14 @@ test "localCopyAtomic copies, verifies and renames" {
     _ = c.fclose(f);
     defer _ = c.unlink(src.ptr);
     defer _ = c.unlink(dst.ptr);
-    const r = try @import("mcp_term.zig").localCopyAtomic(arena, src, dst);
+    const r = try localCopyAtomic(arena, src, dst, std.math.maxInt(i64));
     try t.expect(r == .ok);
-    try t.expectEqual(@as(u64, 14), r.ok.bytes);
+    try t.expectEqual(@as(?u64, 14), r.ok.bytes);
     try t.expectEqual(@as(?u64, 14), @import("mcp_term.zig").fileSize(dst));
-    const src_sha = @import("mcp_term.zig").sha256File(src).?;
-    try t.expectEqualStrings(&src_sha, &r.ok.sha);
+    try t.expectEqualStrings(&filehash.sha256File(src).?.hex, &r.ok.sha);
     // Missing source is a described error, not a crash.
-    const bad = try @import("mcp_term.zig").localCopyAtomic(arena, "/nonexistent/nope", dst);
-    try t.expect(bad == .err);
+    const bad = try localCopyAtomic(arena, "/nonexistent/nope", dst, std.math.maxInt(i64));
+    try t.expect(bad == .fail);
 }
 
 test "commandCompletionResult: facts in structuredContent, compact prose in the text lane" {
@@ -3000,4 +3025,52 @@ test "text mode: exec, transfer, busy and ssh lines read as people write them" {
     var age_buf: [48]u8 = undefined;
     try t.expectEqualStrings("logged in 5 minutes ago", loginAge(&age_buf, 300));
     try t.expectEqualStrings("age unknown", loginAge(&age_buf, null));
+}
+
+test "a local transfer refuses what it cannot copy, keeps the mode and obeys its deadline" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("xfer") orelse return error.SkipZigTest;
+    defer td.remove();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const saved = term_state.mux_sock;
+    term_state.mux_sock = "/nonexistent/mux.sock";
+    defer term_state.mux_sock = saved;
+    const transfer = struct {
+        fn f(a: std.mem.Allocator, src: []const u8, dst: []const u8, timeout_ms: i64) ![]const u8 {
+            var args: std.json.ObjectMap = .empty;
+            try args.put(a, "local_path", .{ .string = src });
+            try args.put(a, "remote_path", .{ .string = dst });
+            try args.put(a, "timeout_ms", .{ .integer = timeout_ms });
+            return scpTool(a, true, .{ .object = args });
+        }
+    }.f;
+    const src = try std.fmt.allocPrint(arena, "{s}/secret", .{td.path()});
+    const dst = try std.fmt.allocPrint(arena, "{s}/out", .{td.path()});
+    const part = try std.fmt.allocPrint(arena, "{s}.sketerm-part", .{dst});
+    try atomicwrite.writeFileExact(src, "hello", 0o600);
+
+    // Read as empty, a directory was "verified" into an empty file. Before
+    // the FIFO, whose open would block without the fix.
+    for ([_][]const u8{ td.path(), "/dev/null" }) |odd| {
+        const out = try transfer(arena, odd, dst, 5_000);
+        try t.expect(std.mem.indexOf(u8, out, "not a regular file") != null);
+        try t.expectEqual(@as(?u64, null), fileSize(dst));
+    }
+    const fifo = try arena.dupeSentinel(u8, try std.fmt.allocPrint(arena, "{s}/fifo", .{td.path()}), 0);
+    try t.expectEqual(@as(c_int, 0), c.mkfifo(fifo.ptr, 0o600));
+    try t.expect(std.mem.indexOf(u8, try transfer(arena, fifo, dst, 5_000), "not a regular file") != null);
+
+    const late = try transfer(arena, src, dst, 0);
+    try t.expect(std.mem.indexOf(u8, late, "\"code\":\"timeout\"") != null);
+    try t.expectEqual(@as(?u64, null), fileSize(dst));
+
+    const ok = try transfer(arena, src, dst, 5_000);
+    try t.expect(std.mem.indexOf(u8, ok, "\"verified\":true") != null);
+    var z: [4096]u8 = undefined;
+    var st: c.struct_stat = undefined;
+    try t.expectEqual(@as(c_int, 0), c.stat(try pathz.pathZ(&z, dst), &st));
+    try t.expectEqual(@as(c_uint, 0o600), @as(c_uint, @intCast(st.st_mode & 0o777)));
+    try t.expectEqual(@as(?u64, null), fileSize(part));
 }

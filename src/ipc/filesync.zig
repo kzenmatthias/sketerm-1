@@ -8,6 +8,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const globMatch = @import("../editor/editorconfig.zig").globMatch;
 const shellquote = @import("../util/shellquote.zig");
+const clock = @import("../util/clock.zig");
 const filehash = @import("../util/filehash.zig");
 const platform = @import("../util/platform.zig");
 const pathZ = @import("../util/pathz.zig").pathZ;
@@ -432,8 +433,9 @@ const TarHeader = std.tar.Writer.Header;
 
 /// Write the archive a tar-mode apply extracts: `ctl` (the plan, one
 /// action per line) first, then every sent entry under `f/`.
-/// @return error.Changed when a file no longer has the size the walk saw.
-pub fn writeTar(arena: Allocator, out_path: []const u8, root: []const u8, plan: Plan) !void {
+/// @return error.Changed when a file no longer has the size the walk saw,
+/// error.TimedOut once `clock.nowMs` reaches `deadline_ms`.
+pub fn writeTar(arena: Allocator, out_path: []const u8, root: []const u8, plan: Plan, deadline_ms: i64) !void {
     var zbuf: [4096]u8 = undefined;
     const f = c.fopen(try pathZ(&zbuf, out_path), "wb") orelse return error.Unwritable;
     var ok = false;
@@ -458,6 +460,7 @@ pub fn writeTar(arena: Allocator, out_path: []const u8, root: []const u8, plan: 
                 var left = e.size;
                 var buf: [65536]u8 = undefined;
                 while (left > 0) {
+                    if (clock.nowMs() >= deadline_ms) return error.TimedOut;
                     const want: usize = @intCast(@min(left, buf.len));
                     const n = c.fread(&buf, 1, want, in);
                     if (n == 0) return error.Changed;
@@ -1033,7 +1036,8 @@ test "the tar stream round-trips through std.tar with the control file first" {
     var none: std.StringHashMapUnmanaged(Remote) = .empty;
     const plan = try diff(ar, w, &none, .{}, true, false);
     const tar_path = try std.fmt.allocPrint(ar, "{s}/x.tar", .{td.path()});
-    try writeTar(ar, tar_path, root, plan);
+    try t.expectError(error.TimedOut, writeTar(ar, tar_path, root, plan, clock.nowMs()));
+    try writeTar(ar, tar_path, root, plan, std.math.maxInt(i64));
 
     var rbuf: [4096]u8 = undefined;
     const f = c.fopen(try pathZ(&rbuf, tar_path), "rb").?;

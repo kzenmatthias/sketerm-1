@@ -1,7 +1,9 @@
-//! Streaming file hashes shared by deployment and daemon diagnostics.
+//! SHA-256 of files and byte strings, shared by deployment, daemon
+//! diagnostics and the MCP transfer tools.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
+const clock = @import("clock.zig");
 const pathZ = @import("pathz.zig").pathZ;
 
 pub const Sha256 = struct {
@@ -9,8 +11,14 @@ pub const Sha256 = struct {
     size: u64,
 };
 
-/// Hash a regular file without loading it into memory.
+/// Hash a regular file without loading it into memory; null for anything
+/// that is not a readable regular file.
 pub fn sha256File(path: []const u8) ?Sha256 {
+    return sha256FileUntil(path, std.math.maxInt(i64));
+}
+
+/// `sha256File`, giving up (null) once `clock.nowMs` reaches `deadline_ms`.
+pub fn sha256FileUntil(path: []const u8, deadline_ms: i64) ?Sha256 {
     var path_buf: [4096]u8 = undefined;
     const fd = c.open(pathZ(&path_buf, path) catch return null, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK);
     if (fd < 0) return null;
@@ -22,6 +30,7 @@ pub fn sha256File(path: []const u8) ?Sha256 {
     var size: u64 = 0;
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
+        if (clock.nowMs() >= deadline_ms) return null;
         const n = c.read(fd, &buf, buf.len);
         if (n > 0) {
             hash.update(buf[0..@intCast(n)]);
@@ -60,4 +69,6 @@ test "sha256File hashes bytes and reports size" {
         "aa01138087672177e199f5dd371bead0f60fafdf89597e6af0c33b6c68d732f3",
         &result.hex,
     );
+    try std.testing.expect(sha256FileUntil(std.mem.span(@as([*:0]const u8, @ptrCast(&name))), clock.nowMs()) == null);
+    try std.testing.expect(sha256File("/tmp") == null);
 }

@@ -66,6 +66,7 @@ const routeexit = @import("routeexit.zig");
 const clock = @import("../util/clock.zig");
 const png_codec = @import("../util/png.zig");
 const atomicwrite = @import("../util/atomicwrite.zig");
+const filehash = @import("../util/filehash.zig");
 const mcp_term = @import("mcp_term.zig");
 const webtabs = @import("webtabs.zig");
 const webnav = @import("webnav.zig");
@@ -4131,7 +4132,7 @@ fn evalToFile(
     try fileFacts(&res, path);
     try res.fact("bytes", bytes.len);
     try res.fact("format", format);
-    if (mcp_term.sha256File(path)) |hex| try res.fact("sha256", hex[0..]);
+    if (filehash.sha256File(path)) |h| try res.fact("sha256", h.hex[0..]);
     try res.fact("truncated", truncated);
     if (total_chars) |n| try res.fact("total_chars", n);
     if (truncated) {
@@ -7296,8 +7297,8 @@ pub fn extensionFor(mime: []const u8, kind: []const u8) []const u8 {
 
 pub fn writeBodyFile(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !union(enum) { sha: []const u8, err: Fail } {
     atomicwrite.writeFileExact(path, bytes, 0o600) catch |e| return .{ .err = fail(.io_failed, try std.fmt.allocPrint(arena, "could not write {s} ({s})", .{ path, @errorName(e) })) };
-    const hex = mcp_term.sha256File(path) orelse return .{ .sha = "" };
-    return .{ .sha = try arena.dupe(u8, &hex) };
+    const h = filehash.sha256File(path) orelse return .{ .sha = "" };
+    return .{ .sha = try arena.dupe(u8, &h.hex) };
 }
 
 /// The live capture and view, or the refusal to answer with.
@@ -8360,7 +8361,7 @@ fn printTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, view: 
     try res.fact("path", path);
     try fileFacts(&res, path);
     try res.fact("bytes", bytes);
-    if (mcp_term.sha256File(path)) |hex| try res.fact("sha256", try arena.dupe(u8, hex[0..]));
+    if (filehash.sha256File(path)) |h| try res.fact("sha256", h.hex[0..]);
     try res.fact("paper", @tagName(paper));
     try res.fact("css_page_size", css_page_size);
     try res.fact("no_margins", no_margins);
@@ -8641,7 +8642,7 @@ fn runOneDownload(
             .path = final_path,
             .state = "done",
             .bytes = mcp_term.fileSize(final_path) orelse last.received,
-            .sha256 = if (mcp_term.sha256File(final_path)) |hex| try arena.dupe(u8, hex[0..]) else "",
+            .sha256 = if (filehash.sha256File(final_path)) |h| try arena.dupe(u8, h.hex[0..]) else "",
         } };
     }
     return .{ .out = .{

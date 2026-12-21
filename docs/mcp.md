@@ -429,8 +429,9 @@ It replaces the tar + `scp_put` per host + unpack per host loop.
   would send and delete (`sent`/`deleted`) and the text lane lists the
   first paths.
 - At most 4 targets run at once, one deadline (`timeout_ms`, max 120 s)
-  covers every leg, and a failed target is a `targets[]` entry with
-  `status:"failed"` and an `error`, never an aborted call.
+  covers every leg, the local hashing and archive writing included, and
+  a failed target is a `targets[]` entry with `status:"failed"` and an
+  `error`, never an aborted call.
   `capabilities` reports `file_sync` and `file_sync_local_rsync`.
 
 ## Terminal waits
