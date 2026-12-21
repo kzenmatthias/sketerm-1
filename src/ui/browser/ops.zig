@@ -1828,7 +1828,7 @@ pub fn createEntry(self: *BrowserView, tab: *BTab, kind: NewEntryKind, name: []c
         .file => "create",
     };
     if (!self.sendOpOk(tab.hc, .{ .req = req, .op = verb, .path = path })) return;
-    self.deferUndo(req, self.makeUndo(tab.hc.host, if (kind == .directory) .rmdir_created else .delete_created, path, "", ""));
+    self.deferUndo(req, self.makeUndo(tab.hc.host, if (kind == .directory) .rmdir_created else .file_created, path, "", ""));
 }
 
 /// Replace the entry's tag list (comma-separated; empty clears).
@@ -2654,6 +2654,18 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
             else
                 self.restoreHistory(op, direction);
         },
+        .file_created => {
+            var lbl: [128]u8 = undefined;
+            const label = std.fmt.bufPrint(&lbl, "{s} new file {s}", .{ @tagName(direction), std.fs.path.basename(op.a) }) catch "new file history";
+            if (direction == .undo) {
+                self.startHistoryJob(hc, "trash", op.a, "", "", label, op, direction, false);
+            } else if (op.b.len > 0) {
+                self.startHistoryJob(hc, "trash_restore", op.b, op.a, op.p, label, op, direction, false);
+            } else {
+                self.setStatus("the host did not say where it put the file in the trash");
+                self.restoreHistory(op, direction);
+            }
+        },
         .trash_restore => {
             var lbl: [128]u8 = undefined;
             const label = std.fmt.bufPrint(&lbl, "{s} trash {s}", .{ @tagName(direction), std.fs.path.basename(op.b) }) catch "trash history";
@@ -2708,7 +2720,7 @@ test "queue refusal retains every undo and redo step without creating phantom un
     defer view.redo_stack.deinit(a);
     for ([_]HistoryDirection{ .undo, .redo }) |direction| {
         const source = if (direction == .undo) &view.undo_stack else &view.redo_stack;
-        for ([_]@FieldType(UndoOp, "kind"){ .rename_back, .rmdir_created, .link_created, .delete_created, .trash_restore, .rename_batch }) |kind| {
+        for ([_]@FieldType(UndoOp, "kind"){ .rename_back, .rmdir_created, .link_created, .delete_created, .file_created, .trash_restore, .rename_batch }) |kind| {
             const op = view.makeUndo(null, kind, "/new", "/old", "symlink") orelse return error.OutOfMemory;
             defer op.destroy(a);
             try source.append(a, op);
@@ -2764,6 +2776,54 @@ test "undo retries after mutation tracking allocation fails and advances only on
     try t.expectEqual(@as(usize, 0), hc.pending_mutations.count());
 }
 
+test "undoing a new file trashes it, and redo restores what it held" {
+    const t = std.testing;
+    const a = t.allocator;
+    var view = BrowserView{ .allocator = a, .widgets_dead = true };
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    var hc = HostConn{ .view = &view, .host = null, .state = .ready, .conn = .{ .allocator = a, .fd = pair[0] } };
+    defer hc.conn.deinit();
+    defer hc.pending_mutations.deinit(a);
+    try view.conns.append(a, &hc);
+    defer view.conns.deinit(a);
+    defer view.undo_stack.deinit(a);
+    defer view.redo_stack.deinit(a);
+    defer view.pending_jobs.deinit(a);
+    defer view.jobs.deinit(a);
+    defer for (view.jobs.items) |j| {
+        a.free(j.label);
+        a.destroy(j);
+    };
+    const op = view.makeUndo(null, .file_created, "/d/new.txt", "", "") orelse return error.OutOfMemory;
+    defer op.destroy(a);
+    try view.undo_stack.append(a, op);
+
+    const steps = [_]struct { dir: HistoryDirection, verb: []const u8, done: []const u8 }{
+        .{ .dir = .undo, .verb = "\"op\":\"trash\",\"path\":\"/d/new.txt\"", .done = "\"path\":\"/t/files/new.txt\",\"text\":\"/t/info/new.txt.trashinfo\"" },
+        .{ .dir = .redo, .verb = "\"op\":\"trash_restore\",\"path\":\"/t/files/new.txt\",\"to\":\"/d/new.txt\",\"pattern\":\"/t/info/new.txt.trashinfo\"", .done = "\"path\":\"/d/new.txt\"" },
+        // The second undo learns a new place in the trash.
+        .{ .dir = .undo, .verb = "\"op\":\"trash\",\"path\":\"/d/new.txt\"", .done = "\"path\":\"/t/files/new.2.txt\",\"text\":\"/t/info/new.2.txt.trashinfo\"" },
+    };
+    for (steps, 1..) |step, job| {
+        view.beginHistory(step.dir);
+        var sent: [4096]u8 = undefined;
+        const n = c.read(pair[1], &sent, sent.len);
+        try t.expect(n > 0);
+        try t.expect(std.mem.indexOf(u8, sent[0..@intCast(n)], step.verb) != null);
+        try t.expectEqual(@as(usize, 1), view.pending_jobs.items.len);
+        var buf: [256]u8 = undefined;
+        _ = view.onReply(&hc, try std.fmt.bufPrint(&buf, "{{\"req\":{d},\"ok\":true,\"job\":{d}}}", .{ view.pending_jobs.items[0].req, job }));
+        view.onJobEvent(&hc, try std.fmt.bufPrint(&buf, "{{\"job\":{d},\"ev\":\"done\",{s}}}", .{ job, step.done }));
+        try t.expect(!view.history_busy);
+        const landed = if (step.dir == .undo) &view.redo_stack else &view.undo_stack;
+        try t.expect(landed.items.len == 1 and landed.items[0] == op);
+        try t.expectEqualStrings("/d/new.txt", op.a);
+    }
+    try t.expectEqualStrings("/t/files/new.2.txt", op.b);
+}
+
 pub fn finishHistory(self: *BrowserView, op: *UndoOp, direction: HistoryDirection) void {
     self.history_busy = false;
     // The restored/recreated entry is selected, so the next verb (a
@@ -2782,14 +2842,15 @@ pub fn restoreHistory(self: *BrowserView, op: *UndoOp, direction: HistoryDirecti
 }
 
 pub fn updateTrashResult(self: *BrowserView, op: *UndoOp, trashed: []const u8, info: []const u8) void {
-    const a = self.allocator.dupe(u8, trashed) catch return;
+    const path = self.allocator.dupe(u8, trashed) catch return;
     const p = self.allocator.dupe(u8, info) catch {
-        self.allocator.free(a);
+        self.allocator.free(path);
         return;
     };
-    self.allocator.free(op.a);
+    const slot = if (op.kind == .file_created) &op.b else &op.a;
+    if (slot.len > 0) self.allocator.free(slot.*);
     if (op.p.len > 0) self.allocator.free(op.p);
-    op.a = a;
+    slot.* = path;
     op.p = p;
 }
 

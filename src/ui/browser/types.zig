@@ -1463,7 +1463,10 @@ pub const FileColor = struct {
 
 /// One undoable mutation. `a`/`b`/`p` meanings depend on kind:
 /// rename_back: a = current path, b = original path;
-/// delete_created: a = the path our copy created;
+/// delete_created: a = the path our copy created, b = its source;
+/// file_created: a = the empty file New File created, b and p = where
+/// undo put it in the trash. It may hold work by then, so undo never
+/// deletes it, and redo brings it back with that work;
 /// trash_restore: a = trashed path, b = original path, p = info file;
 /// rmdir_created: a = the directory mkdir created;
 /// link_created: a = the link created, b = its target, p = the verb
@@ -1472,7 +1475,7 @@ pub const FileColor = struct {
 /// NUL-separated lists in execution order (`filebrowser/batchrename.zig`).
 pub const UndoOp = struct {
     host: ?[]u8,
-    kind: enum { rename_back, delete_created, trash_restore, rmdir_created, link_created, rename_batch },
+    kind: enum { rename_back, delete_created, file_created, trash_restore, rmdir_created, link_created, rename_batch },
     a: []u8,
     b: []u8 = &.{},
     p: []u8 = &.{},
@@ -1505,7 +1508,7 @@ pub const UndoOp = struct {
         return switch (self.kind) {
             .rename_back => if (undo) self.b else self.a,
             .trash_restore => if (undo) self.b else null,
-            .delete_created, .rmdir_created, .link_created => if (undo) null else self.a,
+            .delete_created, .file_created, .rmdir_created, .link_created => if (undo) null else self.a,
             // Many entries: the run selects each as its rename lands.
             .rename_batch => null,
         };
@@ -1515,6 +1518,7 @@ pub const UndoOp = struct {
         return switch (self.kind) {
             .rename_back => "undo rename/move",
             .delete_created => "undo copy (delete the created item)",
+            .file_created => "undo new file (move it to the trash)",
             .trash_restore => "undo trash (restore)",
             .rmdir_created => "undo new folder",
             .link_created => "undo link creation",
