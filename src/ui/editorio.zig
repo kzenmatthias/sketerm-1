@@ -82,8 +82,9 @@ pub fn KeyedPool(comptime Conn: type, comptime Ops: type) type {
     return struct {
         const Self = @This();
 
-        mutex: c.pthread_mutex_t = std.mem.zeroes(c.pthread_mutex_t),
-        inited: bool = false,
+        /// `std.c`'s type because its default value is the platform's static initialiser: the first users are
+        /// several workers at once, too late to initialise it.
+        mutex: std.c.pthread_mutex_t = .{},
         idle: std.ArrayList(Idle) = .empty,
         alloc: std.mem.Allocator,
 
@@ -102,15 +103,11 @@ pub fn KeyedPool(comptime Conn: type, comptime Ops: type) type {
         };
 
         fn lock(self: *Self) void {
-            if (!self.inited) {
-                _ = c.pthread_mutex_init(&self.mutex, null);
-                self.inited = true;
-            }
-            _ = c.pthread_mutex_lock(&self.mutex);
+            _ = std.c.pthread_mutex_lock(&self.mutex);
         }
 
         fn unlock(self: *Self) void {
-            _ = c.pthread_mutex_unlock(&self.mutex);
+            _ = std.c.pthread_mutex_unlock(&self.mutex);
         }
 
         /// A healthy idle connection for `host`, else a fresh dial.
