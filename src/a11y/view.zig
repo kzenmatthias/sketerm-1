@@ -432,7 +432,8 @@ pub fn diffChars(old: []const u8, new: []const u8) ?Change {
     var p: usize = 0;
     const pmax = @min(old.len, new.len);
     while (p < pmax and old[p] == new[p]) p += 1;
-    while (p > 0 and (old[p] & 0xC0) == 0x80) p -= 1;
+    // Past the end of `old` (text was appended) is a boundary already.
+    while (p > 0 and p < old.len and (old[p] & 0xC0) == 0x80) p -= 1;
     // Byte-wise common suffix over the remainder, on boundaries.
     var s: usize = 0;
     const smax = @min(old.len, new.len) - p;
@@ -459,6 +460,25 @@ fn feed(screen: *Screen, s: []const u8) void {
         '\r', '\n' => screen.apply(.{ .execute = ch }),
         else => screen.apply(.{ .print = ch }),
     };
+}
+
+test "diffChars reads nothing past text that was appended to or cut short" {
+    // Heap copies of the exact size, so a read past the end is out of bounds.
+    const t = std.testing;
+    const Case = struct { old: []const u8, new: []const u8, want: Change };
+    for ([_]Case{
+        .{ .old = "ab", .new = "abc", .want = .{ .del_start = 2, .del_end = 2, .ins_start = 2, .ins_end = 3 } },
+        .{ .old = "abc", .new = "ab", .want = .{ .del_start = 2, .del_end = 3, .ins_start = 2, .ins_end = 2 } },
+        .{ .old = "", .new = "é", .want = .{ .del_start = 0, .del_end = 0, .ins_start = 0, .ins_end = 1 } },
+        .{ .old = "xé", .new = "xéé", .want = .{ .del_start = 2, .del_end = 2, .ins_start = 2, .ins_end = 3 } },
+        .{ .old = "é", .new = "è", .want = .{ .del_start = 0, .del_end = 1, .ins_start = 0, .ins_end = 1 } },
+    }) |case| {
+        const old = try t.allocator.dupe(u8, case.old);
+        defer t.allocator.free(old);
+        const new = try t.allocator.dupe(u8, case.new);
+        defer t.allocator.free(new);
+        try t.expectEqual(case.want, diffChars(old, new).?);
+    }
 }
 
 test "snapshot: text, caret, and line/word ranges" {
