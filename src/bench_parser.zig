@@ -56,8 +56,9 @@ fn runOne(allocator: std.mem.Allocator, w: Workload) !void {
 }
 
 pub fn main() !void {
-    var gpa: std.heap.DebugAllocator(.{}) = .{};
-    defer _ = gpa.deinit();
+    // What the shipped binaries run on, so the numbers are theirs.
+    var gpa: @import("util/gpa.zig").Process = .{};
+    defer gpa.deinit();
     const allocator = gpa.allocator();
 
     // Pre-compose a few workloads. Each `sample` represents one

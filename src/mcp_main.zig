@@ -17,8 +17,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         );
     }
 
-    var gpa_state: std.heap.DebugAllocator(.{}) = .{};
-    defer _ = gpa_state.deinit();
+    var gpa_state: @import("util/gpa.zig").Process = .{};
+    defer gpa_state.deinit();
     const allocator = gpa_state.allocator();
 
     @import("util/crashlog.zig").install();

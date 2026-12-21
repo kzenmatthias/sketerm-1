@@ -75,8 +75,8 @@ const HELP =
 pub fn main(init: std.process.Init.Minimal) u8 {
     // Before anything removes a variable: see env.detachEnviron.
     @import("util/env.zig").detachEnviron();
-    var gpa_state: std.heap.DebugAllocator(.{}) = .{};
-    defer _ = gpa_state.deinit();
+    var gpa_state: @import("util/gpa.zig").Process = .{};
+    defer gpa_state.deinit();
     const allocator = gpa_state.allocator();
 
     var sock_path: ?[]const u8 = null;

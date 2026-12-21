@@ -286,8 +286,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // than returning through the C runtime.
     var exit_code: u8 = 0;
     {
-        var gpa_state: std.heap.DebugAllocator(.{}) = .{};
-        defer _ = gpa_state.deinit();
+        var gpa_state: @import("../util/gpa.zig").Process = .{};
+        defer gpa_state.deinit();
         const gpa = gpa_state.allocator();
 
         const sock = socket_path orelse blk: {

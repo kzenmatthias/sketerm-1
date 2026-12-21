@@ -315,6 +315,7 @@ comptime {
     _ = @import("util/jsonclone.zig");
     _ = @import("web/resource.zig");
     _ = @import("util/spinlock.zig");
+    _ = @import("util/gpa.zig");
     // browser helper protocol + keymap: pure std, no CEF — the helper
     // itself is opt-in (`zig build web`) but its wire format and key
     // mapping are testable everywhere.
