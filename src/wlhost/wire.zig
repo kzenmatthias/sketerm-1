@@ -207,8 +207,9 @@ pub fn fixedToF64(v: i32) f64 {
     return @as(f64, @floatFromInt(v)) / 256.0;
 }
 
+/// Saturating, and 0 for NaN: the coordinate is whatever a viewer sent.
 pub fn fixedFromF64(v: f64) i32 {
-    return @intFromFloat(@round(v * 256.0));
+    return std.math.lossyCast(i32, @round(v * 256.0));
 }
 
 // ─── tests ──────────────────────────────────────────────────────
@@ -325,4 +326,14 @@ test "fixed point conversions" {
     try t.expectEqual(@as(i32, 256), fixedFromF64(1.0));
     try t.expectEqual(@as(i32, -384), fixedFromF64(-1.5));
     try t.expectEqual(@as(f64, 0.25), fixedToF64(64));
+}
+
+test "a coordinate fixed point cannot hold saturates" {
+    const max = std.math.maxInt(i32);
+    const min = std.math.minInt(i32);
+    for ([_]f64{ 9_000_000, 1e300, std.math.inf(f64) }) |v| {
+        try t.expectEqual(@as(i32, max), fixedFromF64(v));
+        try t.expectEqual(@as(i32, min), fixedFromF64(-v));
+    }
+    try t.expectEqual(@as(i32, 0), fixedFromF64(std.math.nan(f64)));
 }
