@@ -454,8 +454,52 @@ pub const globals = [_]Global{
     .{ .name = 27, .iface = &protocol.xdg_wm_dialog_v1, .version = 1 },
 };
 
+/// Pool storage: zeroed pages that cost memory only once written.
+/// Clients declare far more than they draw in (foot: 512 MiB for each
+/// window, whatever its size).
+const PoolBytes = struct {
+    items: []u8 = &.{},
+
+    const pages = std.heap.page_allocator;
+    const alignment: std.mem.Alignment = .fromByteUnits(std.heap.page_size_min);
+
+    fn resize(self: *PoolBytes, size: usize) error{OutOfMemory}!void {
+        const old = self.items;
+        if (size == 0) return self.deinit();
+        // The raw calls, as `alloc` writes to every page in a safe build.
+        const ra = @returnAddress();
+        const ptr = moved: {
+            if (old.len > 0) {
+                if (pages.rawRemap(old, alignment, size, ra)) |p| break :moved p;
+            }
+            const p = pages.rawAlloc(size, alignment, ra) orelse return error.OutOfMemory;
+            const n = @min(old.len, size);
+            @memcpy(p[0..n], old[0..n]);
+            if (old.len > 0) pages.rawFree(old, alignment, ra);
+            break :moved p;
+        };
+        self.items = ptr[0..size];
+        // Pages arrive zeroed; the rest of the one `old` ended in may not be.
+        const tail = @min(size, std.mem.alignForward(usize, old.len, std.heap.pageSize()));
+        if (tail > old.len) @memset(self.items[old.len..tail], 0);
+    }
+
+    fn deinit(self: *PoolBytes) void {
+        if (self.items.len > 0) pages.rawFree(self.items, alignment, @returnAddress());
+        self.items = &.{};
+    }
+};
+
+/// Most pool memory one connection may have drawn in. A 4K window with
+/// three buffers takes 100 MB and a foot window's scroll pool ends up
+/// at 512 MiB, so this is some 80 of the one or 16 of the other.
+const POOL_BYTES_MAX: u64 = 8 << 30;
+
 const Pool = struct {
-    bytes: std.ArrayList(u8) = .empty,
+    bytes: PoolBytes = .{},
+    /// The written part of `bytes`, first to last byte.
+    drawn_lo: usize = std.math.maxInt(usize),
+    drawn_hi: usize = 0,
     /// Live wl_buffers created from this pool; the bytes are freed
     /// only when this reaches 0 on a destroyed pool (wl_shm_pool
     /// destructor semantics keep the memory alive for buffers).
@@ -469,8 +513,13 @@ const Pool = struct {
     vdec: vcodec.StreamDecoder = .{},
 
     pub fn deinit(self: *Pool, a: std.mem.Allocator) void {
-        self.bytes.deinit(a);
+        _ = a;
+        self.bytes.deinit();
         self.vdec.deinit();
+    }
+
+    fn drawnBytes(self: *const Pool) usize {
+        return self.drawn_hi -| self.drawn_lo;
     }
 };
 
@@ -828,9 +877,12 @@ pub const Compositor = struct {
     /// registry is what makes cross-client parenting resolve.
     foreign_shared: ?*ForeignRegistry = null,
     foreign_local: ForeignRegistry = .{},
-    /// The daemon brain tracks pool identity but has no pixel consumer;
-    /// replicas retain the default and allocate their renderable copy.
-    materialize_dmabuf_pools: bool = true,
+    /// The daemon brain tracks pool identity but has no pixel consumer
+    /// and is fed no pixels; replicas retain the default and hold their
+    /// renderable copy.
+    materialize_pools: bool = true,
+    pool_bytes_max: u64 = POOL_BYTES_MAX,
+    pool_max_warned: bool = false,
     /// Compiled xkb keymap announced to the app's keyboards. Must
     /// match whoever drives the seat (see keymaps.zig).
     keymap: []const u8 = us_keymap,
@@ -846,9 +898,32 @@ pub const Compositor = struct {
     /// those updates remain visible to frame assembly and must start at a
     /// deterministic value.
     fn resizePoolBytes(self: *Compositor, pool: *Pool, size: usize) Error!void {
-        const old_len = pool.bytes.items.len;
-        try pool.bytes.resize(self.allocator, size);
-        if (size > old_len) @memset(pool.bytes.items[old_len..], 0);
+        if (self.materialize_pools) try pool.bytes.resize(size);
+    }
+
+    /// The pool bytes an update writes, or null to drop it because the
+    /// connection holds all the pixels it may: its buffer then stays as
+    /// it was, stale or blank, and the app and the viewer both live on.
+    fn drawIn(self: *Compositor, pool: *Pool, offset: usize, len: usize) Error!?[]u8 {
+        const end = offset + len;
+        if (end > pool.bytes.items.len) return Error.Protocol;
+        const lo = @min(pool.drawn_lo, offset);
+        const hi = @max(pool.drawn_hi, end);
+        if (hi - lo > pool.drawnBytes()) {
+            var total: u64 = hi - lo - pool.drawnBytes();
+            var it = self.pools.valueIterator();
+            while (it.next()) |p| total += p.drawnBytes();
+            var oit = self.orphan_pools.valueIterator();
+            while (oit.next()) |p| total += p.drawnBytes();
+            if (total > self.pool_bytes_max) {
+                if (!self.pool_max_warned) diag.print("wlhost: app holds over {d} MiB of window buffers; dropping updates\n", .{self.pool_bytes_max >> 20});
+                self.pool_max_warned = true;
+                return null;
+            }
+            pool.drawn_lo = lo;
+            pool.drawn_hi = hi;
+        }
+        return pool.bytes.items[offset..end];
     }
 
     /// Install a fresh pool incarnation under `id`. A displaced
@@ -1727,25 +1802,20 @@ pub const Compositor = struct {
             .pool_update => {
                 const upd = pipe.decodePoolUpdate(payload) orelse return Error.Protocol;
                 const pool = self.pools.getPtr(upd.pool) orelse return Error.Protocol;
-                const end = @as(usize, upd.offset) + upd.bytes.len;
-                if (end > pool.bytes.items.len) return Error.Protocol;
-                @memcpy(pool.bytes.items[upd.offset..end], upd.bytes);
+                const dst = try self.drawIn(pool, upd.offset, upd.bytes.len) orelse return;
+                @memcpy(dst, upd.bytes);
             },
             .pool_update_z => {
                 const upd = pipe.decodePoolUpdateZ(payload) orelse return Error.Protocol;
                 const pool = self.pools.getPtr(upd.pool) orelse return Error.Protocol;
-                const end = @as(usize, upd.offset) + upd.raw_len;
-                if (end > pool.bytes.items.len) return Error.Protocol;
-                _ = @import("zpool.zig").decompress(upd.z, pool.bytes.items[upd.offset..end]) catch
-                    return Error.Protocol;
+                const dst = try self.drawIn(pool, upd.offset, upd.raw_len) orelse return;
+                _ = @import("zpool.zig").decompress(upd.z, dst) catch return Error.Protocol;
             },
             .pool_update_c => {
                 const upd = pipe.decodePoolUpdateC(payload) orelse return Error.Protocol;
                 const pool = self.pools.getPtr(upd.pool) orelse return Error.Protocol;
-                const end = @as(usize, upd.offset) + upd.body.raw_len;
-                if (end > pool.bytes.items.len) return Error.Protocol;
-                pixcodec.decodeBody(upd.body, pool.bytes.items[upd.offset..end]) catch
-                    return Error.Protocol;
+                const dst = try self.drawIn(pool, upd.offset, upd.body.raw_len) orelse return;
+                pixcodec.decodeBody(upd.body, dst) catch return Error.Protocol;
             },
             .pool_serial => {
                 // Adopt the daemon's incarnation serial (trails every
@@ -1774,10 +1844,8 @@ pub const Compositor = struct {
                 // A serial we no longer retain (freed on the last
                 // buffer release) is stale data, not a protocol fault.
                 const pool = self.poolBySerial(upd.serial) orelse return;
-                const end = @as(usize, upd.offset) + upd.body.raw_len;
-                if (end > pool.bytes.items.len) return Error.Protocol;
-                pixcodec.decodeBody(upd.body, pool.bytes.items[upd.offset..end]) catch
-                    return Error.Protocol;
+                const dst = try self.drawIn(pool, upd.offset, upd.body.raw_len) orelse return;
+                pixcodec.decodeBody(upd.body, dst) catch return Error.Protocol;
             },
             .pool_vtile => if (comptime build_options.video) {
                 const vt = pipe.decodePoolVtile(payload) orelse return Error.Protocol;
@@ -1803,10 +1871,10 @@ pub const Compositor = struct {
                 // Blit the decoded BGRA into the pool mirror at offset,
                 // uw*4 bytes per row stepping by row_stride.
                 const stride: usize = vt.row_stride;
-                const base: usize = vt.offset;
-                if (stride < uw * 4 or base + (uh - 1) * stride + uw * 4 > pool.bytes.items.len) return Error.Protocol;
+                if (stride < uw * 4) return Error.Protocol;
+                const dst = try self.drawIn(pool, vt.offset, (uh - 1) * stride + uw * 4) orelse return;
                 for (0..uh) |r| {
-                    @memcpy(pool.bytes.items[base + r * stride ..][0 .. uw * 4], self.vscratch.items[r * uw * 4 ..][0 .. uw * 4]);
+                    @memcpy(dst[r * stride ..][0 .. uw * 4], self.vscratch.items[r * uw * 4 ..][0 .. uw * 4]);
                 }
             },
             .pool_destroy => {
@@ -8549,4 +8617,95 @@ test "state-sync: a v10 replica gets no modality field and no dialog table" {
     try t.expect(!replica.dead);
     try t.expect(!replica.surfaces.get(10).?.modal);
     try t.expectEqual(@as(usize, 0), rtv.modal_events);
+}
+
+/// Resident memory of this process in bytes (Linux).
+fn residentBytes() !usize {
+    const c = @import("../c.zig").c;
+    const fd = c.open("/proc/self/statm", c.O_RDONLY);
+    if (fd < 0) return error.SkipZigTest;
+    defer _ = c.close(fd);
+    var buf: [128]u8 = undefined;
+    const n = c.read(fd, &buf, buf.len);
+    if (n <= 0) return error.SkipZigTest;
+    var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
+    _ = it.next();
+    return try std.fmt.parseInt(usize, it.next().?, 10) * std.heap.pageSize();
+}
+
+test "a pool costs memory only where the client drew" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    try shmSetup(&comp);
+    // foot declares half a GiB per window up front.
+    const size = 512 << 20;
+    const before = try residentBytes();
+    try createPool(&comp, 9, size);
+    var unit: std.ArrayList(u8) = .empty;
+    defer unit.deinit(t.allocator);
+    try pipe.appendPoolUpdate(&unit, t.allocator, 9, size - 4, &.{ 1, 2, 3, 4 });
+    try comp.feed(unit.items);
+    try t.expect((try residentBytes()) -| before < 32 << 20);
+    const bytes = comp.pools.get(9).?.bytes.items;
+    try t.expectEqual(@as(usize, size), bytes.len);
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 1, 2, 3, 4 }, bytes[size - 8 ..]);
+}
+
+test "a growing pool keeps its pixels and zeroes the rest" {
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    const pool = try comp.freshPool(77, 64);
+    @memset(pool.bytes.items, 7);
+    for ([_]usize{ 40, 5000, 300_000 }) |size| {
+        try comp.resizePoolBytes(pool, size);
+        try t.expectEqual(size, pool.bytes.items.len);
+        try t.expect(std.mem.allEqual(u8, pool.bytes.items[0..40], 7));
+        try t.expect(std.mem.allEqual(u8, pool.bytes.items[40..], 0));
+    }
+}
+
+test "updates past a connection's pool memory are dropped, not fatal" {
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    comp.pool_bytes_max = 96;
+    comp.pool_max_warned = true;
+    try shmSetup(&comp);
+    try createPool(&comp, 9, 4096);
+    try createPool(&comp, 10, 4096);
+    const px: [64]u8 = @splat(5);
+    const Draw = struct {
+        fn at(cp: *Compositor, pool: u32, offset: u32, bytes: []const u8) !void {
+            var unit: std.ArrayList(u8) = .empty;
+            defer unit.deinit(t.allocator);
+            try pipe.appendPoolUpdate(&unit, t.allocator, pool, offset, bytes);
+            try cp.feed(unit.items);
+        }
+    };
+    try Draw.at(&comp, 9, 1024, &px);
+    try Draw.at(&comp, 10, 0, &px); // 128 in all: dropped
+    try t.expect(std.mem.allEqual(u8, comp.pools.get(10).?.bytes.items, 0));
+    try t.expect(!comp.dead);
+    // What fits still lands, a redraw costs nothing, freeing makes room.
+    try Draw.at(&comp, 10, 0, px[0..32]);
+    try Draw.at(&comp, 9, 1024, &@as([64]u8, @splat(6)));
+    try t.expectEqual(@as(u8, 5), comp.pools.get(10).?.bytes.items[31]);
+    try t.expectEqual(@as(u8, 6), comp.pools.get(9).?.bytes.items[1024 + 63]);
+    try destroyPool(&comp, 9);
+    try Draw.at(&comp, 10, 0, &px);
+    try t.expectEqual(@as(u8, 5), comp.pools.get(10).?.bytes.items[63]);
+}
+
+test "a brain that shows nothing holds no pool memory" {
+    var comp = try Compositor.init(t.allocator, .{});
+    defer comp.deinit();
+    comp.materialize_pools = false;
+    try shmSetup(&comp);
+    try createPool(&comp, 9, 64);
+    try createBuffer(&comp, 9, 10, 4, 4, 16);
+    try t.expectEqual(@as(usize, 0), comp.pools.get(9).?.bytes.items.len);
+    try t.expect(!comp.dead);
 }

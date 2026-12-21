@@ -479,10 +479,7 @@ pub fn request(self: *Compositor, hdr: wire.Header, body: []const u8) Error!void
             try self.register(id, &protocol.wl_buffer);
             // The daemon importer normalizes source offset/stride
             // into a tight synthetic CPU pool for every replica.
-            const pool = try self.freshPool(
-                id,
-                if (self.materialize_dmabuf_pools) @intCast(pool_size_u64) else 0,
-            );
+            const pool = try self.freshPool(id, @intCast(pool_size_u64));
             pool.buffers = 1;
             try self.buffers.put(self.allocator, id, .{
                 .pool = id,

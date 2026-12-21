@@ -4990,7 +4990,7 @@ pub const Daemon = struct {
         s.foreign.wake_ctx = self;
         brain.foreign_shared = &s.foreign;
         brain.keymap = s.kb_keymap;
-        brain.materialize_dmabuf_pools = false;
+        brain.materialize_pools = false;
         // Opt-in (see get_registry); the softgl force in pty.zig is
         // dropped by the same switches. Per-session via SpawnReq.gpu
         // (`sketerm app --gpu`), daemon-wide via env.
@@ -5821,6 +5821,12 @@ pub const Daemon = struct {
                 while (off < mirror.size) {
                     const len = @min(POOL_CHUNK, mirror.size - off);
                     const raw = mirror.ptr[off..][0..len];
+                    // A replica's pool starts zeroed, and pools are
+                    // mostly declared, not drawn in.
+                    if (std.mem.allEqual(u8, raw, 0)) {
+                        off += len;
+                        continue;
+                    }
                     var sc: wlpixcodec.Scratch = .{};
                     defer sc.deinit(self.allocator);
                     const enc = wlpixcodec.encodeOrRaw(&sc, self.allocator, raw, len);
@@ -5848,6 +5854,10 @@ pub const Daemon = struct {
                     while (off < mirror.size) {
                         const len = @min(POOL_CHUNK, mirror.size - off);
                         const raw = mirror.ptr[off..][0..len];
+                        if (std.mem.allEqual(u8, raw, 0)) {
+                            off += len;
+                            continue;
+                        }
                         var sc: wlpixcodec.Scratch = .{};
                         defer sc.deinit(self.allocator);
                         const enc = wlpixcodec.encodeOrRaw(&sc, self.allocator, raw, len);
