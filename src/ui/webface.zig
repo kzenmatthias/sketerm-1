@@ -4366,6 +4366,22 @@ test "a page popup's file choosers are watched, an inspector's are not" {
     }
 }
 
+test "a pick too long for one frame is reported, not lost" {
+    const t = std.testing;
+    var cl: Client = .{};
+    const peer = try openTestLink(&cl, t.allocator);
+    defer closeTestLink(&cl, peer);
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true, .view_live = true };
+    const paths = try t.allocator.alloc(u8, 70_000);
+    defer t.allocator.free(paths);
+    @memset(paths, 'a');
+    try t.expect(wf_upload.arm(&face, 5, 1, paths[0..100]));
+    try t.expectEqual(@as(u32, 5), face.upload_req);
+    try t.expect(!wf_upload.arm(&face, 6, 1, paths));
+    // Nothing went out, so no answer to 6 will ever come.
+    try t.expectEqual(@as(u32, 0), face.upload_req);
+}
+
 test "download and PDF file URIs preserve reserved filename characters" {
     const path = "/tmp/report#1? 100%.pdf";
     const file = c.g_file_new_for_path(path) orelse return error.OutOfMemory;

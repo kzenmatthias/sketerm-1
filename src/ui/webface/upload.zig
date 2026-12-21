@@ -157,9 +157,18 @@ fn onPicked(user: ?*anyopaque, result: ?fpicker.Result) void {
         if (paths.items.len != 0) paths.append(ctx.allocator, 0) catch return;
         paths.appendSlice(ctx.allocator, path) catch return;
     }
-    const req = nextReq();
+    _ = arm(self, nextReq(), ctx.chooser, paths.items);
+}
+
+/// Answer `chooser` with the NUL-joined `paths`. One wire string holds them all, so a pick can be too long to send.
+/// @return whether the answer went out
+pub fn arm(self: *WebFace, req: u32, chooser: u32, paths: []const u8) bool {
     self.upload_req = req;
-    self.cl.post(proto.UploadArm{ .view = self.view, .req = req, .paths = paths.items, .chooser = ctx.chooser });
+    if (self.cl.postChecked(proto.UploadArm{ .view = self.view, .req = req, .paths = paths, .chooser = chooser })) return true;
+    self.upload_req = 0;
+    // A lost connection already says so on the page.
+    if (self.cl.state == .ready) self.toast("Too many files for one upload. Pick fewer files.");
+    return false;
 }
 
 /// Start delivering `specs` to the helper's machine: ask it for a tree to put them in.
@@ -248,8 +257,7 @@ fn onJobTick(user: ?*anyopaque) callconv(.c) c.gboolean {
         if (paths.items.len != 0) paths.append(self.allocator, 0) catch return oom(self);
         paths.appendSlice(self.allocator, f.dst) catch return oom(self);
     }
-    self.upload_req = job.req;
-    self.cl.post(proto.UploadArm{ .view = self.view, .req = job.req, .paths = paths.items, .chooser = job.chooser });
+    _ = arm(self, job.req, job.chooser, paths.items);
     dropUploadJob(self);
     return 0;
 }
