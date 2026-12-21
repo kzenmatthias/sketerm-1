@@ -122,29 +122,53 @@ pub const StagePin = struct {
     }
 };
 
-/// Local auto-saves publish only a completed sibling; the name chosen at offer time is not a reservation.
-pub const AutoSave = struct {
-    stage: ?[:0]u8 = null,
+/// The file the engine writes one download into, owned together with the proof that it is ours.
+pub const Stage = struct {
+    path: ?[:0]u8 = null,
     pin: StagePin = .{},
 
-    pub fn begin(self: *AutoSave, a: std.mem.Allocator, destination: []const u8) !void {
-        const dir = std.fs.path.dirname(destination) orelse return error.BadDestination;
-        const tmp = try std.fmt.allocPrintSentinel(a, "{s}/.sketerm-download-XXXXXX", .{dir}, 0);
+    /// Reserve a fresh `<prefix>-XXXXXX`.
+    pub fn begin(self: *Stage, a: std.mem.Allocator, prefix: []const u8) !void {
+        const tmp = try std.fmt.allocPrintSentinel(a, "{s}-XXXXXX", .{prefix}, 0);
         errdefer a.free(tmp);
         try self.pin.create(tmp);
-        self.stage = tmp;
+        self.path = tmp;
     }
 
-    pub fn discard(self: *AutoSave, a: std.mem.Allocator) void {
-        const tmp = self.stage orelse return;
-        self.pin.discard(tmp.ptr);
-        a.free(tmp);
-        self.stage = null;
+    /// `begin` in the directory of `destination`, so `publish` is a rename.
+    pub fn beginBeside(self: *Stage, a: std.mem.Allocator, destination: []const u8) !void {
+        const dir = std.fs.path.dirname(destination) orelse return error.BadDestination;
+        const prefix = try std.fmt.allocPrint(a, "{s}/.sketerm-download", .{dir});
+        defer a.free(prefix);
+        try self.begin(a, prefix);
     }
 
-    pub fn publish(self: *AutoSave, a: std.mem.Allocator, name: []const u8, received: u64) ![]u8 {
-        const tmp = self.stage orelse return error.MissingStage;
-        if (!self.pin.complete(tmp.ptr, received)) return error.Incomplete;
+    pub fn complete(self: *Stage, received: u64) bool {
+        const p = self.path orelse return false;
+        return self.pin.complete(p.ptr, received);
+    }
+
+    pub fn matches(self: *const Stage) bool {
+        const p = self.path orelse return false;
+        return self.pin.matches(p.ptr);
+    }
+
+    /// Let go of the file and leave it where it is.
+    pub fn release(self: *Stage, a: std.mem.Allocator) void {
+        self.pin.close();
+        if (self.path) |p| a.free(p);
+        self.path = null;
+    }
+
+    pub fn discard(self: *Stage, a: std.mem.Allocator) void {
+        if (self.path) |p| self.pin.discard(p.ptr);
+        self.release(a);
+    }
+
+    /// Move the completed file to the first free `name` beside it; the name chosen at offer time is not a reservation.
+    pub fn publish(self: *Stage, a: std.mem.Allocator, name: []const u8, received: u64) ![]u8 {
+        const tmp = self.path orelse return error.MissingStage;
+        if (!self.complete(received)) return error.Incomplete;
         const dir = std.fs.path.dirname(tmp) orelse return error.BadDestination;
         var buf: [4096]u8 = undefined;
         var z: [4096]u8 = undefined;
@@ -152,15 +176,13 @@ pub const AutoSave = struct {
             const target = uniquePath(&buf, dir, name, 100) orelse return error.NoDestination;
             const target_z = try pathz.pathZ(&z, target);
             const owned = try a.dupe(u8, target);
-            if (!self.pin.matches(tmp.ptr)) {
+            if (!self.matches()) {
                 a.free(owned);
                 return error.Incomplete;
             }
             switch (@import("../util/platform.zig").renameNoReplace(tmp.ptr, target_z)) {
                 .ok => {
-                    self.pin.close();
-                    a.free(tmp);
-                    self.stage = null;
+                    self.release(a);
                     return owned;
                 },
                 .exists => a.free(owned),
@@ -233,11 +255,11 @@ test "competing auto-saves keep both files and skip a dangling link" {
     defer td.remove();
     var buf: [512]u8 = undefined;
     const target = try std.fmt.bufPrintSentinel(&buf, "{s}/a.bin", .{td.path()}, 0);
-    var first: AutoSave = .{};
-    var second: AutoSave = .{};
-    try first.begin(t.allocator, target);
+    var first: Stage = .{};
+    var second: Stage = .{};
+    try first.beginBeside(t.allocator, target);
     defer first.discard(t.allocator);
-    try second.begin(t.allocator, target);
+    try second.beginBeside(t.allocator, target);
     defer second.discard(t.allocator);
     try t.expect(c.symlink("missing", target.ptr) == 0);
     const one = try first.publish(t.allocator, "a.bin", 0);
@@ -265,10 +287,10 @@ test "auto-save retry and dismissal leave a same-size replacement alone" {
     var buf: [512]u8 = undefined;
     const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
     for ([_]bool{ false, true }) |retry| {
-        var save: AutoSave = .{};
-        try save.begin(t.allocator, dest);
+        var save: Stage = .{};
+        try save.beginBeside(t.allocator, dest);
         defer save.discard(t.allocator);
-        const tmp = try t.allocator.dupeSentinel(u8, save.stage.?, 0);
+        const tmp = try t.allocator.dupeSentinel(u8, save.path.?, 0);
         defer t.allocator.free(tmp);
         // Simulate Chromium replacing the empty reservation before the first publish.
         try t.expect(c.unlink(tmp.ptr) == 0);
@@ -283,7 +305,7 @@ test "auto-save retry and dismissal leave a same-size replacement alone" {
         try t.expect(c.fclose(other) == 0);
         if (retry) try t.expectError(error.Incomplete, save.publish(t.allocator, "save.bin", 4));
         save.discard(t.allocator);
-        try t.expect(save.pin.fd < 0 and save.stage == null);
+        try t.expect(save.pin.fd < 0 and save.path == null);
         try t.expect(c.access(dest.ptr, c.F_OK) != 0);
         try expectBytes(tmp.ptr, "KEEP");
     }
@@ -295,8 +317,8 @@ test "auto-save retry publishes the original completed file and releases its pin
     defer td.remove();
     var buf: [512]u8 = undefined;
     const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
-    var save: AutoSave = .{};
-    try save.begin(t.allocator, dest);
+    var save: Stage = .{};
+    try save.beginBeside(t.allocator, dest);
     defer save.discard(t.allocator);
     try t.expect(c.write(save.pin.fd, "DATA", 4) == 4);
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
@@ -304,7 +326,7 @@ test "auto-save retry publishes the original completed file and releases its pin
     const path = try save.publish(t.allocator, "save.bin", 4);
     defer t.allocator.free(path);
     try t.expectEqualStrings(dest, path);
-    try t.expect(save.pin.fd < 0 and save.stage == null);
+    try t.expect(save.pin.fd < 0 and save.path == null);
     try expectBytes(dest.ptr, "DATA");
 }
 
@@ -315,10 +337,10 @@ test "unfinished and completed auto-save cleanup removes only the owned file" {
     var buf: [512]u8 = undefined;
     const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
     for ([_]bool{ false, true }) |completed| {
-        var save: AutoSave = .{};
-        try save.begin(t.allocator, dest);
+        var save: Stage = .{};
+        try save.beginBeside(t.allocator, dest);
         defer save.discard(t.allocator);
-        const tmp = try t.allocator.dupeSentinel(u8, save.stage.?, 0);
+        const tmp = try t.allocator.dupeSentinel(u8, save.path.?, 0);
         defer t.allocator.free(tmp);
         try t.expect(c.write(save.pin.fd, "DATA", 4) == 4);
         if (completed) {
@@ -338,10 +360,10 @@ test "a canceled auto-save the engine finished anyway is removed once its pin is
     defer td.remove();
     var buf: [512]u8 = undefined;
     const dest = try std.fmt.bufPrintSentinel(&buf, "{s}/save.bin", .{td.path()}, 0);
-    var save: AutoSave = .{};
-    try save.begin(t.allocator, dest);
+    var save: Stage = .{};
+    try save.beginBeside(t.allocator, dest);
     defer save.discard(t.allocator);
-    const tmp = try t.allocator.dupeSentinel(u8, save.stage.?, 0);
+    const tmp = try t.allocator.dupeSentinel(u8, save.path.?, 0);
     defer t.allocator.free(tmp);
     // Chromium renames its finished file over the empty reservation.
     var engine_buf: [512]u8 = undefined;
@@ -350,7 +372,7 @@ test "a canceled auto-save the engine finished anyway is removed once its pin is
     try t.expect(c.fwrite("DATA", 1, 4, data) == 4);
     try t.expect(c.fclose(data) == 0);
     try t.expect(c.rename(engine.ptr, tmp.ptr) == 0);
-    try t.expect(save.pin.complete(tmp.ptr, 4));
+    try t.expect(save.complete(4));
     save.discard(t.allocator);
     try t.expect(c.access(tmp.ptr, c.F_OK) != 0 and c.access(dest.ptr, c.F_OK) != 0);
 }

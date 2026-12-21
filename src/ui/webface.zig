@@ -3563,7 +3563,6 @@ pub const WebFace = struct {
     pub const findDownload = wf_print.findDownload;
     pub const onDownloadOffer = wf_print.onDownloadOffer;
     pub const autoAcceptDownload = wf_print.autoAcceptDownload;
-    pub const stagingPath = wf_print.stagingPath;
     pub const rememberDownloadDir = wf_print.rememberDownloadDir;
     pub const startDownload = wf_print.startDownload;
     pub const startDownloadReq = wf_print.startDownloadReq;
@@ -3575,7 +3574,6 @@ pub const WebFace = struct {
     pub const ensureDlTimer = wf_print.ensureDlTimer;
     pub const stopDlTimer = wf_print.stopDlTimer;
     pub const finishHandoff = wf_print.finishHandoff;
-    pub const dropStaging = wf_print.dropStaging;
     pub const removeDownload = wf_print.removeDownload;
     pub const rowDownload = wf_print.rowDownload;
     pub const webDownloadDismiss = wf_print.webDownloadDismiss;
@@ -4214,23 +4212,24 @@ test "helper loss removes unfinished local staging but leaves completed delivery
     var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
     defer face.downloads.deinit(t.allocator);
     defer for (face.downloads.items) |d| d.free(t.allocator);
-    for (0..2) |i| {
-        var buf: [512]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/stage-{d}", .{ dir.path(), i }, 0);
-        const file = c.fopen(path.ptr, "wb") orelse return error.CreateFailed;
-        _ = c.fclose(file);
-        face.recordFailedRequest(@intCast(i + 1), path, "about:blank", "");
+    var paths: [2][:0]u8 = undefined;
+    for (&paths, 0..) |*path, i| {
+        face.recordFailedRequest(@intCast(i + 1), "/unused", "about:blank", "");
         const d = face.downloads.items[i];
         d.id = @intCast(i + 1);
         d.staged = true;
-        try t.expect(d.local_stage.complete(path.ptr, 0));
+        var buf: [512]u8 = undefined;
+        try d.stage.begin(t.allocator, try std.fmt.bufPrint(&buf, "{s}/stage", .{dir.path()}));
+        path.* = try t.allocator.dupeSentinel(u8, d.stage.path.?, 0);
+        const file = c.fopen(path.ptr, "wb") orelse return error.CreateFailed;
+        _ = c.fclose(file);
+        try t.expect(d.stage.complete(0));
         d.downloaded = i == 1;
         d.state = if (d.downloaded) .uploading else .downloading;
     }
+    defer for (paths) |path| t.allocator.free(path);
     wf_dl.engineLost(&face);
-    for (face.downloads.items, 0..) |d, i| {
-        var buf: [512]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{d.path}, 0);
+    for (face.downloads.items, paths, 0..) |d, path, i| {
         try t.expectEqual(i == 1, c.access(path.ptr, c.F_OK) == 0);
         try t.expect(d.id == 0 and (if (i == 1) d.state == .uploading else d.state == .failed));
     }
