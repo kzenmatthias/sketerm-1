@@ -88,18 +88,21 @@ There's no `--test-filter` wired through `build.zig`; to run a single test, eith
 
 **CSI handling is split.** `Screen.csi()` is a small dispatcher that routes by `params.private` to `csiPrivate` (`?`), `csiAux` (`>`), `csiKittyKbd` (`=`/`<`), or `csiPublic`. Don't fold logic back into one giant function. CSI params are u16; `Event.Csi` carries colon sub-params via `setSub(idx)`/`isSub`.
 
-**Helpers worth knowing.** `cast.userData(T, user)` in `src/util/cast.zig` collapses `@ptrCast(@alignCast(user.?))` for GTK callbacks. `style.colorToVec` / `style.colorToRGBA` in `src/render/style.zig` are the shared color-resolution path used by both `cell_pass` and `grid_pass` — don't copy that logic into a third place. The same file also owns ALL SGR line-decoration geometry — rects (`decoThin`/`decoStrip`/`decoDoubleLines`) and the undercurl wave (`CURLY_*`/`curlyStripHeight`) — plus `DECO_GLSL`, the one GLSL mirror generated from those very constants and prepended to BOTH shader pairs (`sk_decoStrip`, `sk_curlyCoverage`). CellPass places its strip in-shader while GridPass emits quads on the CPU, so a hand-written rect or a second wave formula in either pass is a visible seam on rows that switch passes; `smoke-cell`'s deco + curly stages assert per-scanline and per-column parity. `src/ui/webframe.zig` is the same deal for browser frame presentation (refcounted `Map`, `buildBgraTexture`, `decodeInlineRect`, `cefButton`/`modsOf`/`modsFromState`), shared by `webface.zig` and `webaction.zig`. `input.matchWithDefaults` is the one binding lookup (pane table or defaults, lowered-then-raw keyval) used by every face that dispatches global actions — `viewer.zig` included. `src/ui/debounce.zig` is the one debounced-write state machine: its `teardown()` FLUSHES a pending write instead of dropping it, which is why the tree sidebar and the file browser both keep a width changed in the last 400ms before close. `src/util/pathz.zig` owns path helpers (`makeParentDirs`). Each of these exists because the logic HAD been written twice.
+**Helpers worth knowing.** `cast.userData(T, user)` in `src/util/cast.zig` collapses `@ptrCast(@alignCast(user.?))` for GTK callbacks. `style.Resolver` in `src/render/style.zig` is the ONE place a style entry becomes colours (bold-bright, reverse, dim, conceal, min-contrast, SGR 58), used by both `cell_pass` and `grid_pass` — don't copy that logic into a third place. The same file also owns ALL SGR line-decoration geometry — rects (`decoThin`/`decoStrip`/`decoDoubleLines`) and the undercurl wave (`CURLY_*`/`curlyStripHeight`) — plus `DECO_GLSL`, the one GLSL mirror generated from those very constants and prepended to BOTH shader pairs (`sk_decoStrip`, `sk_curlyCoverage`). CellPass places its strip in-shader while GridPass emits quads on the CPU, so a hand-written rect or a second wave formula in either pass is a visible seam on rows that switch passes; `smoke-cell`'s deco + curly stages assert per-scanline and per-column parity. `src/ui/webframe.zig` is the same deal for browser frame presentation (refcounted `Map`, `buildBgraTexture`, `decodeInlineRect`, `cefButton`/`modsOf`/`modsFromState`), shared by `webface.zig` and `webaction.zig`. `input.matchWithDefaults` is the one binding lookup (pane table or defaults, lowered-then-raw keyval) used by every face that dispatches global actions — `viewer.zig` included. `src/ui/debounce.zig` is the one debounced-write state machine: its `teardown()` FLUSHES a pending write instead of dropping it, which is why the tree sidebar and the file browser both keep a width changed in the last 400ms before close. `src/util/pathz.zig` owns path helpers (`makeParentDirs`). Each of these exists because the logic HAD been written twice.
 
 ## Subsystem guidance (loaded on demand)
 
-Three subsystems carry enough hard-won detail that keeping all of it in this
-always-loaded file made up three quarters of its size. Each now lives in a
-nested `CLAUDE.md` that loads when you work in that directory. **Read that file
-before changing the subsystem** — and the invariants below hold whether or not
-it is loaded, because breaking one is how each was learned:
+Each subsystem's rules live in a nested `CLAUDE.md` that loads when you work in
+that directory, and the reference detail behind them (measurements, wire
+behaviour, why a rule exists) in `docs/internals/{ipc,mux,web}.md`, indexed by
+section title at the end of the nested file. **Read the nested file, and the
+sections that cover the code you are about to change** — the invariants below
+hold whether or not they are loaded, because breaking one is how each was
+learned. New detail goes in `docs/internals/`, wrapped under 100 columns: a
+nested file is loaded in full every session, and tools cut long lines.
 
 - **`src/ipc/CLAUDE.md`** — remote control, the MCP server, appdrive/termdrive,
-  browser automation (CDP).
+  the browser tools.
   - MCP responses must stay newline-free (NDJSON framing).
   - Every appdrive/termdrive connection runs NON-BLOCKING with deadline recvs;
     plain blocking `recvFrame`/`recvExpect` must NOT be reintroduced on MCP paths.
@@ -173,7 +176,7 @@ it is loaded, because breaking one is how each was learned:
 
 ## Memory ownership
 
-- All long-lived state via the app `GeneralPurposeAllocator`.
+- All long-lived state via the process allocator each `main` creates from `src/util/gpa.zig`: libc malloc in release builds, Zig's `DebugAllocator` (leak and double-free checks) in the ReleaseSafe dev profile the rigs run. Never name `std.heap.DebugAllocator` in a shipped binary: with its checks compiled out it still never reuses a slot, which cost 3.3 us per small allocation and 80x the live size in resident memory. The daemon also calls `gpa.returnLargeBuffers()`, or every worker keeps its largest attach snapshot resident.
 - An `Event`'s OSC/APC/DCS body is a heap slice the event owns; whoever applies or sends it frees it with `Event.deinit`. There is no parse arena.
 - **A struct that keeps a raw `GtkWidget*` past the widget tree's lifetime must OWN a reference to it.** `ui/imhost.zig` is the worked example: `gtk_im_context_set_client_widget(NULL)` on a multicontext walks the OLD client widget, and GTK's Wayland IM module `g_set_object`s that widget — so the IM often holds its LAST reference and the widget's `::destroy` (the hook a face would sever from) cannot fire until the IM lets go. Every "sever it early enough" rule there was therefore unkeepable; ImHost refs its client widget in `attach` and unrefs at the END of `detach` instead, so a detach from ANY teardown path — pane close, standalone editor window finalize, `wlapp` window teardown — is safe. Do not re-add an ordering rule to replace it.
 - **`Pane.severFaces()` is the single pre-teardown entry point**: IM + browser + editor + app-embed, all idempotent, called by every path that is about to destroy a pane's widgets (`Window.unlistPane`, `closePane`, `swapPaneInPlace`, the tab-close sweep) and once more as a last resort from `Pane.deinit`. It replaced four hand-copied `detachIm(); detachBrowser();` lists that the editor face was never added to. Add a new face as a `paneface.Faces` slot and to `severFaces`, never to the call sites; `paneface.Slot.take`/`teardown` is the one copy of the two-phase detach order. A face's prepare-destroy is handed the pane's `widgets_dead` so the last-resort call cannot touch finalized widgets.
@@ -237,7 +240,7 @@ along with the merges.
 
 Run `dist/test-install.sh` for the rootless installer regression test. It uses fake package-manager probes and runs `PKGBUILD.build()`/`package()` against temporary outputs; it never installs a package.
 
-Zig 0.16.x is required by `build.zig.zon`, the installer, and `dist/PKGBUILD`. The dpkg `--deps` path intentionally does not request a `zig` package because supported Debian/Ubuntu releases do not consistently provide that pinned toolchain; install Zig 0.16.x separately, and the installer rejects any other version before building.
+The dpkg `--deps` path intentionally does not request a `zig` package because supported Debian/Ubuntu releases do not consistently provide a supported toolchain; install Zig 0.16.x or 0.17.x separately, and the installer rejects any other version before building.
 
 Installer makepkg passthrough is deliberately an allowlist, not makepkg's full CLI: exact non-relocating options listed by `dist/install.sh --help` are preserved byte-for-byte, while long abbreviations, positional/environment arguments, `--config` (makepkg sources it as shell), `-D`/`--dir`, `-p`, install-enabling options, and modes that skip the requested package build are rejected. This keeps the installer anchored to `dist/PKGBUILD` and makes `--no-install` authoritative. It still passes `-s`, so dependency installation is possible even in no-install mode.
 
