@@ -75,6 +75,7 @@ const HELP =
 pub fn main(init: std.process.Init.Minimal) u8 {
     // Before anything removes a variable: see env.detachEnviron.
     @import("util/env.zig").detachEnviron();
+    @import("util/gpa.zig").returnLargeBuffers();
     var gpa_state: @import("util/gpa.zig").Process = .{};
     defer gpa_state.deinit();
     const allocator = gpa_state.allocator();

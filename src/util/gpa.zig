@@ -10,6 +10,7 @@
 //! never exec, which `std.heap.smp_allocator` is not.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Whether this build pays for allocation checking.
 pub const checked = std.debug.runtime_safety;
@@ -26,6 +27,19 @@ pub const Process = struct {
         if (checked) _ = self.debug.deinit();
     }
 };
+
+/// Give every buffer over 1 MiB back to the kernel when it is freed. A
+/// long-lived session worker builds a snapshot of tens of MB per attach,
+/// and glibc otherwise raises its own threshold after the first one and
+/// keeps up to twice the largest (measured: 47 MB idle against 24 MB).
+/// musl always does this and has no `mallopt`.
+pub fn returnLargeBuffers() void {
+    if (checked or !builtin.target.isGnuLibC()) return;
+    const M_MMAP_THRESHOLD = -3;
+    _ = struct {
+        extern "c" fn mallopt(param: c_int, value: c_int) c_int;
+    }.mallopt(M_MMAP_THRESHOLD, 1 << 20);
+}
 
 test "the process allocator is libc malloc unless the build checks allocations" {
     var gpa: Process = .{};
