@@ -61,6 +61,13 @@ tool's output schema, and where the values are a Zig enum the schema enum is dri
 against it (`webdrive.Owner` is the worked example). Consumers are told to read the fact, never
 to probe.
 
+**A call's arguments are checked against the tool's own `input_schema` before the handler runs**
+(`argcheck.zig`, from `callTool`): required, scalar type, enum, minimum/maximum; null counts as
+absent. So the schema is ENFORCED: it must list every form the handler takes, and a test of one
+bad argument has to supply the other required ones. `Res` and `errRes` replace bytes that are
+not UTF-8 (file names, program output) in text and in a fact that IS a string; a string nested
+inside a structured fact is the caller's to clean, or `std.json` writes it as an array.
+
 **Forwarded-app input encoding.** `src/ipc/evkeys.zig` = char/chord→evdev encoder;
 `src/ipc/xkblayout.zig` parses the session's compiled-xkb keymap (`src/wlhost/keymaps.zig`:
 us/gb/fr/be/de) so MCP typing matches the session keymap (spawn `kb_layout`, config

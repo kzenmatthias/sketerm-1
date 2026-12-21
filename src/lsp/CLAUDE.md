@@ -35,6 +35,11 @@
   Inlay hints and semantic tokens are deliberately NOT carried — they
   are dropped on any edit and re-requested.
 
+- **Version 0 in a `documentChanges` entry means "not open"**, as null
+  does: gopls sends 0. Treating it as a revision refuses every rename
+  that reaches a closed file. A target open in another face is edited in
+  that buffer.
+
 - **`didOpen` must carry the document's real content.** A tab is
   attached to a server before its async load lands, so
   `Manager.openDocument` returns early while `ETab.loading` is set and

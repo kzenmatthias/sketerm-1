@@ -249,7 +249,7 @@ know" from "no". They are now structurally distinct:
   freeze used to give nothing, because Yama's `ptrace_scope=1` only lets an ANCESTOR trace and
   the app's ancestor is the daemon, not the caller — `gdb -p` from the calling session returns
   EPERM. Both halves live in the daemon: `appdrive` spawns with `SpawnReq.debuggable`, and
-  `app_debug`/`app_debug_data` run gdb daemon-side (see `src/mux/CLAUDE.md`). The app is STOPPED
+  `app_debug`/`app_debug_data` run gdb daemon-side (see `docs/internals/mux.md`). The app is STOPPED
   for the duration and resumed, so the reply says so — timings across the call mean nothing.
 - **Falling short of `min_frames` is usually arithmetic.** `shortFramesVerdict` in mcp_app.zig:
   an app painting at 12fps cannot deliver 1400 frames in 115s, and calling that "NOT LIVE / it
@@ -431,7 +431,7 @@ sibling `term_open`), with the same facts in `error.details`; term_list carries 
 previous exec found finished at the next `term_exec` is returned as ITS result
 (`earlier_exec:true`, nothing sent) instead of being discarded. `term_interrupt` escalates ^C ->
 SIGTERM -> SIGKILL to the session's foreground process group through the daemon's `fg_signal`
-frame (capability `fg_signal`, never the session's own child, see `src/mux/CLAUDE.md`), or ^C ->
+frame (capability `fg_signal`, never the session's own child, see `docs/internals/mux.md`), or ^C ->
 ^\ on a plain `ssh -tt` terminal (`Term.ssh_tty`), where the daemon's child IS ssh and no other
 signal reaches the remote command; each step waits for evidence (the tracked command completed,
 or the shell is back in front, which past a 1s grace drops a tracker whose wrapper died) and the
@@ -759,7 +759,7 @@ lane is opt-in, and why a fact an agent needs must also be in the text.)
 ## A headless `web_screenshot` is a frame drawn after the call began (`webdrive.Engine.screenshotPng`, fact `web_screenshot_repaint`, result fact `repainted`)
 
 With the helper's `frame-repaint` the engine sends `frame_repaint` and returns the buffer when
-ITS token is answered `painted` (see `src/web/CLAUDE.md`): about 30 ms on a still page instead
+ITS token is answered `painted` (see `docs/internals/web.md`): about 30 ms on a still page instead
 of the old 500 ms grace, and every DOM change finished before the call is in the pixels. Any
 other answer, or an older helper, takes the old grace and says so (`repainted:false`, and a text
 note, because a frame that may predate the call must never read as fresh). `frameAfter` (the
@@ -893,7 +893,7 @@ never by scanning `mcp-*` dirs or `web.json`, and never through `--shared`. The 
 publishes the server's sub-agents and where each runs (`mcp_agent_index.publishAgents`, called
 at every entry-list mutation), and every daemon reports its host's records in its list reply
 (`assistants`), which is how a viewer on another host finds them; routes to watch them come from
-`sshroute.watchSpec` (see `src/mux/CLAUDE.md`). **Remote assistants in the GUI**
+`sshroute.watchSpec` (see `docs/internals/mux.md`). **Remote assistants in the GUI**
 (`assistants.zig` again, the one discovery home): the roster reads the `assistants` report of
 every REMOTE per-user daemon a pane or app session talks to (`reportsRemote`: never
 null/`sock:`, the local registry covers this machine; never a route ending in `#instance`), over
@@ -907,7 +907,7 @@ same `AttachJob` as local, and a refused route reaches the user as a toast namin
 (`AttachJob` copies `client.routeFailure()` on the dialing thread). A terminal Watch is an input
 gate on both sides: the GUI attaches it `view_only`, withholds keys, pastes, mouse reports and
 resizes itself, and keeps its grid at the session's size; the daemon drops them too (see
-`src/mux/CLAUDE.md`, controller lease). The pane's lease chip says "View only" with Take
+`docs/internals/mux.md`, controller lease). The pane's lease chip says "View only" with Take
 control, or "not enforced by this daemon" when the session's daemon never echoed `view_only`.
 Route-attached connections never attempt the background UDP upgrade
 (`client.udpUpgradeEligible`), so they print no "UDP unavailable" notice.
@@ -949,7 +949,7 @@ on its OWN, because that exit path — close every browser, `cef_shutdown` — i
 that flushes a profile's cookie store to disk. The old immediate SIGTERM cost every profile the
 session just written into it: the jar was durable and always came back empty. Signalling stays
 as the escalation, not the first move. Two helper bugs had to be fixed for any of this to work
-at all (both in `src/web/CLAUDE.md`, both silently broke the GUI's containers too): a context's
+at all (both in `docs/internals/web.md`, both silently broke the GUI's containers too): a context's
 jar must be an IMMEDIATE child of `root_cache_path`, and `create_browser_sync` CONSUMES the
 request-context reference. Context 0 is untouched by the profile machinery, but it is NOT
 in-memory: with the store as the helper's `root_cache_path`, the default identity's jar is
@@ -1002,7 +1002,7 @@ http+https and turned `allow_private` off; do not route an update through the fu
 applies; it is in-memory BY DESIGN (`durable:false`) — persisting it in `profiles.json` would
 let the store's corrupt-rebuild path silently loosen a profile. `block_ads` is sugar over the
 existing per-view `intercept_set` shield switch. Documented limitations (measured, in
-`src/web/CLAUDE.md`): slot-less traffic (service workers, the favicon fetcher's browserless
+`docs/internals/web.md`): slot-less traffic (service workers, the favicon fetcher's browserless
 probe) is unpoliced, private-address refusal is literal-only, and `max_bytes` stops the NEXT
 request after the crossing response completes.
 
@@ -1017,11 +1017,11 @@ FINISH-order cursor (`since`/`next_since`/`head_cursor`; each exchange carries i
 `seq`), reads one body (`seq`, `part`, inline with `max_bytes` or whole to `out_file`) or writes
 every listed body to `out_dir`; text is UTF-8 (single-byte charsets transcoded), binary is
 base64 inline and raw on disk. `web_capture_set` only NARROWS (`clear` up to a cursor,
-`disable`); anything else is `.refused`. `web_wait for:"response"` waits from `since` (default:
-head at call start, so read `head_cursor` BEFORE an action to avoid the race) or `after_seq`.
-Nothing is cut silently: capture truncation, drops and inline prefixes are all facts. The
-schemas share one exchange shape (`EXCHANGE_ITEM_Z`). smoke-mcp stage wc is the end-to-end
-proof; see `src/web/CLAUDE.md` for the engine facts.
+`disable`); any other action is `invalid_args`. `web_wait for:"response"` waits from `since`
+(default: head at call start, so read `head_cursor` BEFORE an action to avoid the race) or
+`after_seq`. Nothing is cut silently: capture truncation, drops and inline prefixes are all
+facts. The schemas share one exchange shape (`EXCHANGE_ITEM_Z`). smoke-mcp stage wc is the
+end-to-end proof; see `docs/internals/web.md` for the engine facts.
 
 ## MCP isolation (default)
 
