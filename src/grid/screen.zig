@@ -27,6 +27,9 @@ const glyph_protocol = @import("../parser/glyph_protocol.zig");
 
 pub const CMD_ZONE_CAP = 64;
 
+/// How many OSC 133 prompt rows are remembered.
+const PROMPT_MARK_CAP = 256;
+
 /// A completed OSC 133 C/D command-output zone. Stored as stable
 /// line IDs; 0/0 = empty slot.
 pub const CmdZone = extern struct {
@@ -432,7 +435,7 @@ pub const Screen = struct {
     /// scroll, scrollback push, alt-screen swap, reflow). prompt_marks
     /// stores IDs (not display rows) so they survive scrolling.
     next_line_id: u64 = 1,
-    prompt_marks: [256]u64 = @as([256]u64, @splat(0)),
+    prompt_marks: [PROMPT_MARK_CAP]u64 = @as([PROMPT_MARK_CAP]u64, @splat(0)),
     prompt_marks_len: u16 = 0,
     prompt_marks_head: u16 = 0,
 
@@ -1748,11 +1751,9 @@ pub const Screen = struct {
             self.allocator.free(all_rows);
         }
 
-        // Stamp fresh IDs on every reflowed row. Pre-reflow IDs are
-        // irretrievable since cells got redistributed; better to give
-        // each post-reflow row a clean ID than leave it 0 (collides
-        // with "unset"). prompt_marks become stale across a width
-        // change — accepted v1 limitation.
+        // Stamp fresh IDs on every reflowed row: the cells got
+        // redistributed, so an old ID names no row any more. State that
+        // holds IDs is remapped below (`shellLineIds`, images, tiles).
         var next_line_id = self.next_line_id;
         for (all_rows) |*ln| {
             ln.id = next_line_id;
@@ -1819,7 +1820,9 @@ pub const Screen = struct {
         // Map all active metadata together, including a base whose first
         // combining mark may arrive after resize. Never rescan history per mark.
         const count: usize = self.clusters.count();
-        const probes = try self.allocator.alloc(ReflowProbe, count + 2);
+        var id_storage: [SHELL_LINE_IDS]*u64 = undefined;
+        const shell_ids = self.shellLineIds(&id_storage);
+        const probes = try self.allocator.alloc(ReflowProbe, count + 2 + shell_ids.len);
         defer self.allocator.free(probes);
         const values = try self.allocator.alloc(std.ArrayList(u32), count);
         defer self.allocator.free(values);
@@ -1838,7 +1841,9 @@ pub const Screen = struct {
             probes[used] = self.activeProbe(cellKey(last.screen_row, last.screen_col));
             used += 1;
         }
-        try mapReflowProbes(self.allocator, self.pool, combined.items, logicals.items, all_rows, new_cols, probes[0..used]);
+        const shell_probes = probes[used..][0..shell_ids.len];
+        for (shell_probes, shell_ids) |*probe, id| probe.* = .{ .line_id = id.*, .col = 0 };
+        try mapReflowProbes(self.allocator, self.pool, combined.items, logicals.items, all_rows, new_cols, probes[0 .. used + shell_ids.len]);
 
         // Compute all replacement metadata before the allocation-free commit.
         var replacement_row: u16 = 0;
@@ -1874,6 +1879,11 @@ pub const Screen = struct {
         if (self.last_print_cp != 0) self.movePrintBase(probes[count].activeKey(new_active, sb_rows));
         if (self.ph_last != null) self.moveLastPlaceholder(probes[used - 1].activeKey(new_active, sb_rows));
         self.next_line_id = next_line_id;
+        // An id whose line is gone stays as it is: older than every live
+        // row, so a zone that lost its start still covers its rest.
+        for (shell_probes, shell_ids) |probe, id| {
+            if (probe.dest_row) |row| id.* = all_rows[row].id;
+        }
 
         if (count != 0) {
             self.clusters.clearRetainingCapacity();
@@ -1887,6 +1897,21 @@ pub const Screen = struct {
         self.allocator.free(old_active);
         for (old_scrollback.items) |*ln| ln.deinit(self.allocator);
         old_scrollback.deinit(self.allocator);
+    }
+
+    const SHELL_LINE_IDS = 3 + 2 * CMD_ZONE_CAP + PROMPT_MARK_CAP;
+
+    /// Every line id the shell-integration state holds.
+    fn shellLineIds(self: *Screen, out: *[SHELL_LINE_IDS]*u64) []*u64 {
+        var list: std.ArrayList(*u64) = .initBuffer(out);
+        list.appendSliceAssumeCapacity(&.{
+            &self.pending_output_start_id,
+            &self.last_output_start_id,
+            &self.last_output_end_id,
+        });
+        for (self.cmd_zones[0..self.cmd_zones_len]) |*z| list.appendSliceAssumeCapacity(&.{ &z.start_id, &z.end_id });
+        for (self.prompt_marks[0..self.prompt_marks_len]) |*id| list.appendAssumeCapacity(id);
+        return list.items;
     }
 
     fn activeProbe(self: *const Screen, key: u32) ReflowProbe {

@@ -498,3 +498,27 @@ test "a height shrink under an alt-screen app keeps the shell's text in place" {
     try h.expectCursor(2, 2);
     try std.testing.expectEqual(@as(u32, 0), h.screen.scrollbackCount());
 }
+
+test "a width change keeps the command zones on their output" {
+    var h = try Harness.init(std.testing.allocator, 12, 8);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b]133;A\x07$ one\r\n\x1b]133;C\x07first output line\r\n\x1b]133;D;3\x07");
+    h.feed("\x1b]133;A\x07$ two\r\n\x1b]133;C\x07second\r\n");
+    try h.screen.resize(30, 8);
+    // The zone completed before the resize still covers its one row.
+    const zone = h.screen.cmdZone(0).?;
+    try std.testing.expectEqual(@as(?i32, 1), h.screen.rowForLineId(zone.start_id));
+    try std.testing.expectEqual(@as(?i32, 2), h.screen.rowForLineId(zone.end_id));
+    try std.testing.expect(h.screen.lastCommandOutputAvailable());
+
+    // The one open across the resize closes around its output.
+    h.feed("third\r\n\x1b]133;D;0\x07");
+    const out = (try h.screen.extractLastCommandOutput(std.testing.allocator)) orelse return error.NoZone;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("second\nthird\n", out);
+
+    // Prompt marks follow too.
+    try std.testing.expectEqual(@as(?i32, 0), h.screen.rowForLineId(h.screen.prompt_marks[0]));
+    try std.testing.expectEqual(@as(?i32, 2), h.screen.rowForLineId(h.screen.prompt_marks[1]));
+}
