@@ -917,6 +917,7 @@ pub fn scrollUp(self: *Screen, n: u32) void {
                 .caller_owned => |cells| plan[k].cells = cells,
             }
         }
+        self.followIntoScrollback(move, self.scroll_bot);
     }
 
     if (move < region) {

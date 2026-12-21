@@ -515,6 +515,7 @@ pub const GridPass = struct {
         rebuilt_rows: []const bool,
         now: i64,
     ) !void {
+        screen.settleSearchRows();
         // Atlas page eviction invalidates every UV/layer baked into
         // the prior vbuf. Detect once per frame; if any layer's
         // generation moved, force a rebuild and snapshot the new
@@ -752,6 +753,7 @@ pub const GridPass = struct {
             const total_rows: f32 = @floatFromInt(sb_count + screen.rows);
             if (total_rows > 0) {
                 for (screen.search_highlights, 0..) |m, i| {
+                    if (m.row < -@as(i32, @intCast(sb_count))) continue; // evicted
                     const buf_pos: f32 = @floatFromInt(m.row + @as(i32, @intCast(sb_count)));
                     const frac = std.math.clamp(buf_pos / total_rows, 0.0, 1.0);
                     const ty = frac * (self.canvas_h - 4);
@@ -1948,10 +1950,11 @@ test "a failed atlas rebuild cannot cache a partial overlay on the next idle fra
     const screen = try Screen.init(testing.allocator, &pool, 8, 2);
     defer screen.deinit();
     screen.cursor_visible = false;
-    screen.search_highlights = &.{
+    var matches = [_]Screen.SearchMatch{
         .{ .row = 0, .col = 0, .len = 2 },
         .{ .row = 1, .col = 1, .len = 3 },
     };
+    screen.setSearchHighlights(&matches);
     var failing = testing.FailingAllocator.init(@import("../util/testalloc.zig").no_resize, .{});
     var gp = GridPass.init(failing.allocator());
     defer gp.deinit();

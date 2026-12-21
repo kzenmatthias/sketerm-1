@@ -310,10 +310,13 @@ pub const Screen = struct {
 
     /// Scrollback search results — when non-empty, the renderer
     /// overlays a translucent highlight on every match. The Window
-    /// owns the SearchMatch buffer separately for navigation; this
-    /// view is just for rendering. `search_active_idx` is the index
+    /// owns the SearchMatch buffer, which `settleSearchRows` updates in
+    /// place; set it with `setSearchHighlights`. `search_active_idx` is the index
     /// of the currently-selected match (rendered brighter).
-    search_highlights: []const SearchMatch = &.{},
+    search_highlights: []SearchMatch = &.{},
+    /// Rows the text has scrolled up since `search_highlights` was last
+    /// settled: a scroll must not walk every match.
+    search_scrolled: i32 = 0,
     search_active_idx: i32 = -1,
 
     /// Keyboard-hints overlays (quick-select mode). When non-empty,
@@ -2699,6 +2702,42 @@ pub const Screen = struct {
         col: u32,
         len: u32,
     };
+
+    /// Publish search results, ordered oldest row first.
+    pub fn setSearchHighlights(self: *Screen, matches: []SearchMatch) void {
+        self.search_highlights = matches;
+        self.search_scrolled = 0;
+    }
+
+    /// Bring the match rows up to date with the scrolling since.
+    pub fn settleSearchRows(self: *Screen) void {
+        if (self.search_scrolled == 0) return;
+        for (self.search_highlights) |*m| m.row -|= self.search_scrolled;
+        self.search_scrolled = 0;
+    }
+
+    /// The rows down to `bottom` moved up by `move`, the top ones into
+    /// scrollback: carry along whatever points at their text.
+    pub fn followIntoScrollback(self: *Screen, move: u16, bottom: u16) void {
+        const history = self.scrollbackCount();
+        const oldest = -@as(i32, @intCast(history));
+        if (self.view_offset > 0) self.view_offset = @min(self.view_offset +| move, history);
+        self.selection.scrolled(move, bottom, oldest);
+        if (self.copy_cursor) |*cc| {
+            if (cc.row <= bottom) cc.row = @max(cc.row - move, oldest);
+            if (cc.row < 0) self.view_offset = @max(self.view_offset, @as(u32, @intCast(-cc.row)));
+        }
+        if (self.search_highlights.len > 0) {
+            // Matches below the region stay where they are.
+            var i = self.search_highlights.len;
+            while (i > 0) : (i -= 1) {
+                const m = &self.search_highlights[i - 1];
+                if (m.row -| self.search_scrolled <= bottom) break;
+                m.row += move;
+            }
+            self.search_scrolled +|= move;
+        }
+    }
 
     pub const HintOverlay = struct {
         /// Display row (0..rows-1).
@@ -5184,7 +5223,7 @@ pub const Screen = struct {
             self.pending_output_start_id = self.active[self.row].id;
         }
         self.pending_wrap = false;
-        if (self.scroll_on_output) self.view_offset = 0;
+        if (self.scroll_on_output and self.copy_cursor == null) self.view_offset = 0;
     }
 
     // ── CSI dispatch / cursor / erase / scroll / modes / SGR: split out to screen_ops.zig ──

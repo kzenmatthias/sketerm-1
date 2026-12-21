@@ -162,6 +162,7 @@ const field_policy = [_]struct { name: []const u8, class: FieldClass }{
     .{ .name = "selection", .class = .transient },
     .{ .name = "copy_cursor", .class = .transient },
     .{ .name = "search_highlights", .class = .transient },
+    .{ .name = "search_scrolled", .class = .transient },
     .{ .name = "search_active_idx", .class = .transient },
     .{ .name = "hints_overlay", .class = .transient },
     .{ .name = "predictions_overlay", .class = .transient },

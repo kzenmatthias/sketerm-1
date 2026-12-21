@@ -50,6 +50,21 @@ pub const Selection = struct {
         self.mode = .none;
     }
 
+    /// The text down to row `bottom` moved up by `move` and what passed
+    /// `oldest` is gone: follow it, cut to what is left. A selection
+    /// reaching past `bottom` no longer covers one stretch of text.
+    pub fn scrolled(self: *Selection, move: u16, bottom: i32, oldest: i32) void {
+        const r = self.rect() orelse return;
+        if (r.top_row > bottom) return;
+        if (r.bot_row > bottom or r.bot_row - move < oldest) return self.clear();
+        for ([_]*i32{ &self.anchor_row, &self.end_row }, [_]*i32{ &self.anchor_col, &self.end_col }) |row, col| {
+            row.* -= move;
+            if (row.* >= oldest) continue;
+            row.* = oldest;
+            if (self.mode == .normal) col.* = 0;
+        }
+    }
+
     pub const Rect = struct {
         top_row: i32,
         top_col: i32,

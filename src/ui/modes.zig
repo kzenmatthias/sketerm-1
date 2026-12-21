@@ -337,7 +337,7 @@ pub fn openSearch(self: *Window) void {
     self.search.idx = 0;
     // Stale highlights from a previous open should not bleed into
     // this fresh session.
-    pane.terminal.screen.search_highlights = &.{};
+    pane.terminal.screen.setSearchHighlights(&.{});
     pane.terminal.screen.search_active_idx = -1;
     if (self.search.label) |l| c.gtk_label_set_text(@ptrCast(l), "");
 }
@@ -352,7 +352,7 @@ pub fn closeSearch(self: *Window) void {
         p.terminal.screen.selection.clear();
         // Clear borrowed highlight slice BEFORE freeing the
         // backing storage — otherwise renderer reads dangling.
-        p.terminal.screen.search_highlights = &.{};
+        p.terminal.screen.setSearchHighlights(&.{});
         p.terminal.screen.search_active_idx = -1;
         p.terminal.screen.dirty = true;
         if (!self.destroying) _ = c.gtk_widget_grab_focus(@ptrCast(p.surface.area));
@@ -364,6 +364,9 @@ pub fn closeSearch(self: *Window) void {
 
 pub fn updateSearch(self: *Window, query: []const u8) void {
     const pane = self.search.pane orelse return;
+    // The screen borrows the matches: a failed search must not leave it
+    // the freed ones.
+    pane.terminal.screen.setSearchHighlights(&.{});
     self.search.matches.deinit(self.allocator);
     self.search.matches = .empty;
     self.search.idx = 0;
@@ -378,7 +381,7 @@ pub fn updateSearch(self: *Window, query: []const u8) void {
     }
     // Publish to the renderer — every match gets a translucent
     // overlay; the active one is brighter.
-    pane.terminal.screen.search_highlights = self.search.matches.items;
+    pane.terminal.screen.setSearchHighlights(self.search.matches.items);
     refreshSearchLabel(self);
     if (self.search.matches.items.len > 0) {
         // Jump to the last (most-recent) match — usually what users want.
@@ -437,8 +440,9 @@ pub fn matchViewOffset(row: i32, scrollback: u32) u32 {
 pub fn applyCurrentMatch(self: *Window) void {
     const pane = self.search.pane orelse return;
     if (self.search.matches.items.len == 0) return;
-    const m = self.search.matches.items[self.search.idx];
     const screen = pane.terminal.screen;
+    screen.settleSearchRows();
+    const m = self.search.matches.items[self.search.idx];
     screen.search_active_idx = @intCast(self.search.idx);
     screen.view_offset = matchViewOffset(m.row, screen.scrollbackCount());
     screen.dirty = true;
@@ -552,6 +556,16 @@ pub fn handleCopyModeKey(self: *Window, keyval: c_uint, state: c.GdkModifierType
     const pane = self.copymode.pane orelse return false;
     const screen = pane.terminal.screen;
     const ctrl = (state & c.GDK_CONTROL_MASK) != 0;
+    if (screen.copy_cursor) |cc| {
+        const sel = followedSel(.{
+            .kind = self.copymode.sel,
+            .anchor_row = self.copymode.anchor_row,
+            .anchor_col = self.copymode.anchor_col,
+        }, &screen.selection, cc.row);
+        self.copymode.sel = sel.kind;
+        self.copymode.anchor_row = sel.anchor_row;
+        self.copymode.row = cc.row;
+    }
     const row = self.copymode.row;
     const col: i32 = self.copymode.col;
     if (isBareModifier(keyval)) return false;
@@ -749,6 +763,7 @@ pub fn copyModeMatchBracket(self: *Window) void {
 pub fn copyModeSearchStep(self: *Window, dir: i32) void {
     const pane = self.copymode.pane orelse return;
     if (self.search.pane != pane) return;
+    pane.terminal.screen.settleSearchRows();
     const matches = self.search.matches.items;
     if (matches.len == 0) return;
     const i = nearestMatch(matches, self.copymode.row, self.copymode.col, dir > 0);
@@ -950,6 +965,21 @@ pub fn applyCopySelection(sel: *Selection, state: SelState, row: i32, col: u16, 
             sel.extend(row, hi);
         },
     }
+}
+
+/// Copy mode's selection after output carried `sel` and the cursor (now
+/// on `row`) along with their text; none once that text is gone.
+pub fn followedSel(state: SelState, sel: *const Selection, row: i32) SelState {
+    var out = state;
+    if (state.kind == .none) return out;
+    if (!sel.isActive()) {
+        out.kind = .none;
+    } else {
+        // Line-wise is stored top row first, wherever the anchor was.
+        const flipped = state.kind == .line and sel.anchor_row == row;
+        out.anchor_row = if (flipped) sel.end_row else sel.anchor_row;
+    }
+    return out;
 }
 
 /// input.Ctx copy-mode sink — forwards into the Window method.
@@ -1457,6 +1487,31 @@ test "copy-mode selections cover the anchor and cursor cells inclusively" {
 
     applyCopySelection(&sel, .{ .kind = .none, .anchor_row = 0, .anchor_col = 5 }, 2, 2, 10);
     try t.expect(!sel.isActive());
+}
+
+test "a copy-mode selection keeps its anchor on the text while output scrolls" {
+    for ([_]winmod.CopyModeSel{ .cell, .line, .rect }) |kind| {
+        for ([_]i32{ 0, 2 }) |anchor| {
+            var ts: TestScreen = undefined;
+            try ts.init(10, 3, &.{ "l1", "l2", "l3" });
+            defer ts.deinit();
+            const s = ts.screen;
+            const cursor: i32 = 2 - anchor;
+            const state = SelState{ .kind = kind, .anchor_row = anchor, .anchor_col = 1 };
+            applyCopySelection(&s.selection, state, cursor, 0, 10);
+            s.copy_cursor = .{ .row = cursor, .col = 0 };
+            s.row = 2;
+            for (0..2) |_| s.apply(.{ .execute = '\n' });
+            const row = s.copy_cursor.?.row;
+            try t.expectEqual(cursor - 2, row);
+            const now = followedSel(state, &s.selection, row);
+            try t.expectEqual(kind, now.kind);
+            try t.expectEqual(anchor - 2, now.anchor_row);
+            // The text is gone: nothing is selected any more.
+            s.selection.clear();
+            try t.expectEqual(winmod.CopyModeSel.none, followedSel(state, &s.selection, row).kind);
+        }
+    }
 }
 
 test "the copy cursor clamps into the buffer and drags the view along" {
