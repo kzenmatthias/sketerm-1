@@ -1,21 +1,12 @@
 //! Keyboard encoding conformance tests inspired by
 //! kitty/kitty_tests/keys.py — Kitty's tests use their own
 //! GLFW-style key constants and progressive-enhancement encoder,
-//! so we can't port them verbatim. These exercise our own
-//! cursorKey / tildeKey / ssoKey / modCode helpers in
-//! src/ui/input.zig at every modifier combo.
+//! so we can't port them verbatim. These drive `input.encode`, what
+//! the terminal itself sends, at every modifier combo.
 
 const std = @import("std");
 const reflect = @import("../util/reflect.zig");
 const builtin = @import("builtin");
-
-// Re-import the helpers via a thin internal module include.
-// The helpers are private to input.zig; we test them through
-// public-style copies kept in sync with the originals.
-//
-// Instead of duplicating the helpers, we re-export them by
-// importing input.zig — these tests then live in the same module
-// and can call the private functions directly.
 const input = @import("input.zig");
 const ecmd = @import("../editor/commands.zig");
 
@@ -43,73 +34,42 @@ test "modCode all 8 combos" {
     }
 }
 
-test "cursorKey legacy mode (DECCKM=off): plain → ESC [ X" {
-    var buf: [16]u8 = undefined;
-    inline for (.{ 'A', 'B', 'C', 'D', 'H', 'F' }) |final| {
-        const n = input.cursorKey(&buf, '[', final, false, false, false);
-        const expected = "\x1b[" ++ &[_]u8{final};
-        try std.testing.expectEqualSlices(u8, expected, buf[0..n]);
+test "cursor keys: ESC [ X, and ESC O X under DECCKM" {
+    const keys = [_]struct { c_uint, u8 }{
+        .{ c.GDK_KEY_Up, 'A' },   .{ c.GDK_KEY_Down, 'B' }, .{ c.GDK_KEY_Right, 'C' },
+        .{ c.GDK_KEY_Left, 'D' }, .{ c.GDK_KEY_Home, 'H' }, .{ c.GDK_KEY_End, 'F' },
+    };
+    for (keys) |k| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(&.{ 0x1b, '[', k[1] }, enc(&buf, .{ .keyval = k[0] }));
+        try std.testing.expectEqualStrings(&.{ 0x1b, 'O', k[1] }, enc(&buf, .{ .keyval = k[0], .app_cursor = true }));
     }
 }
 
-test "cursorKey app mode (DECCKM=on): plain → ESC O X" {
-    var buf: [16]u8 = undefined;
-    inline for (.{ 'A', 'B', 'C', 'D', 'H', 'F' }) |final| {
-        const n = input.cursorKey(&buf, 'O', final, false, false, false);
-        const expected = "\x1bO" ++ &[_]u8{final};
-        try std.testing.expectEqualSlices(u8, expected, buf[0..n]);
-    }
-}
-
-/// One modifier-encoding case: the key handed to the encoder, the three
-/// modifier flags, and the exact bytes it must produce.
-const ModCase = struct {
-    key: u8,
-    shift: bool = false,
-    alt: bool = false,
-    ctrl: bool = false,
-    want: []const u8,
-};
-
-/// Run one encoder over its cases, naming the row that fails.
-fn expectMods(cases: []const ModCase, comptime encode: fn ([]u8, u8, bool, bool, bool) usize) !void {
+test "legacy cursor, editing and function keys carry xterm's modifier number" {
+    const cases = [_]struct { key: c_uint, mods: input.Mods = .{}, want: []const u8 }{
+        .{ .key = c.GDK_KEY_Up, .mods = .{ .shift = true }, .want = "\x1b[1;2A" },
+        .{ .key = c.GDK_KEY_Up, .mods = .{ .alt = true }, .want = "\x1b[1;3A" },
+        .{ .key = c.GDK_KEY_Left, .mods = .{ .ctrl = true }, .want = "\x1b[1;5D" },
+        .{ .key = c.GDK_KEY_Left, .mods = .{ .shift = true, .ctrl = true }, .want = "\x1b[1;6D" },
+        .{ .key = c.GDK_KEY_Left, .mods = .{ .shift = true, .alt = true, .ctrl = true }, .want = "\x1b[1;8D" },
+        .{ .key = c.GDK_KEY_Page_Up, .want = "\x1b[5~" },
+        .{ .key = c.GDK_KEY_Page_Up, .mods = .{ .alt = true }, .want = "\x1b[5;3~" },
+        .{ .key = c.GDK_KEY_Page_Down, .mods = .{ .shift = true }, .want = "\x1b[6;2~" },
+        .{ .key = c.GDK_KEY_F5, .mods = .{ .ctrl = true }, .want = "\x1b[15;5~" },
+        .{ .key = c.GDK_KEY_Insert, .mods = .{ .shift = true, .alt = true }, .want = "\x1b[2;4~" },
+        .{ .key = c.GDK_KEY_F1, .want = "\x1bOP" },
+        .{ .key = c.GDK_KEY_F4, .mods = .{ .ctrl = true }, .want = "\x1b[1;5S" },
+        .{ .key = c.GDK_KEY_F2, .mods = .{ .shift = true, .alt = true }, .want = "\x1b[1;4Q" },
+    };
     for (cases) |row| {
-        var buf: [16]u8 = undefined;
-        const n = encode(&buf, row.key, row.shift, row.alt, row.ctrl);
-        errdefer std.debug.print("failing case: key {d}, want \"{s}\"\n", .{ row.key, row.want });
-        try std.testing.expectEqualStrings(row.want, buf[0..n]);
-    }
-}
-
-test "cursorKey modifier columns" {
-    try expectMods(&.{
-        .{ .key = 'A', .shift = true, .want = "\x1b[1;2A" },
-        .{ .key = 'A', .alt = true, .want = "\x1b[1;3A" },
-        .{ .key = 'D', .ctrl = true, .want = "\x1b[1;5D" },
-        .{ .key = 'D', .shift = true, .ctrl = true, .want = "\x1b[1;6D" },
-        .{ .key = 'D', .shift = true, .alt = true, .ctrl = true, .want = "\x1b[1;8D" },
-    }, struct {
-        fn f(buf: []u8, key: u8, shift: bool, alt: bool, ctrl: bool) usize {
-            return input.cursorKey(buf, '[', key, shift, alt, ctrl);
+        // A modified cursor key ignores DECCKM, as xterm's does.
+        for ([_]bool{ false, true }) |app_cursor| {
+            var buf: [64]u8 = undefined;
+            errdefer std.debug.print("failing case: want \"{s}\"\n", .{row.want});
+            try std.testing.expectEqualStrings(row.want, enc(&buf, .{ .keyval = row.key, .mods = row.mods, .app_cursor = app_cursor }));
         }
-    }.f);
-}
-
-test "tildeKey modifier columns" {
-    try expectMods(&.{
-        .{ .key = 5, .want = "\x1b[5~" }, // PgUp
-        .{ .key = 6, .shift = true, .want = "\x1b[6;2~" }, // PgDn
-        .{ .key = 15, .ctrl = true, .want = "\x1b[15;5~" }, // F5
-        .{ .key = 2, .shift = true, .alt = true, .want = "\x1b[2;4~" }, // Insert
-    }, input.tildeKey);
-}
-
-test "ssoKey modifier columns" {
-    try expectMods(&.{
-        .{ .key = 'P', .want = "\x1bOP" }, // F1
-        .{ .key = 'S', .ctrl = true, .want = "\x1b[1;5S" }, // F4
-        .{ .key = 'Q', .shift = true, .alt = true, .want = "\x1b[1;4Q" }, // F2
-    }, input.ssoKey);
+    }
 }
 
 // ── Kitty keyboard protocol ───────────────────────────────────────

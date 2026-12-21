@@ -1164,45 +1164,6 @@ pub fn modCode(shift: bool, alt: bool, ctrl: bool) u8 {
     return 1 + (if (shift) @as(u8, 1) else 0) + (if (alt) @as(u8, 2) else 0) + (if (ctrl) @as(u8, 4) else 0);
 }
 
-/// Cursor-key emit. Without modifiers: ESC [/O X. With modifiers:
-/// always ESC [ 1 ; M X (no DECCKM swap, per xterm).
-pub fn cursorKey(buf: []u8, ck: u8, final: u8, shift: bool, alt: bool, ctrl: bool) usize {
-    const m = modCode(shift, alt, ctrl);
-    if (m == 1) {
-        buf[0] = 0x1B;
-        buf[1] = ck;
-        buf[2] = final;
-        return 3;
-    }
-    const out = std.fmt.bufPrint(buf, "\x1b[1;{d}{c}", .{ m, final }) catch return 0;
-    return out.len;
-}
-
-/// "Tilde" key emit (PgUp/PgDn/Ins/Del, F5+). Plain: ESC [ N ~.
-/// Modified: ESC [ N ; M ~.
-pub fn tildeKey(buf: []u8, n: u8, shift: bool, alt: bool, ctrl: bool) usize {
-    const m = modCode(shift, alt, ctrl);
-    if (m == 1) {
-        const out = std.fmt.bufPrint(buf, "\x1b[{d}~", .{n}) catch return 0;
-        return out.len;
-    }
-    const out = std.fmt.bufPrint(buf, "\x1b[{d};{d}~", .{ n, m }) catch return 0;
-    return out.len;
-}
-
-/// SS3 key emit (F1-F4). Plain: ESC O X. Modified: ESC [ 1 ; M X.
-pub fn ssoKey(buf: []u8, final: u8, shift: bool, alt: bool, ctrl: bool) usize {
-    const m = modCode(shift, alt, ctrl);
-    if (m == 1) {
-        buf[0] = 0x1B;
-        buf[1] = 'O';
-        buf[2] = final;
-        return 3;
-    }
-    const out = std.fmt.bufPrint(buf, "\x1b[1;{d}{c}", .{ m, final }) catch return 0;
-    return out.len;
-}
-
 // ── Kitty keyboard protocol ──────────────────────────────────────
 //
 // https://sw.kovidgoyal.net/kitty/keyboard-protocol/
@@ -1808,42 +1769,4 @@ fn encodeText(buf: []u8, in: KeyInput, fl: Flags, evt: KeyEventType) usize {
         return 1;
     }
     return std.unicode.utf8Encode(@intCast(cp), buf) catch 0;
-}
-
-test "cursorKey plain emits ESC [ X" {
-    var buf: [16]u8 = undefined;
-    const n = cursorKey(&buf, '[', 'A', false, false, false);
-    try std.testing.expectEqualStrings("\x1b[A", buf[0..n]);
-}
-
-test "cursorKey app-mode emits ESC O X" {
-    var buf: [16]u8 = undefined;
-    const n = cursorKey(&buf, 'O', 'A', false, false, false);
-    try std.testing.expectEqualStrings("\x1bOA", buf[0..n]);
-}
-
-test "cursorKey shift+ctrl modifier code 6" {
-    var buf: [16]u8 = undefined;
-    const n = cursorKey(&buf, '[', 'D', true, false, true);
-    try std.testing.expectEqualStrings("\x1b[1;6D", buf[0..n]);
-}
-
-test "tildeKey alt modifier code 3" {
-    var buf: [16]u8 = undefined;
-    const n = tildeKey(&buf, 5, false, true, false);
-    try std.testing.expectEqualStrings("\x1b[5;3~", buf[0..n]);
-}
-
-test "ssoKey plain F1 emits ESC O P" {
-    var buf: [16]u8 = undefined;
-    const n = ssoKey(&buf, 'P', false, false, false);
-    try std.testing.expectEqualStrings("\x1bOP", buf[0..n]);
-}
-
-test "modCode encoding" {
-    try std.testing.expectEqual(@as(u8, 1), modCode(false, false, false));
-    try std.testing.expectEqual(@as(u8, 2), modCode(true, false, false));
-    try std.testing.expectEqual(@as(u8, 3), modCode(false, true, false));
-    try std.testing.expectEqual(@as(u8, 5), modCode(false, false, true));
-    try std.testing.expectEqual(@as(u8, 8), modCode(true, true, true));
 }
