@@ -284,6 +284,13 @@ fsync`, `fs_read`, `fs_write`) go through `daemon_fsops.openChecked`: kind refus
 BEFORE the open (a device node's open is the side effect), `O_NONBLOCK`, then an `fstat`
 identity check on the fd.
 
+Pool memory is paid for where the app drew, not where it declared (foot declares 512 MiB for
+every window). A replica's pool is untouched zero pages until an update writes one, every such
+write goes through `Compositor.drawIn`, and past `POOL_BYTES_MAX` (8 GiB drawn per connection)
+updates are dropped and the connection lives. The daemon brain has no pixel consumer and holds
+no pool bytes at all (`materialize_pools = false`), and a reattach skips chunks that are all
+zero.
+
 ## Rootless Xwayland for external displays
 
 Display create/run auto-enable X11 when both `Xwayland` and `xwayland-satellite` are in PATH;

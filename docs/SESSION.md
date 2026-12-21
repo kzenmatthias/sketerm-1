@@ -24137,3 +24137,52 @@ from inside its popup (`IdentityProvider.resolve()`), and a sign-in popup closed
 can only be reopened or ended by reloading, which the strip offers. smoke-web stage fc drives
 all of it against the system engine with a loopback relying party and provider; stage dt
 confirms the always-attached agent is not visible to a DevTools detector (0.89x and 1.00x in two runs, 0us).
+
+## 2026-12-21: whole-tree audit: data loss, freezes, memory, dead code
+
+A review of the daemon, terminal core, editor, browser, MCP server and window code. Each
+finding was checked in the source first. Nearly every fix has a regression test, most of them
+seen failing before it; related fixes that one change made share a commit.
+
+**Work that could be lost.** Closing one pane of a split, detaching, a session takeover and
+closing the primary window destroyed unsaved editor text without asking; now they ask. A
+signal or logout keeps a recovery snapshot, and a recovery record's week counts from the first
+offer, not from the crash. Any refused read used to open an empty "New file." that Ctrl+S
+wrote over the real one; only a missing file does now. Saving through a symlink kept the text
+in a copy and left the target unchanged. A session whose host was unreachable at start
+vanished from `last.json`. `file_truncate` with a mistyped size emptied the file: every MCP
+call is now checked against its own schema first (`src/ipc/argcheck.zig`). An auto-accepted
+remote download could replace a file, and `file_sync` wrote through symlinks.
+
+**Freezes and dropped sessions.** A stalled broker blocked every worker's shell; a wedged
+daemon held the MCP server's only loop; several inlined images made an EVENTS frame past the
+64 MiB limit that dropped every viewer; a resize drag queued full snapshots until the client
+was cut off. A page's upload control in a popup froze the page. An application that dies
+inside a synchronized update (`?2026h`) no longer leaves the pane frozen: it paints after
+150 ms.
+
+**Limits that are new.** 150 ms for a held synchronized update; five image budgets for one
+kitty animation (1.6 GiB by default, kitty's own allowance, oldest frames go first); 8 GiB of
+drawn window memory per Wayland connection; 8 KiB for an OSC 8 target, longer ones are not
+links. A height shrink that has to cut text cuts it below the cursor, never above.
+
+**Memory and speed.** Release builds ran on `DebugAllocator`, which never reuses a slot:
+`src/util/gpa.zig` picks malloc there. Four sessions with full scrollback, attached and read
+60 times: 96 -> 65 MB of anonymous memory, 17 s -> 4 s of CPU. A window's Wayland pool costs
+memory only where it was drawn in (foot declares 512 MiB each). String bodies (inline images)
+are parsed in runs, detached sessions no longer serialize output nobody reads, and a find bar
+over a large file searches when typing pauses. Measured with `bench-parser` on a loaded
+machine: ASCII beside a VS16 mark 23 -> 117 MB/s, 4 KiB APC bodies 0.14 -> 7.2 GB/s, the
+overlay with 64 evicted failed commands 1.7 ms -> 36 us and with a selected CJK screen
+1.8 ms -> 13 us per rebuild.
+
+**Correctness.** Ill-formed UTF-8 decodes to U+FFFD, selections and a scrolled-back view
+follow their text, command zones survive a width change, a height shrink drops blank rows
+first. Screen readers hear an edit wherever it happens, and tab names are back under GTK 4.24.
+Fields arriving as untrusted numbers (file times, source maps, `wl_fixed`) saturate or are
+refused instead of overflowing.
+
+**Bloat.** The auto-loaded guidance of `src/{ipc,mux,web}` was 345 KB and is 53 KB; the detail
+moved word for word to `docs/internals/{ipc,mux,web}.md`. Unused code went, including three
+key encoders that only their own tests called: those tests now drive `input.encode`. The tree
+is `zig fmt`-clean under 0.16.
