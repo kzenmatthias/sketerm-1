@@ -1489,16 +1489,6 @@ const Compare = struct {
         c.cairo_paint(ctx);
     }
 
-    fn drawMessage(_: *const Compare, ctx: *c.cairo_t, w: f64, h: f64, msg: [*:0]const u8) void {
-        c.cairo_select_font_face(ctx, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_NORMAL);
-        c.cairo_set_font_size(ctx, 13);
-        var ext: c.cairo_text_extents_t = undefined;
-        c.cairo_text_extents(ctx, msg, &ext);
-        c.cairo_set_source_rgba(ctx, 1, 1, 1, 0.6);
-        c.cairo_move_to(ctx, (w - ext.width) / 2, h / 2);
-        c.cairo_show_text(ctx, msg);
-    }
-
     fn drawLabel(_: *const Compare, ctx: *c.cairo_t, label: [:0]const u8, y: f64, right: bool, w: f64) void {
         c.cairo_select_font_face(ctx, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_BOLD);
         c.cairo_set_font_size(ctx, 12);

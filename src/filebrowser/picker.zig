@@ -69,10 +69,6 @@ pub const Result = struct {
 
 // -- mode predicates ---------------------------------------------
 
-pub fn allowsMulti(mode: Mode) bool {
-    return mode == .open_files;
-}
-
 /// Whether the PICKED objects are directories.
 pub fn acceptsDirs(mode: Mode) bool {
     return mode == .select_dir or mode == .select_destination;
@@ -251,9 +247,6 @@ pub fn needsParentProbe(mode: Mode, kind: TypedKind, trailing_slash: bool) bool 
 
 test "mode predicates" {
     const t = std.testing;
-    try t.expect(allowsMulti(.open_files));
-    try t.expect(!allowsMulti(.open_file));
-    try t.expect(!allowsMulti(.save_file));
     try t.expect(acceptsDirs(.select_dir));
     try t.expect(acceptsDirs(.select_destination));
     try t.expect(!acceptsDirs(.open_files));

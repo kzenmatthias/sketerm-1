@@ -614,14 +614,7 @@ pub const BrowserView = struct {
     pub const fileColorFor = @import("render.zig").fileColorFor;
 
     // mediacols.zig -- media-metadata columns (batched, bounded fetch)
-    pub const mediaApplyValues = @import("mediacols.zig").applyValues;
-    pub const mediaSchedule = @import("mediacols.zig").schedule;
-    pub const mediaCancel = @import("mediacols.zig").cancel;
     pub const mediaResetForNavigation = @import("mediacols.zig").resetForNavigation;
-    pub const mediaHostDied = @import("mediacols.zig").hostDied;
-    pub const mediaFeed = @import("mediacols.zig").feed;
-    pub const mediaLookup = @import("mediacols.zig").lookup;
-    pub const mediaBeginSortFill = @import("mediacols.zig").beginSortFill;
 
     // views.zig -- grouping, zoom, filter, flat view, folder memory
     pub const installViewMenu = @import("views.zig").installViewMenu;
@@ -785,7 +778,6 @@ pub const BrowserView = struct {
     pub const showTemplateMenu = @import("templates.zig").showTemplateMenu;
     pub const feedTemplates = @import("templates.zig").feedTemplates;
     pub const templatesHostDirs = @import("templates.zig").onHostDirs;
-    pub const instantiateTemplate = @import("templates.zig").instantiate;
 
     // jobpanel.zig -- the jobs/transfers panel (rows, rate, controls)
     pub const jobsButton = @import("jobpanel.zig").jobsButton;

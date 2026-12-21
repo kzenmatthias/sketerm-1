@@ -51,11 +51,6 @@ pub fn adoptAreaApi(area: *c.GtkGLArea) void {
     api = if (got == c.GDK_GL_API_GL) .gl_core else .gles;
 }
 
-pub const ShaderError = error{
-    CompileFailed,
-    LinkFailed,
-};
-
 pub fn compileShader(stage: c_uint, source: []const u8) !c_uint {
     const sh = c.glCreateShader(stage);
     if (sh == 0) return error.CompileFailed;

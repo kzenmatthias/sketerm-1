@@ -217,20 +217,9 @@ pub fn rowRefreshFor(self: *BrowserView, tab: *BTab, e: *Entry) RowRefresh {
 /// child count): a fresh item is spliced over the old position, so
 /// only that row's cells rebind — the rest of the view keeps its
 /// hover, selection and scroll untouched, which a full renderList
-/// cannot promise. No-op when the row is not in the model (filtered
-/// out, icons view, or a render already pending); a caller that must
-/// know which of those happened asks `rowRefreshFor` instead.
-pub fn refreshEntryRow(self: *BrowserView, tab: *BTab, dir: *Dir, e: *Entry) void {
-    const pos = switch (rowRefreshFor(self, tab, e)) {
-        .resplices => |p| p,
-        .stale, .absent => return,
-    };
-    refreshEntryRowAt(self, tab, pos, dir, e);
-}
-
-/// `refreshEntryRow` for a caller that already asked `rowRefreshFor`
-/// and holds its `resplices` position; the scan must not run twice.
-pub fn refreshEntryRowAt(self: *BrowserView, tab: *BTab, pos: c.guint, dir: *Dir, e: *Entry) void {
+/// cannot promise. `pos` is `rowRefreshFor`'s `resplices` position:
+/// only a row it named may be spliced.
+pub fn refreshEntryRow(self: *BrowserView, tab: *BTab, pos: c.guint, dir: *Dir, e: *Entry) void {
     const old = itemDataAt(tab, pos) orelse return;
     const d = self.allocator.create(ItemData) catch return;
     d.* = .{
@@ -2064,7 +2053,7 @@ test "visual render boundary commits structural changes but keeps content refres
             },
             .count => {
                 root.entries.items[1].children = 5;
-                refreshEntryRowAt(&view, &tab, 1, &root, &root.entries.items[1]);
+                refreshEntryRow(&view, &tab, 1, &root, &root.entries.items[1]);
                 try t.expectEqual(@as(?c_int, 1), tab.sel.anchor);
             },
             .insert => try root.entries.insert(a, 1, try types.testEntry(a, "AA", null)),

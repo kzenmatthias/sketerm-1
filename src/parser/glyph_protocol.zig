@@ -722,26 +722,6 @@ pub fn validatePayload(allocator: std.mem.Allocator, fmt: Format, data: []const 
     };
 }
 
-/// Cheap foreground-dependence probe for a stored colour payload.
-/// False on anything that fails to decode (broken payloads raster as
-/// empty, which is foreground-independent) — and for glyf, which is
-/// coverage-tinted rather than colour-baked.
-pub fn colrUsesForeground(allocator: std.mem.Allocator, fmt: Format, data: []const u8) bool {
-    switch (fmt) {
-        .glyf => return false,
-        .colrv0 => {
-            var colr = decodeColr(allocator, data) catch return false;
-            defer colr.deinit(allocator);
-            return colr.uses_fg;
-        },
-        .colrv1 => {
-            var c1 = decodeColr1(allocator, data) catch return false;
-            defer c1.deinit(allocator);
-            return c1.uses_fg;
-        },
-    }
-}
-
 // ── colrv1 container ─────────────────────────────────────────────
 //
 // Same container framing as colrv0; the COLR table inside is version
@@ -1905,7 +1885,6 @@ test "colrv0: 0xFFFF palette resolves as foreground, empty CPAL accepted" {
     try testing.expect(colr.uses_fg);
     try testing.expect(colr.layers[0].is_fg);
     try testing.expectEqual(@as(?RegisterError, null), validateColr(a, bytes));
-    try testing.expect(colrUsesForeground(a, .colrv0, bytes));
 }
 
 test "colrv0: n_glyphs bounds" {
@@ -2379,7 +2358,6 @@ test "colrv1: solid-under-glyph container decodes; fg detection walks the graph"
     defer c1.deinit(a);
     try testing.expect(c1.uses_fg);
     try testing.expectEqual(@as(?RegisterError, null), validateColr1(a, bytes));
-    try testing.expect(colrUsesForeground(a, .colrv1, bytes));
     // A fixed-palette variant is foreground-independent.
     const solid2 = V1Node{ .solid = .{ .palette = 0 } };
     const bytes2 = try colr1ContainerBytes(a, &.{tri}, .{

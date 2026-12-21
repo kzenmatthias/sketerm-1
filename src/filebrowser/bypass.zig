@@ -88,24 +88,9 @@ pub fn resolve(source: []const u8, known: []const []const u8, remembered: ?[]con
     return .{ .ambiguous = out[0..n] };
 }
 
-/// The mount-relative tail of `local_path` under `mountpoint`, as the
-/// path on the host: `root` is the exported directory the mount was
-/// made from. "/" roots and "/" mountpoints do not double a slash.
-pub fn hostPath(buf: []u8, mountpoint: []const u8, root: []const u8, local_path: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, local_path, mountpoint)) return null;
-    var rest = local_path[mountpoint.len..];
-    if (rest.len > 0 and rest[0] != '/') {
-        if (mountpoint.len != 1) return null;
-        // A "/" mountpoint: the whole path is the tail.
-        rest = local_path;
-    }
-    const base = if (std.mem.eql(u8, root, "/")) "" else std.mem.trimEnd(u8, root, "/");
-    const joined = std.fmt.bufPrint(buf, "{s}{s}", .{ base, rest }) catch return null;
-    return if (joined.len == 0) "/" else joined;
-}
-
-/// The inverse of `hostPath`: where a host path under `root` shows
-/// through the mount, for falling back when the host goes away.
+/// Where a host path under `root`, the exported directory the mount was
+/// made from, shows through the mount, for falling back when the host
+/// goes away.
 pub fn mountPath(buf: []u8, mountpoint: []const u8, root: []const u8, host_path: []const u8) ?[]const u8 {
     const base = if (std.mem.eql(u8, root, "/")) "" else std.mem.trimEnd(u8, root, "/");
     if (!std.mem.startsWith(u8, host_path, base)) return null;
@@ -159,14 +144,8 @@ test "resolve: the source alone, a remembered answer, and distinct aliases" {
     try t.expectEqualStrings("10.0.0.5", bareHost("udp:10.0.0.5"));
 }
 
-test "hostPath and mountPath round-trip under every root shape" {
+test "mountPath and within hold under every root shape" {
     const t = std.testing;
-    var buf: [4096]u8 = undefined;
-    try t.expectEqualStrings("/srv/data/x", hostPath(&buf, "/mnt/box", "/srv/data", "/mnt/box/x").?);
-    try t.expectEqualStrings("/srv/data", hostPath(&buf, "/mnt/box", "/srv/data", "/mnt/box").?);
-    try t.expectEqualStrings("/x", hostPath(&buf, "/mnt/box", "/", "/mnt/box/x").?);
-    try t.expectEqualStrings("/", hostPath(&buf, "/mnt/box", "/", "/mnt/box").?);
-    try t.expect(hostPath(&buf, "/mnt/box", "/srv", "/mnt/boxy/x") == null);
     var back: [4096]u8 = undefined;
     try t.expectEqualStrings("/mnt/box/x", mountPath(&back, "/mnt/box", "/srv/data", "/srv/data/x").?);
     try t.expectEqualStrings("/mnt/box", mountPath(&back, "/mnt/box", "/srv/data", "/srv/data").?);

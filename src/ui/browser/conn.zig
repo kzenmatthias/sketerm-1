@@ -1854,7 +1854,7 @@ pub fn onDelta(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
                         const e = &dir.entries.items[idx];
                         e.children = we.children;
                         switch (colview.rowRefreshFor(self, tab, e)) {
-                            .resplices => |pos| colview.refreshEntryRowAt(self, tab, pos, dir, e),
+                            .resplices => |pos| colview.refreshEntryRow(self, tab, pos, dir, e),
                             // The model keeps this row and its identity
                             // did not move, so the next splice would
                             // REUSE it with its stale "N items" unless

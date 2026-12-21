@@ -50,7 +50,6 @@ const agentbadge = @import("agentbadge.zig");
 const AgentTally = @import("../ipc/agentglance.zig").Tally;
 const clipboard = @import("clipboard.zig");
 const MouseAction = @import("../config.zig").MouseAction;
-pub const InputCtx = input.Ctx;
 const Action = input.Action;
 
 pub const FONT_CANDIDATES = @import("terminal_surface.zig").FONT_CANDIDATES;

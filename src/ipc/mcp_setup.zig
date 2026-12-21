@@ -673,7 +673,6 @@ test "config dirs: --config-dir, then CLAUDE_CONFIG_DIR, then home; opencode's o
 }
 
 var fake_calls: usize = 0;
-var fake_config_dir: ?[]const u8 = null;
 
 /// Stands in for `claude mcp add`: records the call and registers the server as Claude Code would.
 fn fakeClaude(args: []const []const u8, config_dir: ?[]const u8) u8 {

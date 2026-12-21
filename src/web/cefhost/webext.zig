@@ -2098,13 +2098,9 @@ pub const ext_scheme = "sketerm-extension";
 
 /// Set when `cef_register_scheme_handler_factory` accepted the scheme.
 /// When it did not, background pages fall back to running their scraped
-/// scripts inline (no modules), and `webextSchemeOk` says so out loud
+/// scripts inline (no modules), and startup says so out loud
 /// rather than leaving a silent half-working extension host.
 pub var ext_scheme_ok = false;
-
-pub fn webextSchemeOk() bool {
-    return ext_scheme_ok;
-}
 
 pub var scheme_factory: cef.cef_scheme_handler_factory_t = undefined;
 

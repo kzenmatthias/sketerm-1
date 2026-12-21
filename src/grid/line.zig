@@ -59,16 +59,7 @@ pub const Line = struct {
         self.scaling = .single;
     }
 
-    /// Erase a half-open range [from, to).
-    pub fn eraseRange(self: *Line, from: u16, to: u16) void {
-        const lo = @min(from, @as(u16, @intCast(self.cells.len)));
-        const hi = @min(to, @as(u16, @intCast(self.cells.len)));
-        if (lo >= hi) return;
-        @memset(self.cells[lo..hi], .{});
-        self.dirty = true;
-    }
-
-    /// BCE-aware variant of `eraseRange` — see `clearStyled`.
+    /// Erase a half-open range [from, to) with BCE — see `clearStyled`.
     pub fn eraseRangeStyled(self: *Line, from: u16, to: u16, fill_style: u16) void {
         const lo = @min(from, @as(u16, @intCast(self.cells.len)));
         const hi = @min(to, @as(u16, @intCast(self.cells.len)));

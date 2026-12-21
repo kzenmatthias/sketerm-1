@@ -140,7 +140,6 @@ const Config = @import("../config.zig").Config;
 const OwnedFontSettings = @import("editorconfig.zig").OwnedFontSettings;
 const fpicker = @import("../filebrowser/picker.zig");
 const editorlsp = @import("editorlsp.zig");
-const lsp_session = @import("../lsp/session.zig");
 const lsp_pos = @import("../lsp/position.zig");
 const PickerWindow = @import("picker.zig").PickerWindow;
 const editorproj = @import("editorproj.zig");

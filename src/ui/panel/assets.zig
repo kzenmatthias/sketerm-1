@@ -27,7 +27,6 @@ pub const PROCESS_PREPARED_BUDGET_ERROR = "GUI panel images exceed the process-w
 // flight also lets the main thread lease its result before the next prune.
 pub const MAX_CONCURRENT_CACHE_WRITES: usize = 1;
 pub const HYDRATION_DEADLINE_MS: i64 = 30_000;
-pub const READ_CHUNK_BYTES: u32 = 256 << 10;
 
 pub const CACHE_MAX_BYTES: u64 = 256 << 20;
 pub const CACHE_MAX_BLOBS: usize = 2048;

@@ -195,8 +195,8 @@ fn hasSeen() bool {
 ///
 /// `SKETERM_WELCOME` is the override: "0" suppresses, "1" forces (so
 /// the dialog can be re-opened for testing, and so a user who skipped
-/// it has a way back before the palette entry exists — see the note in
-/// `openIfFirstRun`).
+/// it has a way back besides the `welcome_open` action: palette
+/// "Welcome Tour", window menu).
 ///
 /// Automated rigs must never see a modal dialog: one that appears
 /// mid-run eats the clicks the harness meant for the terminal.
@@ -503,8 +503,8 @@ fn buildPermissionPage(ctx: *Ctx) *c.GtkWidget {
     return status;
 }
 
-/// Show the tour. Safe to call at any time; `openIfFirstRun` is what
-/// startup uses.
+/// Show the tour. Safe to call at any time; startup asks `shouldShow`
+/// first (`Window.present`).
 pub fn open(window: *Window) void {
     const ctx = window.allocator.create(Ctx) catch return;
 
@@ -609,15 +609,6 @@ pub fn open(window: *Window) void {
 
     c.adw_dialog_present(dialog, @ptrCast(window.app_window));
     render_kick.dialogPresented(window.app_window);
-}
-
-/// Startup hook: show the tour the first time this user runs sketerm.
-///
-/// Reopening it later goes through the `welcome_open` action (palette
-/// "Welcome Tour", window menu) or `SKETERM_WELCOME=1`.
-pub fn openIfFirstRun(window: *Window) void {
-    if (!shouldShow()) return;
-    open(window);
 }
 
 test "permission state mapping" {

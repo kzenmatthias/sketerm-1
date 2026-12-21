@@ -479,15 +479,6 @@ pub const Overlay = struct {
         return self.map.count() == 0;
     }
 
-    /// Total number of records that named a path (not rollups).
-    pub fn changedCount(self: *const Overlay) u32 {
-        var n: u32 = 0;
-        // Ignored files are not "changes"; counting them would make a
-        // clean tree with a build dir look dirty.
-        for (self.counts[@intFromEnum(State.untracked)..]) |v| n += v;
-        return n;
-    }
-
     /// One record as it arrives from the daemon, already relative to
     /// the browsed directory.
     ///
@@ -591,22 +582,6 @@ pub const Overlay = struct {
     pub fn badge(self: *const Overlay, rel: []const u8) ?Badge {
         const row = self.map.get(rel) orelse return null;
         return badgeForRow(row);
-    }
-
-    /// How many records carry a staged side, and how many an unstaged
-    /// one. Rollups are excluded; a row changed on both sides counts
-    /// in both.
-    pub fn stagedSplit(self: *const Overlay) struct { staged: u32, unstaged: u32 } {
-        var staged: u32 = 0;
-        var unstaged: u32 = 0;
-        var it = self.map.iterator();
-        while (it.next()) |kv| {
-            const row = kv.value_ptr.*;
-            if (!row.exact or row.state == .ignored) continue;
-            if (row.index != .none) staged += 1;
-            if (row.work != .none) unstaged += 1;
-        }
-        return .{ .staged = staged, .unstaged = unstaged };
     }
 
     /// A short ", 3 modified, 1 untracked" phrase for the status line,
@@ -922,10 +897,6 @@ test "badges print both porcelain columns when the daemon reported them" {
     try std.testing.expectEqual(State.renamed, moved.state);
     try std.testing.expectEqualStrings("old.txt", moved.orig);
     try std.testing.expectEqualStrings("R.", ov.badge("moved.txt").?.text());
-
-    const split = ov.stagedSplit();
-    try std.testing.expectEqual(@as(u32, 4), split.staged);
-    try std.testing.expectEqual(@as(u32, 4), split.unstaged);
 }
 
 test "row descriptions name the side, the rename source and the submodule" {
@@ -1007,7 +978,6 @@ test "summary counts exact records only, ignored excluded" {
     ov.apply("target/x.o", '!');
     ov.apply("gone.txt", 'D');
 
-    try std.testing.expectEqual(@as(u32, 4), ov.changedCount());
     var buf: [160]u8 = undefined;
     try std.testing.expectEqualStrings(", 1 deleted, 2 modified, 1 untracked", ov.summary(&buf));
 
@@ -1018,7 +988,6 @@ test "summary counts exact records only, ignored excluded" {
     var only_ignored = Overlay.init(std.testing.allocator);
     defer only_ignored.deinit();
     only_ignored.apply("build/x", '!');
-    try std.testing.expectEqual(@as(u32, 0), only_ignored.changedCount());
     try std.testing.expectEqualStrings("", only_ignored.summary(&buf));
 }
 
@@ -1029,7 +998,8 @@ test "overlay clear frees keys and resets counts" {
     try std.testing.expect(!ov.isEmpty());
     ov.clear();
     try std.testing.expect(ov.isEmpty());
-    try std.testing.expectEqual(@as(u32, 0), ov.changedCount());
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("", ov.summary(&buf));
 }
 
 test "refresh cache is per host+path and expires" {

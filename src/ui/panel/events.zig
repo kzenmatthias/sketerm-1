@@ -100,10 +100,6 @@ pub const Event = struct {
     }
 };
 
-/// Fixed resident queue storage per live panel, excluding the PanelView and
-/// transient heap scratch used to serialize a response.
-pub const STORAGE_BYTES: usize = @sizeOf(Event) * CAP;
-
 fn sleepBriefly() void {
     var ts: c.struct_timespec = .{ .tv_sec = 0, .tv_nsec = POLL_NS };
     _ = c.nanosleep(&ts, null);

@@ -366,24 +366,6 @@ const CrossCopy = struct {
         return false;
     }
 
-    /// Ranged read that survives a dropped link.
-    fn readChunk(self: *CrossCopy, path: []const u8, off: u64, want: u32, out: *std.ArrayList(u8)) bool {
-        while (true) {
-            out.clearRetainingCapacity();
-            _ = self.src.read(path, off, want, out) catch |err| {
-                if (!self.recoverOrFail(.src, "read", path, err)) return false;
-                continue;
-            };
-            if (out.items.len == 0) {
-                self.fail("read {s} on {s}: short read at offset {d}", .{
-                    tailOf(path), self.hostLabel(.src), off,
-                });
-                return false;
-            }
-            return true;
-        }
-    }
-
     /// Offset-addressed write that survives a dropped link. Replaying
     /// the same offset after a reconnect is idempotent, so a write that
     /// half-landed before the drop costs nothing.

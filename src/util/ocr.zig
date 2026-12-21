@@ -78,40 +78,13 @@ pub fn shows(text: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Mean luma (0..255, Rec. 601) of a tightly packed RGBA image,
-/// sampled on a stride so a 4K window costs a fraction of a frame.
-/// Unlike `toGray` this IGNORES alpha, so a frame with transparent
-/// margins reads darker than it looks; nothing consumes it today.
-pub fn meanLuma(rgba: []const u8, w: u32, h: u32) u8 {
-    const px = @as(usize, w) * h;
-    if (px == 0 or rgba.len < px * 4) return 128;
-    // At most ~40k samples: enough for a background estimate, cheap
-    // enough to run on every call.
-    const step: usize = @max(1, px / 40_000);
-    var sum: u64 = 0;
-    var n: u64 = 0;
-    var i: usize = 0;
-    while (i < px) : (i += step) {
-        const o = i * 4;
-        sum += (@as(u64, rgba[o]) * 77 + @as(u64, rgba[o + 1]) * 150 + @as(u64, rgba[o + 2]) * 29) >> 8;
-        n += 1;
-    }
-    if (n == 0) return 128;
-    return @intCast(@min(255, sum / n));
-}
-
-/// Luma below this counts as a dark image (diagnostics only).
-pub const DARK_LUMA: u8 = 110;
-
 /// Rec. 601 luma over WHITE, one byte per pixel, tightly packed.
 ///
 /// The source is straight R,G,B,A — verified by dumping a real window
 /// snapshot: a panel painted `rgb(51,31,31)` arrives with 51 in byte 0.
 /// It matters only for saturated colour (a pure red and a pure blue
 /// glyph would otherwise swap luma and could land on the wrong side of
-/// a threshold), since glyphs are usually neutral, but weighting byte 0
-/// as blue while `meanLuma` weights it as red made the two disagree
-/// about an identically laid-out buffer.
+/// a threshold), since glyphs are usually neutral.
 ///
 /// The alpha composite is NOT cosmetic. A real window is transparent
 /// wherever its shadow and rounded corners are — 7% of a measured
@@ -459,21 +432,6 @@ test "shows ignores the spacing OCR gets wrong, nothing else" {
     try std.testing.expect(shows("Tras hed 1 item", "Trashed 1 item"));
     try std.testing.expect(!shows("O Trashed Titem", "Trashed 1 item"));
     try std.testing.expect(!shows("Trashed", "Trashed 1 item"));
-}
-
-test "meanLuma separates a dark page from a light one" {
-    const a = std.testing.allocator;
-    const w: u32 = 40;
-    const h: u32 = 20;
-    const dark = try a.alloc(u8, w * h * 4);
-    defer a.free(dark);
-    @memset(dark, 0x22);
-    try std.testing.expect(meanLuma(dark, w, h) < DARK_LUMA);
-
-    const light = try a.alloc(u8, w * h * 4);
-    defer a.free(light);
-    @memset(light, 0xee);
-    try std.testing.expect(meanLuma(light, w, h) >= DARK_LUMA);
 }
 
 test "toGray collapses a frame to one byte per pixel" {

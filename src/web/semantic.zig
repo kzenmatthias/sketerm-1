@@ -30,22 +30,6 @@
 
 const std = @import("std");
 
-/// Detail levels a `sem_snapshot_req` may ask for; the injected script
-/// clamps text to `nameClamp` and reports the pre-clamp length so the
-/// truncation marker can be rendered here.
-pub const detail_minimal: u8 = 0;
-pub const detail_normal: u8 = 1;
-pub const detail_full_text: u8 = 2;
-
-/// Characters of a node name sent at each detail level.
-pub fn nameClamp(detail: u8) u32 {
-    return switch (detail) {
-        detail_minimal => 40,
-        detail_full_text => 4000,
-        else => 160,
-    };
-}
-
 /// A carry ratio below this after a navigation means the two documents
 /// have little in common and a delta would be noise: send a full tree.
 const carry_full_num = 1;

@@ -1711,10 +1711,6 @@ pub const Window = struct {
         return pane;
     }
 
-    fn spawnShellPane(self: *Window) !*Pane {
-        return self.spawnShellPaneOpts(null, null);
-    }
-
     /// Spawn a shell with an optional starting cwd and named profile.
     /// The pane gets the profile's complete settings bundle (shell,
     /// font, colors, scrollback, shader, …); empty/null profile = the
