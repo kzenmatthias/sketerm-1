@@ -3365,6 +3365,8 @@ pub const Terminal = struct {
                 remote.conn.sendFrame(.detach, "") catch {};
             }
         }
+        // The borrower sends on this very connection; it hears first.
+        self.endFsLease();
         remote.conn.deinit();
         remote.connected = false;
     }
