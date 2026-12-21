@@ -9,7 +9,7 @@
 //! whole monitor. That is what the client actually knows, not a guess
 //! dressed up as one; headful Chromium on the same display reports the
 //! output size as both `screen` and `avail` too (measured 2026-10-12,
-//! `src/web/CLAUDE.md` "Real geometry for GUI views").
+//! `docs/internals/web.md` "Real geometry for GUI views").
 
 const std = @import("std");
 const c = @import("../../c.zig").c;

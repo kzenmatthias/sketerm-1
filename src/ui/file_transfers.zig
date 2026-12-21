@@ -996,11 +996,6 @@ pub const Service = struct {
             self.retry_source = c.g_timeout_add(wait, @ptrCast(&onRetry), @ptrCast(self));
     }
 
-    fn scheduleTransferRetry(self: *Service, it: *Intent) void {
-        it.retry_due_ms = nowMs() + RETRY_DELAY_MS;
-        self.armTransferRetry();
-    }
-
     fn armTransferRetry(self: *Service) void {
         if (self.transfer_retry_source != 0 or self.shutting_down) return;
         const now = nowMs();

@@ -6,7 +6,7 @@
 //! one Chromium `Profile` is one `NetworkContext` is one proxy setting, and
 //! the proxy layer is handed a URL and nothing else, so it can never tell
 //! two tabs apart. Measured, not assumed: a storage-sharing context reports
-//! `IsSame` and setting proxy B rerouted both (see `src/web/CLAUDE.md`).
+//! `IsSame` and setting proxy B rerouted both (see `docs/internals/web.md`).
 //!
 //! So a route is realized as a whole HELPER INSTANCE: one
 //! `sketerm-webengine` process per route, each with its own profile and its

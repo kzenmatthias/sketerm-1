@@ -3401,7 +3401,7 @@ fn certStage(cl: *Client, dir: []const u8) void {
 /// wrong reason and look like a missing CDM.
 ///
 /// This is a CAPABILITY proof, not a playback proof — see
-/// `src/web/CLAUDE.md` for what a real playback proof would additionally
+/// `docs/internals/web.md` for what a real playback proof would additionally
 /// need. What it does assert unconditionally is that the API ANSWERS:
 /// a hang, or an eval that reports failure, is a real regression even on
 /// a host with no CDM at all. A resolved access is reported as the pass;
@@ -6611,7 +6611,7 @@ fn runUboStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, pinn
         // passes whenever the page's fetch merely REJECTS — a cancel
         // landing after dispatch, a redirect-to-abort, or an unrelated
         // socket reset all look identical from the page — while the
-        // request did reach the network. src/web/CLAUDE.md cites this
+        // request did reach the network. docs/internals/web.md cites this
         // stage as proof that it did not, so the proof has to be here.
         if (hits_at_block != ad_before) {
             std.debug.print(

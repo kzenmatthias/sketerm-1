@@ -26,7 +26,7 @@
 //! the in-helper round trip from the network and the page.
 //!
 //! Numbers move with the machine. The COMMITTED numbers, the config
-//! they were taken on and the date live in `src/web/CLAUDE.md`; treat
+//! they were taken on and the date live in `docs/internals/web.md`; treat
 //! anything here as a measurement, never a target to tune toward.
 
 const std = @import("std");

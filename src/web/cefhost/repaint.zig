@@ -7,7 +7,7 @@
 //! view's buffer and posts `frame_damage`. So the answer, posted after that, trails the pixels on the one
 //! ordered stream to the client. The captured picture itself is thrown away (a tiny JPEG).
 //! `invalidate(PET_VIEW)` is NOT a fence: it re-delivers the frame the display drew LAST, which misses a DOM
-//! change whose frame is still on its way through the renderer (measured, see src/web/CLAUDE.md).
+//! change whose frame is still on its way through the renderer (measured, see docs/internals/web.md).
 
 const proto = @import("../protocol.zig");
 const host_mod = @import("../cefhost.zig");

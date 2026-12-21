@@ -1,7 +1,7 @@
 //! Serving one extension's unpacked directory over
 //! `sketerm-extension://<host>/…` (Chromium owns the
 //! `chrome-extension` name and refuses to register it — see
-//! src/web/CLAUDE.md): url -> on-disk path, the escape rejection that
+//! docs/internals/web.md): url -> on-disk path, the escape rejection that
 //! makes that safe, MIME typing, and the `web_accessible_resources`
 //! gate.
 //!

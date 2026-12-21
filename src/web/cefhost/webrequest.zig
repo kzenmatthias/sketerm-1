@@ -692,7 +692,7 @@ pub fn payloadIsExt(self: *Host, json: []const u8) bool {
 // GUI main-loop turn to the most latency-sensitive code in the browser.
 //
 // PRECEDENCE with the native engine (`filter.zig`), stated once here and
-// mirrored in src/web/CLAUDE.md:
+// mirrored in docs/internals/web.md:
 //
 //   1. The native filter engine runs FIRST and its CANCEL is FINAL. An
 //      extension is never consulted about a request the built-in
@@ -717,7 +717,7 @@ pub fn payloadIsExt(self: *Host, json: []const u8) bool {
 /// through unfiltered. Firefox has no such cap (it trusts its own
 /// extension process); we do, because a wedged background page here is
 /// a wedged browser. 500ms is far above the measured p95 (see the
-/// benchmark numbers in src/web/CLAUDE.md) and far below a user's
+/// benchmark numbers in docs/internals/web.md) and far below a user's
 /// patience for a stuck load.
 pub const wreq_timeout_ms_default: i64 = 500;
 

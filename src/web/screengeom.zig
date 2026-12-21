@@ -130,7 +130,7 @@ pub const headless_screen_default = Size{ .w = 1920, .h = 1080 };
 const headless_screen_ladder = [_]Size{ .{ .w = 2560, .h = 1440 }, .{ .w = 3840, .h = 2160 } };
 
 /// Headful Chromium 152's window around its viewport on a sketerm
-/// display (outer 945x1060 around inner 913x931, src/web/CLAUDE.md).
+/// display (outer 945x1060 around inner 913x931, docs/internals/web.md).
 pub const headless_chrome = Size{ .w = 32, .h = 129 };
 
 /// The viewport's top-left in that window: the reference capture's

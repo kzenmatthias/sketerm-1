@@ -2,7 +2,7 @@
 //!
 //! Registering it attaches nothing; the engine attaches an agent on the first
 //! method sent. Nothing here may send `Runtime.enable` or `Debugger.enable`
-//! (an attached inspector is what devtools detectors measure, see CLAUDE.md).
+//! (an attached inspector is what devtools detectors measure, see docs/internals/web.md).
 
 const std = @import("std");
 const c = @import("cbindings");

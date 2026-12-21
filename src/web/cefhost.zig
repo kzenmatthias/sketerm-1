@@ -645,7 +645,7 @@ pub const View = struct {
     widget_h: u32 = 0,
     widget_map: []u8 = &.{},
     /// The page's current cursor, kept whether or not a stream exists so
-    /// a stream starts from it (freed in `freeViewOpts`).
+    /// a stream starts from it (freed in `freeView`).
     cursor: streamsrv.CursorCache = .{},
 
     /// A browser-action popup: real extension document and ordinary
@@ -2405,7 +2405,7 @@ pub const Host = struct {
                 .state = proto.webext_popup_closed,
                 .detail = "",
             });
-            self.freeViewOpts(v, opts.close_browser);
+            self.freeView(v, opts.close_browser);
             if (inspector != 0) self.destroyView(inspector);
             return;
         }
@@ -2597,11 +2597,7 @@ pub const Host = struct {
     /// a fresh `frame_buffer` plus the load of the same url — i.e. a
     /// reload. The navigation history is NOT restored (see
     /// `View.discarded`).
-    fn reviveView(self: *Host, v: *View) void {
-        return self.reviveViewWith(v, &system_browser_spawn_ops);
-    }
-
-    fn reviveViewWith(self: *Host, v: *View, ops: *const BrowserSpawnOps) void {
+    fn reviveView(self: *Host, v: *View, ops: *const BrowserSpawnOps) void {
         if (!v.discarded) return;
         // `spawnBrowser` can reach `setUrl` through an address-change
         // callback fired inside create_browser_sync, which would free
@@ -2650,7 +2646,7 @@ pub const Host = struct {
     fn findWakeWith(self: *Host, id: u32, ops: *const BrowserSpawnOps) ?*View {
         var v = self.find(id) orelse return null;
         if (v.discarded) {
-            self.reviveViewWith(v, ops);
+            self.reviveView(v, ops);
             // A failed revival is `reviveAt`'s to own, and everything but
             // `BrowserCreateFailed` DESTROYS the record, so the pointer
             // is re-established from the table rather than dereferenced
@@ -2952,7 +2948,7 @@ pub const Host = struct {
 
     /// Tear down a view's browser and everything that belonged to its
     /// document, leaving the record itself untouched. Shared by
-    /// `freeViewOpts` (which then frees the record) and `discardView`
+    /// `freeView` (which then frees the record) and `discardView`
     /// (which keeps it). `close` is false only when the engine already
     /// closed the browser itself, where asking
     /// it to close again would re-enter a teardown in progress.
@@ -3033,13 +3029,9 @@ pub const Host = struct {
         v.ax_caret_sent = false;
     }
 
-    pub fn freeView(self: *Host, v: *View) void {
-        self.freeViewOpts(v, true);
-    }
-
     /// `close`: whether the browser goes down with the view — false
     /// only when the engine closed it already (see `dropBrowser`).
-    fn freeViewOpts(self: *Host, v: *View, close: bool) void {
+    fn freeView(self: *Host, v: *View, close: bool) void {
         // Frees the browser, the mapping, every pending request's arg
         // and the shadow tree; what is left is the record's own memory.
         interceptUnregister(self.gpa, v.id);
@@ -5181,7 +5173,7 @@ test "a discard during a live media acknowledgment keeps the view and reports no
         try std.testing.expectEqualStrings(if (deferred_nav) "https://patched.test/" else "https://live.test/", v.url);
         _ = try DeferredSettleTest.lastLoading(&out);
         // The kept media is resubmitted before the revived document loads.
-        host.reviveViewWith(v, &ops);
+        host.reviveView(v, &ops);
         try std.testing.expect(!v.discarded);
         try std.testing.expectEqualStrings(v.url, v.initial_url.?);
         try std.testing.expect(!v.initial_live);
@@ -6602,7 +6594,7 @@ pub fn release(base: *cef.cef_base_ref_counted_t) void {
 }
 
 /// Release the reference libcef hands over with every ref-counted
-/// argument of a callback (see "Reference ownership" in CLAUDE.md).
+/// argument of a callback (see "Reference ownership" in docs/internals/web.md).
 /// Null-tolerant, so an optional `[*c]` parameter goes in as is.
 pub fn releaseArg(arg: anytype) void {
     if (arg == null) return;

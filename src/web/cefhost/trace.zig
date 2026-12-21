@@ -3,7 +3,7 @@
 //! `Tracing.dataCollected` chunks are appended to a staged file as they
 //! arrive, so the helper never holds a trace in memory. The trace ends on
 //! the `Tracing.tracingComplete` EVENT: the method result of `Tracing.end`
-//! was measured never to arrive (see CLAUDE.md).
+//! was measured never to arrive (see docs/internals/web.md).
 
 const std = @import("std");
 const cef = @import("cef");

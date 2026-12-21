@@ -455,7 +455,7 @@ pub const CAP_WEB_STREAM = "web-stream";
 /// captured from its next inaudible->audible edge (>100ms of silence or
 /// a paused output stream); a captured page is MUTED on the
 /// helper's own output until it has been quiet for 2s after the stream
-/// closes. See src/web/CLAUDE.md.
+/// closes. See docs/internals/web.md.
 pub const CAP_STREAM_AUDIO = "stream-audio";
 /// `stream_open` honours its optional trailing `encoding`/`codecs`: an
 /// `encoded` stream carries `frame_encoded` payloads (stream tag
@@ -5619,7 +5619,7 @@ pub const EvWebextWreqStats = struct {
     /// Held requests whose decision changed request headers.
     headers_modified: u32,
     /// `onHeadersReceived` decisions the engine could not apply — see
-    /// the measured limitation in `src/web/CLAUDE.md`.
+    /// the measured limitation in `docs/internals/web.md`.
     headers_received_dropped: u32,
     timed_out: u32,
     failed_open: u32,
