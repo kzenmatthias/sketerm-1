@@ -4087,7 +4087,7 @@ pub const Engine = struct {
     fn safeLeaf(name: []const u8) []const u8 {
         const leaf = std.fs.path.basename(name);
         if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return "download";
-        return leaf[0..@min(leaf.len, 200)];
+        return strz.clipUtf8(leaf, 200);
     }
 
     fn setDownloadStr(self: *Engine, slot: *[]u8, text: []const u8) void {
@@ -5313,6 +5313,10 @@ test "a suggested download name is a leaf" {
     try std.testing.expectEqualStrings("passwd", Engine.safeLeaf("../../etc/passwd"));
     try std.testing.expectEqualStrings("download", Engine.safeLeaf(".."));
     try std.testing.expectEqualStrings("download", Engine.safeLeaf(""));
+    // A long name is cut between characters.
+    const long = Engine.safeLeaf(@import("../util/repeat.zig").repeat("\u{6587}", 80));
+    try std.testing.expectEqual(@as(usize, 198), long.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(long));
 }
 
 test "console mirror: bounded, drop-oldest, paged by id" {

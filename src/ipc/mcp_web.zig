@@ -54,6 +54,7 @@ const vcodec = @import("../wlhost/vcodec.zig");
 const netpolicy = @import("../web/netpolicy.zig");
 const capture = @import("../web/capture.zig");
 const pathz = @import("../util/pathz.zig");
+const strz = @import("../util/strz.zig");
 const filter = @import("../web/filter.zig");
 const urlhost = @import("../web/urlhost.zig");
 const webprofiles = @import("webprofiles.zig");
@@ -8511,11 +8512,21 @@ pub fn nameFromUrl(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
     while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
     const slash = std.mem.lastIndexOfScalar(u8, s, '/');
     const raw = if (slash) |i| s[i + 1 ..] else s;
+    const decoded = try urlLeaf(arena, raw, true);
+    // Escapes that spell no UTF-8 (a Latin-1 server's %E9) stay escaped: the
+    // name goes into JSON requests and replies.
+    const leaf = if (std.unicode.utf8ValidateSlice(decoded)) decoded else try urlLeaf(arena, raw, false);
+    if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return "download";
+    return strz.clipUtf8(leaf, 200);
+}
+
+/// `raw` as one path component, its percent-escapes decoded when asked.
+fn urlLeaf(arena: std.mem.Allocator, raw: []const u8, decode: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < raw.len) : (i += 1) {
         var ch = raw[i];
-        if (ch == '%' and i + 2 < raw.len) {
+        if (decode and ch == '%' and i + 2 < raw.len) {
             if (std.fmt.parseInt(u8, raw[i + 1 .. i + 3], 16)) |b| {
                 ch = b;
                 i += 2;
@@ -8524,9 +8535,7 @@ pub fn nameFromUrl(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
         if (ch == '/' or ch < 0x20 or ch == 0x7f) ch = '_';
         try out.append(arena, ch);
     }
-    const leaf = out.items;
-    if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return "download";
-    return leaf[0..@min(leaf.len, 200)];
+    return out.items;
 }
 
 test "nameFromUrl strips the query, decodes escapes and never returns a path" {
@@ -8544,6 +8553,13 @@ test "nameFromUrl strips the query, decodes escapes and never returns a path" {
     try std.testing.expectEqualStrings("a_b", try nameFromUrl(arena, "https://x.test/a%00b"));
     try std.testing.expectEqualStrings("a%zzb%2", try nameFromUrl(arena, "https://x.test/a%zzb%2"));
     try std.testing.expectEqualStrings("download", try nameFromUrl(arena, "https://x.test/%2E%2E"));
+    // Escapes that spell no UTF-8 stay escaped, and a long name is cut
+    // between characters: the name goes into JSON replies.
+    try std.testing.expectEqualStrings("caf\u{e9}.pdf", try nameFromUrl(arena, "https://x.test/caf%C3%A9.pdf"));
+    try std.testing.expectEqualStrings("caf%E9.pdf", try nameFromUrl(arena, "https://x.test/caf%E9.pdf"));
+    const long = try nameFromUrl(arena, "https://x.test/" ++ repeat("\u{6587}", 80));
+    try std.testing.expectEqual(@as(usize, 198), long.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(long));
 }
 
 /// `<dir>/<name>`, made unique among the paths `used` so far AND the

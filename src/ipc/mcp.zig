@@ -1623,6 +1623,13 @@ pub const ErrCode = enum {
     }
 };
 
+/// `s` with every invalid UTF-8 sequence as U+FFFD: `Stringify` writes a
+/// string that is not UTF-8 as an array of numbers, which is no text block.
+fn utf8(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(s)) return s;
+    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(s)});
+}
+
 /// The uniform error result: message in the text lane, machine shape
 /// in structuredContent, isError set.
 pub fn errRes(arena: std.mem.Allocator, code: ErrCode, msg: []const u8) ![]const u8 {
@@ -1631,7 +1638,8 @@ pub fn errRes(arena: std.mem.Allocator, code: ErrCode, msg: []const u8) ![]const
 
 /// Optional typed evidence belongs to the error, not a second error-shaped
 /// result builder in each tool family. The ordinary error contract is unchanged.
-pub fn errResDetails(arena: std.mem.Allocator, code: ErrCode, msg: []const u8, details: anytype) ![]const u8 {
+pub fn errResDetails(arena: std.mem.Allocator, code: ErrCode, raw_msg: []const u8, details: anytype) ![]const u8 {
+    const msg = try utf8(arena, raw_msg);
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.writeAll("{\"content\":[{\"type\":\"text\",\"text\":");
@@ -1643,7 +1651,7 @@ pub fn errResDetails(arena: std.mem.Allocator, code: ErrCode, msg: []const u8, d
         var parts: std.ArrayList([]const u8) = .empty;
         try detailParts(arena, &parts, msg, "", details);
         if (parts.items.len > 0) try lw.writer.print("\ndetails: {s}", .{try std.mem.join(arena, ", ", parts.items)});
-        try std.json.Stringify.value(lw.written(), .{}, w);
+        try std.json.Stringify.value(try utf8(arena, lw.written()), .{}, w);
         try w.writeAll("}],\"isError\":true}");
         return aw.written();
     }
@@ -1792,7 +1800,8 @@ pub const Res = struct {
     /// Structured fact only — for what a human does not need repeated.
     pub fn fact(self: *Res, name: []const u8, value: anytype) !void {
         try self.scKey(name);
-        try std.json.Stringify.value(value, .{}, &self.sc.writer);
+        const v = if (@TypeOf(value) == []const u8 or @TypeOf(value) == []u8) try utf8(self.arena, value) else value;
+        try std.json.Stringify.value(v, .{}, &self.sc.writer);
     }
 
     /// Verbatim pre-serialized JSON fact (payloads); no text line.
@@ -1894,7 +1903,7 @@ pub const Res = struct {
         try self.close();
         var aw: std.Io.Writer.Allocating = .init(self.arena);
         const w = &aw.writer;
-        const t = self.tl.written();
+        const t = try utf8(self.arena, self.tl.written());
         if (builtin.is_test) if (try textNamesMissingField(self.arena, t, self.sc.written())) |name| {
             std.debug.print("mcp text lane names `{s}`, which it does not carry:\n{s}\n", .{ name, t });
             return error.TextNamesMissingField;
@@ -3342,4 +3351,30 @@ test "a call whose arguments do not fit the tool's schema never reaches its hand
         try t.expectEqualStrings(case[1], err.object.get("message").?.string);
     }
     try t.expectEqual(@as(usize, 0), fake.requests.items.len);
+}
+
+test "text that is not UTF-8 stays a JSON string in results and errors" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var res = Res.init(arena);
+    try res.fact("path", @as([]const u8, "/d/caf\xe9.pdf"));
+    try res.section("clipboard", "caf\xe9");
+    const ok = try std.json.parseFromSliceLeaky(std.json.Value, arena, try res.finish(), .{});
+    const text = ok.object.get("content").?.array.items[0].object.get("text").?;
+    if (text != .string) return error.TextIsNotAString;
+    try t.expectEqualStrings("<clipboard>\ncaf\u{fffd}\n</clipboard>", text.string);
+    const path = ok.object.get("structuredContent").?.object.get("path").?;
+    if (path != .string) return error.FactIsNotAString;
+    try t.expectEqualStrings("/d/caf\u{fffd}.pdf", path.string);
+    const saved = result_mode;
+    defer result_mode = saved;
+    for ([_]mcp_tools.ResultMode{ .structured, .text }) |mode| {
+        result_mode = mode;
+        const bad = try std.json.parseFromSliceLeaky(std.json.Value, arena, try errRes(arena, .io_failed, "cannot hash caf\xe9"), .{});
+        const msg = bad.object.get("content").?.array.items[0].object.get("text").?;
+        if (msg != .string) return error.ErrorIsNotAString;
+        try t.expect(std.mem.endsWith(u8, msg.string, "cannot hash caf\u{fffd}"));
+    }
 }
