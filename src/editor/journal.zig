@@ -65,7 +65,7 @@
 //!     snapshot). On tab close or a clean quit: `h.discard()`. Both wait
 //!     for an in-flight write rather than racing its rename.
 //!   * at startup, once per process: `journal.prune` then `journal.list`,
-//!     offered in an inline banner; the records the user takes are read
+//!     offered in an inline banner (`journal.noteOffered`); the records the user takes are read
 //!     with `journal.read`, built with `Document.initVerbatim` (never
 //!     `initFromBytes`, which re-sniffs the style and would strip the
 //!     CRs out of an LF buffer holding pasted CRLF lines), marked dirty,
@@ -80,6 +80,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const c = @import("../c.zig").c;
 const pathz = @import("../util/pathz.zig");
+const platform = @import("../util/platform.zig");
 const atomicwrite = @import("../util/atomicwrite.zig");
 const textenc = @import("../util/textenc.zig");
 const doc_mod = @import("document.zig");
@@ -419,6 +420,8 @@ fn lockRecord(alloc: Allocator, dir: []const u8, key: []u8) !Handle {
     if (fd < 0) return Error.WriteFailed;
     errdefer _ = c.close(fd);
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return Error.WriteFailed;
+    // Claimed: what this owner may leave behind has not been offered yet (`noteOffered`).
+    _ = c.ftruncate(fd, 0);
 
     return .{
         .alloc = alloc,
@@ -689,16 +692,46 @@ pub fn remove(alloc: Allocator, key: []const u8) !void {
     handle.discard();
 }
 
-/// Delete unowned records older than `max_age_ms`. Recovery that is
-/// never taken up would otherwise keep a copy of the user's text
-/// forever.
+/// Note that the user has now been told about this record. Kept in the lock file, whose content nothing else
+/// uses: non-empty means offered, its mtime says since when, and the next owner empties it.
+pub fn noteOffered(alloc: Allocator, key: []const u8) void {
+    const lock_path = lockPathOf(alloc, key) catch return;
+    defer alloc.free(lock_path);
+    var z: [4096]u8 = undefined;
+    const fd = c.open(pathz.pathZ(&z, lock_path) catch return, c.O_RDWR | c.O_CREAT | c.O_CLOEXEC, @as(c_uint, 0o600));
+    if (fd < 0) return;
+    defer _ = c.close(fd);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) == 0 and st.st_size == 0) _ = c.write(fd, "offered\n", 8);
+}
+
+/// When the record was first offered (epoch ms), null when it never was.
+fn offeredAt(alloc: Allocator, key: []const u8) ?i64 {
+    const lock_path = lockPathOf(alloc, key) catch return null;
+    defer alloc.free(lock_path);
+    var z: [4096]u8 = undefined;
+    var st: c.struct_stat = undefined;
+    if (c.stat(pathz.pathZ(&z, lock_path) catch return null, &st) != 0 or st.st_size == 0) return null;
+    return @as(i64, platform.mtimeSecs(&st)) * 1000;
+}
+
+fn lockPathOf(alloc: Allocator, key: []const u8) ![]u8 {
+    const dir = try dirPath(alloc);
+    defer alloc.free(dir);
+    return std.fmt.allocPrint(alloc, "{s}/{s}.lock", .{ dir, key });
+}
+
+/// Delete unowned records first offered more than `max_age_ms` ago.
+/// Recovery that is never taken up would otherwise keep a copy of the
+/// user's text forever, but one nobody has seen yet always stays: the
+/// first editor after a crash may open weeks later.
 pub fn prune(alloc: Allocator, max_age_ms: i64) !usize {
     const entries = try list(alloc);
     defer freeEntries(alloc, entries);
     const cutoff = wallMs() - max_age_ms;
     var removed: usize = 0;
     for (entries) |e| {
-        if (e.header.updated_ms >= cutoff) continue;
+        if ((offeredAt(alloc, e.key) orelse continue) >= cutoff) continue;
         remove(alloc, e.key) catch continue;
         removed += 1;
     }
@@ -1025,17 +1058,42 @@ test "journal: prune drops records older than the cutoff" {
     defer doc.deinit();
     var h = try open(alloc, "/tmp/old.txt");
     try h.write(.{ .spec = "/tmp/old.txt", .revision = 5, .saved_revision = 0 }, "old work");
+    const key = try alloc.dupe(u8, h.key);
+    defer alloc.free(key);
     h.release();
+    noteOffered(alloc, key);
 
-    // A record younger than the cutoff stays.
+    // A record offered since the cutoff stays.
     try testing.expectEqual(@as(usize, 0), try prune(alloc, 1000 * 60 * 60 * 24));
-    // Age it past a 5ms cutoff (the stamp comes from the write, so this
-    // is a real age, not a doctored field).
-    _ = c.usleep(10_000);
-    try testing.expectEqual(@as(usize, 1), try prune(alloc, 5));
+    // The offer is stamped in whole seconds, so age it by moving the cutoff.
+    try testing.expectEqual(@as(usize, 1), try prune(alloc, -10_000));
     const entries = try list(alloc);
     defer freeEntries(alloc, entries);
     try testing.expectEqual(@as(usize, 0), entries.len);
+}
+
+test "journal: a record nobody has been offered is never pruned, however old" {
+    const alloc = testing.allocator;
+    var scope = try ScopedDir.init(alloc, "unoffered");
+    defer scope.deinit();
+    var h = try open(alloc, "/tmp/unoffered.txt");
+    const key = try alloc.dupe(u8, h.key);
+    defer alloc.free(key);
+    try h.write(.{ .spec = "/tmp/unoffered.txt", .revision = 1 }, "work");
+    h.release();
+
+    // A negative age puts the cutoff in the future: every record is old.
+    try testing.expectEqual(@as(usize, 0), try prune(alloc, -10_000));
+    noteOffered(alloc, key);
+    // The age counts from the first offer, not from the crash.
+    try testing.expectEqual(@as(usize, 0), try prune(alloc, 60_000));
+
+    // Taken up and lost to a second crash: it has to be offered again first.
+    var again = try reclaim(alloc, key);
+    again.release();
+    try testing.expectEqual(@as(usize, 0), try prune(alloc, -10_000));
+    noteOffered(alloc, key);
+    try testing.expectEqual(@as(usize, 1), try prune(alloc, -10_000));
 }
 
 test "journal: a symlink at the old fixed stage name cannot be written through" {

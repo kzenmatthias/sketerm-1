@@ -40,7 +40,7 @@ const pathz = @import("../util/pathz.zig");
 /// Debounce between snapshots of a dirty buffer. Long enough that typing
 /// never pays for it, short enough that a crash costs a second.
 const DEBOUNCE_MS: c_uint = 1500;
-/// Records nobody claimed in a week are dropped.
+/// Records nobody claimed within a week of being offered are dropped.
 const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The recovery offer is per PROCESS, not per face: several editor faces
@@ -298,6 +298,7 @@ pub fn offerRecovery(view: *EditorView) void {
         journal.freeEntries(view.allocator, entries);
         return;
     }
+    for (entries) |e| journal.noteOffered(view.allocator, e.key);
     view.recovery = entries;
     updateBanner(view);
 }
