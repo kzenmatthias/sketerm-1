@@ -1469,11 +1469,11 @@ pub const Config = struct {
     /// matches Terminator (red bg / white fg) so users coming from
     /// Terminator see the familiar "this pane has focus" cue.
     title_active_fg: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
-    title_active_bg: [4]f32 = .{ 200.0/255.0, 0.0/255.0, 3.0/255.0, 1.0 },
+    title_active_bg: [4]f32 = .{ 200.0 / 255.0, 0.0 / 255.0, 3.0 / 255.0, 1.0 },
     /// Inactive pane title bar foreground / background. Defaults to
     /// Terminator's mid-grey so unfocused panes are visibly dimmer.
     title_inactive_fg: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 },
-    title_inactive_bg: [4]f32 = .{ 192.0/255.0, 190.0/255.0, 191.0/255.0, 1.0 },
+    title_inactive_bg: [4]f32 = .{ 192.0 / 255.0, 190.0 / 255.0, 191.0 / 255.0, 1.0 },
 
     // Title templates (src/util/titlefmt.zig). App-level, not
     // per-profile: a tab strip mixing two title FORMATS reads as a
@@ -1750,10 +1750,13 @@ pub const Config = struct {
             );
         }
 
+        // Often a link into a dotfiles checkout: write the file it names and leave the link.
+        var real_buf: [4096:0]u8 = undefined;
+        const real = try @import("util/pathz.zig").resolveLinks(&real_buf, path);
         var pending = PendingSave{ .cfg = self, .allocator = allocator, .path = path };
         try atomicwrite.writeSerialized(
             allocator,
-            path,
+            real,
             MAX_FILE_BYTES,
             0o600,
             &pending,
@@ -4229,8 +4232,7 @@ test "config: a bad title template falls back to the default" {
 
     // A valid key on a later line still parses — one bad template
     // must not poison the rest of the file.
-    var cfg3 = try Config.loadFromBytes(std.testing.allocator,
-        "tab_title_template = {{ nope }}\nwindow_title_template = {{ SESSION }}\n");
+    var cfg3 = try Config.loadFromBytes(std.testing.allocator, "tab_title_template = {{ nope }}\nwindow_title_template = {{ SESSION }}\n");
     defer cfg3.deinit();
     try std.testing.expectEqualStrings("{{ TITLE }}", cfg3.tab_title_template);
     try std.testing.expectEqualStrings("{{ SESSION }}", cfg3.window_title_template);
@@ -5706,6 +5708,28 @@ test "config: first save distinguishes missing, newly created, removed and unrea
     try second.save(t.allocator, path);
 }
 
+test "config: a save writes through a symlinked config.conf and keeps the link" {
+    const t = std.testing;
+    const c = @import("c.zig").c;
+    var td = @import("util/pathz.zig").TempDir.make("prefs-link") orelse return error.SkipZigTest;
+    defer td.remove();
+    var z: [2][128:0]u8 = undefined;
+    const real = try std.fmt.bufPrintSentinel(&z[0], "{s}/dotfiles.conf", .{td.path()}, 0);
+    const link = try std.fmt.bufPrintSentinel(&z[1], "{s}/config.conf", .{td.path()}, 0);
+    try atomicwrite.writeFile(real, "font_size = 12\n", 0o600);
+    try t.expect(c.symlink("dotfiles.conf", link.ptr) == 0);
+    var cfg = try Config.loadFromPath(t.allocator, link);
+    defer cfg.deinit();
+    cfg.settings.font_size = 21;
+    try cfg.save(t.allocator, link);
+    var st: c.struct_stat = undefined;
+    try t.expect(c.lstat(link.ptr, &st) == 0);
+    try t.expect((st.st_mode & c.S_IFMT) == c.S_IFLNK);
+    var saved = try Config.loadFromPath(t.allocator, real);
+    defer saved.deinit();
+    try t.expectEqual(@as(u16, 21), saved.settings.font_size);
+}
+
 test "config: fallback preferences cannot replace a file that failed to load" {
     const t = std.testing;
     const c = @import("c.zig").c;
@@ -5884,8 +5908,7 @@ test "config: filter subscriptions round-trip, repeat and clone" {
     try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "filter_update_hours") == null);
     try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "filter_list") == null);
 
-    var bad = try Config.loadFromBytes(std.testing.allocator,
-        "filter_list = file:///tmp/local.txt\nfilter_list = https:///missing-host.txt\n");
+    var bad = try Config.loadFromBytes(std.testing.allocator, "filter_list = file:///tmp/local.txt\nfilter_list = https:///missing-host.txt\n");
     defer bad.deinit();
     try std.testing.expectEqual(@as(usize, 0), bad.filter_lists.items.len);
 }

@@ -288,7 +288,10 @@ pub fn cli(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     report(&out.writer, path, edit, o) catch return 1;
     if (edit.changes.len > 0 and !o.dry_run) {
         pathz.makeParentDirs(path) catch return fail(arena, "cannot create the directory of {s}", .{path});
-        atomicwrite.writeFile(path, edit.text, 0o600) catch |e| return fail(arena, "cannot write {s}: {s}", .{ path, @errorName(e) });
+        // As `Config.save`: a config.conf linked from a dotfiles checkout stays a link.
+        var real_buf: [4096:0]u8 = undefined;
+        const real = pathz.resolveLinks(&real_buf, path) catch |e| return fail(arena, "cannot write {s}: {s}", .{ path, @errorName(e) });
+        atomicwrite.writeFile(real, edit.text, 0o600) catch |e| return fail(arena, "cannot write {s}: {s}", .{ path, @errorName(e) });
         out.writer.writeAll(RESTART) catch return 1;
     }
     if (o.verb == .join) {

@@ -221,6 +221,32 @@ pub fn isDir(path: []const u8) bool {
     return c.stat(z.ptr, &st) == 0 and (st.st_mode & c.S_IFMT) == c.S_IFDIR;
 }
 
+/// Links followed before a chain is called a loop; Linux's own limit.
+pub const MAX_LINK_HOPS = 40;
+
+/// The path a symlink at `link` holding `target` names, unresolved; null when it does not fit `buf`.
+pub fn linkTarget(buf: []u8, link: []const u8, target: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, target, "/")) return std.fmt.bufPrint(buf, "{s}", .{target}) catch null;
+    const dir = std.fs.path.dirname(link) orelse return std.fmt.bufPrint(buf, "{s}", .{target}) catch null;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ std.mem.trimEnd(u8, dir, "/"), target }) catch null;
+}
+
+/// The path to stage beside and rename over when replacing the file `path` names, so that a symlink stays one.
+/// A dangling link gives the target it names, a path with nothing at it gives itself.
+pub fn resolveLinks(buf: *[4096:0]u8, path: []const u8) error{ PathTooLong, LinkLoop }![:0]const u8 {
+    var cur = std.fmt.bufPrintSentinel(buf, "{s}", .{path}, 0) catch return error.PathTooLong;
+    for (0..MAX_LINK_HOPS + 1) |_| {
+        var held: [4096]u8 = undefined;
+        const n = c.readlink(cur.ptr, &held, held.len);
+        // Not a link, or nothing there: any other problem is the write's to report.
+        if (n < 0) return cur;
+        var next_buf: [4096]u8 = undefined;
+        const next = linkTarget(&next_buf, cur, held[0..@intCast(n)]) orelse return error.PathTooLong;
+        cur = std.fmt.bufPrintSentinel(buf, "{s}", .{next}, 0) catch return error.PathTooLong;
+    }
+    return error.LinkLoop;
+}
+
 /// The executable `name` resolves to, NUL-terminated in `buf`: `name` itself when it contains a '/', otherwise
 /// the first `$PATH` entry holding it. Only a regular file passing X_OK counts; a searchable directory never does.
 ///
@@ -452,6 +478,30 @@ test "fsyncParent syncs a real parent and reports an unopenable one" {
     // No directory component: the current directory is the parent.
     try std.testing.expect(fsyncParent("f"));
     try std.testing.expect(!fsyncParent("/definitely/not/a/directory/f"));
+}
+
+test "resolveLinks follows chains and dangling links and refuses a loop" {
+    const t = std.testing;
+    var td = TempDir.make("links") orelse return error.SkipZigTest;
+    defer td.remove();
+    var z: [6][128:0]u8 = undefined;
+    const real = try std.fmt.bufPrintSentinel(&z[0], "{s}/sub/real", .{td.path()}, 0);
+    const rel = try std.fmt.bufPrintSentinel(&z[1], "{s}/rel", .{td.path()}, 0);
+    const chain = try std.fmt.bufPrintSentinel(&z[2], "{s}/chain", .{td.path()}, 0);
+    const loop = try std.fmt.bufPrintSentinel(&z[3], "{s}/loop", .{td.path()}, 0);
+    const plain = try std.fmt.bufPrintSentinel(&z[4], "{s}/plain", .{td.path()}, 0);
+    try t.expect(c.symlink("sub/real", rel.ptr) == 0);
+    try t.expect(c.symlink(rel.ptr, chain.ptr) == 0);
+    try t.expect(c.symlink("loop", loop.ptr) == 0);
+    var buf: [4096:0]u8 = undefined;
+    // `sub` does not exist: a dangling link still names where the bytes belong.
+    try t.expectEqualStrings(real, try resolveLinks(&buf, rel));
+    try t.expectEqualStrings(real, try resolveLinks(&buf, chain));
+    try t.expectEqualStrings(plain, try resolveLinks(&buf, plain));
+    try t.expectError(error.LinkLoop, resolveLinks(&buf, loop));
+    var small: [8]u8 = undefined;
+    try t.expectEqualStrings("/x", linkTarget(&small, "/link", "x").?);
+    try t.expect(linkTarget(&small, "/link", "far too long") == null);
 }
 
 test "isDir tells a directory from a file and a missing path" {

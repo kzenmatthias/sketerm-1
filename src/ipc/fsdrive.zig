@@ -23,6 +23,7 @@ pub const fsserve = @import("../mux/fsserve.zig");
 pub const gitdiff = @import("../editor/gitdiff.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
+const pathz = @import("../util/pathz.zig");
 
 pub const Entry = fsserve.Entry;
 
@@ -978,41 +979,41 @@ pub const Fs = struct {
         return rep.entry orelse Error.BadReply;
     }
 
+    /// Where a path leads once its symlinks are followed, and what is there (null: nothing that can be stat'ed).
+    const Followed = struct { path: []const u8, entry: ?Entry };
+
+    /// Follow the links in `path`'s last component, one lstat per hop, so it works against any daemon.
+    /// The result borrows `buf` and `arena`.
+    fn followLinks(self: *Fs, arena: std.mem.Allocator, buf: *[4096]u8, path: []const u8) Error!Followed {
+        if (path.len == 0) return Error.BadRequest;
+        var cur = std.fmt.bufPrint(buf, "{s}", .{path}) catch return Error.BadRequest;
+        for (0..pathz.MAX_LINK_HOPS + 1) |_| {
+            const e = self.statPath(arena, cur) catch |err| {
+                if (err == Error.FsOpFailed) return .{ .path = cur, .entry = null };
+                return err;
+            };
+            if (!std.mem.eql(u8, e.kind, "link")) return .{ .path = cur, .entry = e };
+            const target = e.target orelse "";
+            if (target.len == 0) {
+                self.setErr("unreadable symbolic link");
+                return Error.FsOpFailed;
+            }
+            var next_buf: [4096]u8 = undefined;
+            const next = pathz.linkTarget(&next_buf, cur, target) orelse return Error.BadRequest;
+            cur = std.fmt.bufPrint(buf, "{s}", .{next}) catch return Error.BadRequest;
+        }
+        self.setErr("LOOP");
+        return Error.FsOpFailed;
+    }
+
     /// statPath, following symlinks to the file a read/write would
     /// actually land on. The daemon's `stat` is an LSTAT, so a
     /// symlinked document otherwise reports the LINK's identity —
     /// which never moves when the target is rewritten, and is exactly
     /// what an external-modification check must not compare against.
-    /// Bounded hop count: symlink loops exist.
     pub fn statFollow(self: *Fs, arena: std.mem.Allocator, path: []const u8) Error!Entry {
-        var cur_buf: [4096]u8 = undefined;
-        if (path.len == 0 or path.len >= cur_buf.len) return Error.BadRequest;
-        @memcpy(cur_buf[0..path.len], path);
-        var cur_len = path.len;
-
-        var hops: usize = 0;
-        while (hops < 8) : (hops += 1) {
-            const e = try self.statPath(arena, cur_buf[0..cur_len]);
-            if (!std.mem.eql(u8, e.kind, "link")) return e;
-            const target = e.target orelse return Error.FsOpFailed;
-            if (target.len == 0) return Error.FsOpFailed;
-            var next_buf: [4096]u8 = undefined;
-            const next: []const u8 = if (target[0] == '/')
-                target
-            else blk: {
-                const dir = std.fs.path.dirname(cur_buf[0..cur_len]) orelse "/";
-                break :blk std.fmt.bufPrint(&next_buf, "{s}/{s}", .{ dir, target }) catch
-                    return Error.BadRequest;
-            };
-            if (next.len >= cur_buf.len) return Error.BadRequest;
-            // `next` may alias arena memory or next_buf: copy through a
-            // scratch buffer before overwriting cur_buf.
-            var tmp: [4096]u8 = undefined;
-            @memcpy(tmp[0..next.len], next);
-            @memcpy(cur_buf[0..next.len], tmp[0..next.len]);
-            cur_len = next.len;
-        }
-        return Error.FsOpFailed;
+        var buf: [4096]u8 = undefined;
+        return (try self.followLinks(arena, &buf, path)).entry orelse Error.FsOpFailed;
     }
 
     pub fn mkdir(self: *Fs, path: []const u8) Error!void {
@@ -1401,15 +1402,24 @@ pub const Fs = struct {
         return InstallResult.of(e);
     }
 
-    /// Write `bytes` to `dest` atomically: stage into a hidden
-    /// sibling temp, chunk it up, then install. `dest` is never
+    /// Write `bytes` to `path` atomically: stage into a hidden
+    /// sibling temp, chunk it up, then install. The file is never
     /// observed half-written, and a failed save never truncates it.
     ///
     /// The temp is a SIBLING so the install is a same-filesystem
     /// rename; it is removed on every failure path, including a
     /// refused (conflicting) install.
-    pub fn writeFileAtomic(self: *Fs, dest: []const u8, bytes: []const u8, expected_mtime_ns: ?i64) Error!InstallResult {
-        if (dest.len == 0 or dest[0] != '/') return Error.BadRequest;
+    ///
+    /// A symlink is followed first: renaming over `path` itself would
+    /// swap the link for a regular file and leave the file it names
+    /// unsaved. Done here rather than by the daemon so the temp lands on
+    /// the target's filesystem, and so an older daemon saves right too.
+    pub fn writeFileAtomic(self: *Fs, path: []const u8, bytes: []const u8, expected_mtime_ns: ?i64) Error!InstallResult {
+        if (path.len == 0 or path[0] != '/') return Error.BadRequest;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        var dest_buf: [4096]u8 = undefined;
+        const dest = (try self.followLinks(scratch.allocator(), &dest_buf, path)).path;
         const base = std.fs.path.basename(dest);
         if (base.len == 0) return Error.BadRequest;
         const dir = std.fs.path.dirname(dest) orelse "/";

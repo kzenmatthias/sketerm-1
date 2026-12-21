@@ -16,8 +16,11 @@ const dmod = @import("daemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const FsView = dmod.FsView;
+const fsdrive = @import("../ipc/fsdrive.zig");
+const atomicwrite = @import("../util/atomicwrite.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
-const pathZ = @import("../util/pathz.zig").pathZ;
+const pathz = @import("../util/pathz.zig");
+const pathZ = pathz.pathZ;
 
 const OpenKind = enum {
     file,
@@ -80,7 +83,6 @@ pub fn openChecked(path: [*:0]const u8, oflags: c_int, mode: c.mode_t, kind: Ope
     }
     return .{ .fd = fd };
 }
-
 
 // === File service (fs_op / fs_write / fs_delta) ================
 // The file-browser surface (src/ui/browser/CLAUDE.md):
@@ -1330,12 +1332,19 @@ fn entryAt(arena: std.mem.Allocator, path: []const u8) ?fsserve.Entry {
 /// entry so the caller can show the external change. Every failure
 /// after the staged-file check leaves the temp in place — the caller
 /// owns it and cleans up.
+///
+/// A `to` that is a symlink is followed: the client normally did that
+/// already and staged beside the target, but an older one did not, and
+/// the rename would replace the link itself.
 pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
     if (r.to.len == 0 or r.to[0] != '/') return fsReplyErr(cl, r.req, "to must be absolute");
     var z1: [4096]u8 = undefined;
-    var z2: [4096]u8 = undefined;
+    var z2: [4096:0]u8 = undefined;
     const tmp = pathZ(&z1, r.path) catch return fsReplyErr(cl, r.req, "staged path too long");
-    const dest = pathZ(&z2, r.to) catch return fsReplyErr(cl, r.req, "destination path too long");
+    const dest = pathz.resolveLinks(&z2, r.to) catch |err| return fsReplyErr(cl, r.req, switch (err) {
+        error.PathTooLong => "destination path too long",
+        error.LinkLoop => "LOOP",
+    });
 
     var tst: c.struct_stat = undefined;
     if (c.lstat(tmp, &tst) != 0) return fsReplyErr(cl, r.req, "staged file missing");
@@ -1353,7 +1362,7 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
                     .req = r.req,
                     .ok = false,
                     .@"error" = "conflict",
-                    .entry = entryAt(arena_state.allocator(), r.to),
+                    .entry = entryAt(arena_state.allocator(), dest),
                 });
                 return;
             }
@@ -1383,7 +1392,7 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
         return fsReplyErr(cl, r.req, text);
     }
 
-    const parent = std.fs.path.dirname(r.to) orelse return fsReplyErr(cl, r.req, "destination has no parent");
+    const parent = std.fs.path.dirname(dest) orelse return fsReplyErr(cl, r.req, "destination has no parent");
     var dz: [4096]u8 = undefined;
     const dfd = c.open(
         pathZ(&dz, parent) catch return fsReplyErr(cl, r.req, "destination parent path too long"),
@@ -1395,9 +1404,128 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
 
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
-    const e = entryAt(arena_state.allocator(), r.to) orelse
+    const e = entryAt(arena_state.allocator(), dest) orelse
         return fsReplyErr(cl, r.req, "installed but stat failed");
     cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = e });
+}
+
+/// The file service and its client over a socketpair, for tests that need the two together.
+pub const TestService = struct {
+    d: Daemon,
+    cl: Client,
+    fs: fsdrive.Fs,
+    server: std.Thread,
+
+    pub fn start(self: *TestService, a: std.mem.Allocator) !void {
+        platform.ignoreSigpipe();
+        var fds: [2]c_int = undefined;
+        if (platform.socketpairCloexec(&fds) != 0) return error.SkipZigTest;
+        self.fs = fsdrive.Fs.initConn(a, .{ .allocator = a, .fd = fds[1] });
+        self.d = .{ .allocator = a, .listen_fd = -1, .sock_path = &.{} };
+        self.cl = .{ .allocator = a, .fd = fds[0], .id = 1, .proto = @import("wire.zig").PROTO_VERSION };
+        errdefer {
+            self.fs.deinit();
+            _ = c.close(fds[0]);
+        }
+        try self.d.clients.append(a, &self.cl);
+        self.server = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn serve(self: *TestService) void {
+        while (!self.cl.dead) {
+            @import("daemon_serve.zig").clientReadable(&self.d, &self.cl);
+            self.cl.writePending();
+        }
+    }
+
+    pub fn stop(self: *TestService) void {
+        const a = self.d.allocator;
+        self.fs.deinit();
+        self.server.join();
+        _ = c.close(self.cl.fd);
+        self.cl.rbuf.deinit(a);
+        self.cl.wbuf.deinit(a);
+        self.cl.audio_wbuf.deinit(a);
+        self.d.clients.deinit(a);
+    }
+};
+
+const TestFile = struct {
+    buf: [160:0]u8 = undefined,
+
+    fn at(self: *TestFile, dir: []const u8, leaf: []const u8) ![:0]const u8 {
+        return std.fmt.bufPrintSentinel(&self.buf, "{s}/{s}", .{ dir, leaf }, 0);
+    }
+};
+
+fn testExpectFile(path: []const u8, want: []const u8) !void {
+    const t = std.testing;
+    const got = try @import("../util/readfile.zig").cappedAlloc(t.allocator, path, 4096);
+    defer t.allocator.free(got);
+    try t.expectEqualStrings(want, got);
+}
+
+fn testIsLink(path: [:0]const u8) bool {
+    var st: c.struct_stat = undefined;
+    return c.lstat(path.ptr, &st) == 0 and (st.st_mode & c.S_IFMT) == c.S_IFLNK;
+}
+
+test "an atomic save through a symlink writes its target and keeps the link" {
+    const t = std.testing;
+    var td = pathz.TempDir.make("savelink") orelse return error.SkipZigTest;
+    defer td.remove();
+    var f: [6]TestFile = @splat(.{});
+    const sub = try f[0].at(td.path(), "sub");
+    try t.expect(c.mkdir(sub.ptr, 0o700) == 0);
+    const real = try f[1].at(td.path(), "sub/real");
+    const link = try f[2].at(td.path(), "link");
+    try atomicwrite.writeFile(real, "old", 0o640);
+    try t.expect(c.symlink("sub/real", link.ptr) == 0);
+
+    var svc: TestService = undefined;
+    try svc.start(t.allocator);
+    defer svc.stop();
+    const saved = try svc.fs.writeFileAtomic(link, "new", null);
+    try t.expect(testIsLink(link));
+    try testExpectFile(real, "new");
+    try t.expectEqual(@as(u32, 0o640), saved.mode);
+
+    // The conflict guard compares the file, not the link.
+    try t.expectError(error.Conflict, svc.fs.writeFileAtomic(link, "stale", saved.mtime_ns - 1));
+    try t.expectEqual(saved.ino, svc.fs.lastConflict().?.ino);
+
+    // A dangling link creates the file it names.
+    const fresh = try f[3].at(td.path(), "sub/fresh");
+    const dangling = try f[4].at(td.path(), "dangling");
+    try t.expect(c.symlink(fresh.ptr, dangling.ptr) == 0);
+    _ = try svc.fs.writeFileAtomic(dangling, "made", null);
+    try t.expect(testIsLink(dangling));
+    try testExpectFile(fresh, "made");
+
+    const loop = try f[5].at(td.path(), "loop");
+    try t.expect(c.symlink("loop", loop.ptr) == 0);
+    try t.expectError(error.FsOpFailed, svc.fs.writeFileAtomic(loop, "never", null));
+    try t.expectEqualStrings("LOOP", svc.fs.lastErr());
+    try t.expect(testIsLink(loop));
+}
+
+test "install follows a link an older client staged beside" {
+    const t = std.testing;
+    var td = pathz.TempDir.make("instlink") orelse return error.SkipZigTest;
+    defer td.remove();
+    var f: [3]TestFile = @splat(.{});
+    const real = try f[0].at(td.path(), "real");
+    const link = try f[1].at(td.path(), "link");
+    const staged = try f[2].at(td.path(), ".link.stage");
+    try atomicwrite.writeFile(real, "old", 0o600);
+    try atomicwrite.writeFile(staged, "new", 0o600);
+    try t.expect(c.symlink("real", link.ptr) == 0);
+    var svc: TestService = undefined;
+    try svc.start(t.allocator);
+    defer svc.stop();
+    _ = try svc.fs.install(staged, link, null);
+    try t.expect(testIsLink(link));
+    try testExpectFile(real, "new");
 }
 
 pub const AppEntry = struct {
