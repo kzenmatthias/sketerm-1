@@ -26,6 +26,14 @@ pub fn appendQuoted(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: [
     try appendAlwaysQuoted(list, allocator, s);
 }
 
+/// `s` as one shell word (`appendQuoted`), allocated.
+pub fn quoted(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    try appendQuoted(&list, allocator, s);
+    return list.toOwnedSlice(allocator);
+}
+
 /// Single-quote `s` as one shell word even when every byte is safe bare.
 pub fn appendAlwaysQuoted(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try list.append(allocator, '\'');

@@ -521,12 +521,6 @@ pub fn controlFile(arena: Allocator, plan: Plan) ![]const u8 {
 
 // ── scripts (POSIX sh; the remote ones travel base64 -> sh) ───────
 
-pub fn quoted(arena: Allocator, s: []const u8) ![]const u8 {
-    var list: std.ArrayList(u8) = .empty;
-    try shellquote.appendQuoted(&list, arena, s);
-    return list.items;
-}
-
 /// `sk_h` (sha256 of stdin, hex only) from whichever tool the host has.
 const HASH_FN =
     \\if command -v sha256sum >/dev/null 2>&1; then sk_h() { sha256sum | cut -c1-64; }
@@ -559,7 +553,7 @@ pub fn parseProbe(out: []const u8) Probe {
 /// print the manifest of what is there.
 pub fn inspectScript(arena: Allocator, path: []const u8, manifest: bool, create: bool) ![]const u8 {
     var s: std.ArrayList(u8) = .empty;
-    try s.print(arena, "P={s}\n", .{try quoted(arena, path)});
+    try s.print(arena, "P={s}\n", .{try shellquote.quoted(arena, path)});
     try s.appendSlice(arena,
         \\H=$(cd ~ 2>/dev/null && pwd -P)
         \\if [ -e "$P" ] && [ ! -d "$P" ]; then echo SKI_NOTDIR; exit 0; fi
@@ -605,7 +599,7 @@ pub fn inspectScript(arena: Allocator, path: []const u8, manifest: bool, create:
 pub fn applyScript(arena: Allocator, path: []const u8, nonce: []const u8, keep_newer: bool, self_name: ?[]const u8) ![]const u8 {
     var s: std.ArrayList(u8) = .empty;
     if (self_name) |n| try s.print(arena, "rm -f ~/{s}\n", .{n});
-    try s.print(arena, "P={s}\nS=\"$P/" ++ STAGE_PREFIX ++ "{s}\"\nK={d}\n", .{ try quoted(arena, path), nonce, @intFromBool(keep_newer) });
+    try s.print(arena, "P={s}\nS=\"$P/" ++ STAGE_PREFIX ++ "{s}\"\nK={d}\n", .{ try shellquote.quoted(arena, path), nonce, @intFromBool(keep_newer) });
     try s.appendSlice(arena, HASH_FN);
     try s.appendSlice(arena,
         \\[ -n "${SK_NOSHA:-}" ] && { echo SKA_ERR:nosha; exit 3; }

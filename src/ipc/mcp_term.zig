@@ -1327,14 +1327,6 @@ test "a command that ended before its attach reports its exit, not a spawn failu
     try t.expect(unattachedOutcome(.{ .reason = .closed }) == .err);
 }
 
-/// Shell-quote into an arena string.
-pub fn quoted(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(arena);
-    try shellquote.appendQuoted(&list, arena, s);
-    return arena.dupe(u8, list.items);
-}
-
 /// Staged-transfer temp name that PRESERVES the file extension, so
 /// suffix-sensitive validators (systemd-analyze verify needs .service)
 /// accept the staged file: "a/b.service" → "a/b.sketerm-part.service";
@@ -1526,7 +1518,7 @@ pub fn scpTool(arena: std.mem.Allocator, upload: bool, args: std.json.Value) ![]
         return mcp.errRes(arena, .io_failed, try std.fmt.allocPrint(arena, "the download could not be hashed in time, so it is unverified (kept at {s}); retry with a larger timeout_ms", .{part}));
     const part_sha = part_hash.hex;
     const bytes = fileSize(part);
-    const script = try std.fmt.allocPrint(arena, "sha256sum {s} 2>/dev/null | cut -c1-64\n", .{try quoted(arena, remote)});
+    const script = try std.fmt.allocPrint(arena, "sha256sum {s} 2>/dev/null | cut -c1-64\n", .{try shellquote.quoted(arena, remote)});
     const verify_argv = remoteShArgv(arena, h, script) catch
         return mcp.errRes(arena, .refused, "cannot build the forced route for this host");
     switch (try runArgvTerm(arena, verify_argv, legBudget(xfer_deadline, 30_000))) {
@@ -1653,7 +1645,7 @@ fn moveScript(arena: std.mem.Allocator, tmp: []const u8, remote: []const u8, loc
     return std.fmt.allocPrint(
         arena,
         "SK_TMP={s}\nSK_DST={s}\nsha=$(sha256sum \"$SK_TMP\" 2>/dev/null | cut -c1-64) || sha=fail\nif [ \"$sha\" = \"{s}\" ]; then {s}; else echo \"SK_SHA:$sha\"; rm -f \"$SK_TMP\"; fi\n",
-        .{ try quoted(arena, tmp), try quoted(arena, remote), local_sha, verify_layer },
+        .{ try shellquote.quoted(arena, tmp), try shellquote.quoted(arena, remote), local_sha, verify_layer },
     );
 }
 
