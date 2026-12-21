@@ -124,6 +124,10 @@ pub const Spec = struct {
     /// recurses and keeps destination-only entries (Finder merge),
     /// "replace" removes the destination tree first.
     dir_mode: []const u8 = "",
+    /// copy: a failed attempt keeps its stage for a later job to continue.
+    keep_partial: bool = false,
+    /// copy: the failed job whose stages this one takes over (0 = none).
+    inherit_job: u64 = 0,
     job_id: u64 = 0,
     journal_dir: []const u8 = "",
     /// find: only entries modified within this window (0 = all).

@@ -110,6 +110,8 @@ pub const FsOpReq = struct {
     /// copy onto an existing directory: "" / "merge" keeps
     /// destination-only entries, "replace" removes the tree first.
     dir_mode: []const u8 = "",
+    /// copy: a failed attempt keeps its partial for a later `resume`.
+    keep_partial: bool = false,
     /// job_cancel/job_pause/job_resume target.
     job: u64 = 0,
     /// find/grep search pattern.

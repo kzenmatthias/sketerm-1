@@ -26,11 +26,12 @@ const fsyncParent = pathz.fsyncParent;
 
 pub fn runCopy(job: *const Job) u8 {
     const spec = job.spec;
-    const journal = Journal{ .dir = spec.journal_dir, .id = spec.job_id };
+    const journal = Journal{ .dir = spec.journal_dir, .id = spec.job_id, .keep = spec.keep_partial };
     const lock = journal.lock() catch return job.emitError("cannot claim copy journal");
     defer if (lock) |guard| guard.release();
+    if (spec.inherit_job != 0) journal.inherit(spec.inherit_job);
     const result = runLocked(job, journal);
-    if (result == 0) journal.cleanup() catch return job.emitError("cannot retire copy stage");
+    if (result == 0) journal.cleanup() catch return job.emitError("cannot retire copy stage") else journal.dropEmpty();
     return result;
 }
 
@@ -93,7 +94,7 @@ const CopyOpts = struct {
 
     fn fromSpec(spec: Spec) CopyOpts {
         return .{
-            .journal = .{ .dir = spec.journal_dir, .id = spec.job_id },
+            .journal = .{ .dir = spec.journal_dir, .id = spec.job_id, .keep = spec.keep_partial },
             .allow_resume = spec.@"resume",
             .verify = spec.verify,
             .conflict = if (std.mem.eql(u8, spec.conflict, "skip"))
@@ -256,7 +257,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     if (prior == null) journal.record(false, dst, part, &pst, mark) catch return .{ .err = "cannot journal copy stage" };
     // Retryable I/O failures preserve an owned partial. A failed verification,
     // size check or destination conflict must never publish or keep bad data.
-    retain = journal.enabled() and allow_resume;
+    retain = journal.enabled() and (allow_resume or journal.keep);
     var buf: [CHUNK]u8 = undefined;
     var start: u64 = 0;
     if (prior != null) {
@@ -914,6 +915,63 @@ test "copyOneFile resumes interrupted and write-failed regular files only after 
         try t.expectEqual(data.len, progress.done);
         try t.expectEqual(hashPrefix(src, data.len, null).?, hashPrefix(dst, data.len, null).?);
         try t.expectEqual(0, try countStages(td.path()));
+    }
+}
+
+test "another job continues a failed copy's stage under its own policy, and only on the same source" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-inherit") orelse return error.SkipZigTest;
+    defer td.remove();
+    var paths: [3][256]u8 = undefined;
+    const src = try std.fmt.bufPrintSentinel(&paths[0], "{s}/src", .{td.path()}, 0);
+    const dst = try std.fmt.bufPrintSentinel(&paths[1], "{s}/dst", .{td.path()}, 0);
+    const dir = try std.fmt.bufPrintSentinel(&paths[2], "{s}/jobs", .{td.path()}, 0);
+    try t.expect(c.mkdir(dir, 0o700) == 0);
+    const data = try t.allocator.alloc(u8, 512 * 1024);
+    defer t.allocator.free(data);
+    const Limit = struct {
+        const Pair = extern struct { cur: u64, max: u64 };
+        extern "c" fn setrlimit(resource: c_int, limit: *const Pair) c_int;
+    };
+    const prefix = 96 * 1024;
+    const Case = struct { keep: bool = true, changed: bool = false, busy: bool = false };
+    for ([_]Case{ .{}, .{ .changed = true }, .{ .busy = true }, .{ .keep = false } }, 0..) |case, i| {
+        const first: u64 = 50 + 2 * @as(u64, i);
+        for (data, 0..) |*b, k| b.* = @truncate(k *% 37);
+        try seedCopyFile(src, data);
+        _ = c.unlink(dst);
+        const pid = c.fork();
+        if (pid == 0) {
+            _ = c.signal(c.SIGXFSZ, c.SIG_IGN);
+            if (Limit.setrlimit(1, &.{ .cur = prefix, .max = prefix }) != 0) c._exit(2);
+            c._exit(runCopy(&.{ .allocator = t.allocator, .spec = .{ .src = src, .dst = dst, .journal_dir = dir, .job_id = first, .no_replace = true, .keep_partial = case.keep } }));
+        }
+        var status: c_int = 0;
+        try t.expectEqual(pid, c.waitpid(pid, &status, 0));
+        try t.expectEqual(@as(c_int, 1), c.WEXITSTATUS(status));
+        const old = Journal{ .dir = dir, .id = first };
+        try t.expectEqual(case.keep, old.staged());
+        try t.expectEqual(@as(usize, @intFromBool(case.keep)), try countStages(td.path()));
+        var buf: [4096]u8 = undefined;
+        const stage_ino = if (try old.recover(false, dst, true, &buf)) |stage| stage.st.st_ino else 0;
+
+        if (case.changed) {
+            data[7] ^= 0xff;
+            try seedCopyFile(src, data);
+        }
+        const held = if (case.busy) try old.lock() else null;
+        defer if (held) |guard| guard.release();
+        const job = Job{ .allocator = t.allocator, .spec = .{ .src = src, .dst = dst, .journal_dir = dir, .job_id = first + 1, .@"resume" = true, .verify = true, .inherit_job = first } };
+        try t.expectEqual(@as(u8, 0), runCopy(&job));
+        var installed: c.struct_stat = undefined;
+        try t.expect(statOf(dst, &installed, false));
+        // The same inode means the old stage became the destination.
+        try t.expectEqual(case.keep and !case.busy, installed.st_ino == stage_ino);
+        try t.expectEqual(hashPrefix(src, data.len, null).?, hashPrefix(dst, data.len, null).?);
+        // A stage its own job still holds is left to that job.
+        try t.expectEqual(case.busy, old.staged());
+        try t.expectEqual(@as(usize, @intFromBool(case.busy)), try countStages(td.path()));
+        if (case.busy) try old.cleanup();
     }
 }
 

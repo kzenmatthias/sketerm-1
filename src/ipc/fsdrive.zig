@@ -808,6 +808,7 @@ pub const Fs = struct {
             no_replace: bool = false,
             conflict: []const u8 = "",
             dir_mode: []const u8 = "",
+            keep_partial: bool = false,
             job: u64 = 0,
             pattern: []const u8 = "",
             /// find/live_find: only entries modified inside this
@@ -1466,6 +1467,8 @@ pub const Fs = struct {
         conflict: []const u8 = "",
         dir_mode: []const u8 = "",
         no_replace: bool = false,
+        /// Leave a failed attempt's partial for a later `resumable` copy.
+        keep_partial: bool = false,
     };
 
     /// Start a copy job (file or tree). `no_replace` is refused
@@ -1481,6 +1484,7 @@ pub const Fs = struct {
             .conflict = opts.conflict,
             .dir_mode = opts.dir_mode,
             .no_replace = opts.no_replace,
+            .keep_partial = opts.keep_partial,
         });
     }
 

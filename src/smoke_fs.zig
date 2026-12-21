@@ -1266,6 +1266,63 @@ fn collectJob(fs: *fsdrive.Fs, job: u64, timeout_ms: i64) JobOutcome {
     fail("job never reached a terminal event");
 }
 
+/// Whether `dir` holds a copy stage of exactly `len` bytes (any length when null).
+fn hasCopyStage(dir: []const u8, len: ?i64) bool {
+    var z: [4096]u8 = undefined;
+    const d = c.opendir(pathz.pathZ(&z, dir) catch fail("stage scan path")) orelse fail("stage scan opendir");
+    defer _ = c.closedir(d);
+    while (c.readdir(d)) |de| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
+        if (!std.mem.startsWith(u8, name, ".sketerm-copy-")) continue;
+        var st: c.struct_stat = undefined;
+        if (len == null or (c.fstatat(c.dirfd(d), name.ptr, &st, 0) == 0 and st.st_size == len.?)) return true;
+    }
+    return false;
+}
+
+/// The MCP `file_copy` sequence: a default attempt dies mid-way, its event
+/// is never read, and `resume` names only the paths.
+fn resumeByPathStage(allocator: std.mem.Allocator, fs: *fsdrive.Fs, sock_path: []const u8, dir: []const u8) void {
+    var pb: [3][4096]u8 = undefined;
+    const src = std.fmt.bufPrintSentinel(&pb[0], "{s}/killed.src", .{dir}, 0) catch unreachable;
+    const dst = std.fmt.bufPrint(&pb[1], "{s}/killed.copy", .{dir}) catch unreachable;
+    const text = "the head that was staged, and the rest of the file";
+    const head = 16;
+    // A pipe with a writer holds the helper mid-copy after `head` bytes.
+    if (c.mkfifo(src.ptr, 0o600) != 0) fail("killed copy mkfifo");
+    const hold = c.open(src.ptr, c.O_RDWR | c.O_NONBLOCK | c.O_CLOEXEC);
+    if (hold < 0 or c.write(hold, text, head) != head) fail("killed copy seed");
+    const first = fs.startCopy(src, dst, .{ .no_replace = true, .keep_partial = true }) catch failErr("killed copy start", fs.lastErr());
+    var tries: usize = 0;
+    while (!hasCopyStage(dir, head)) : (tries += 1) {
+        if (tries > 1000) fail("killed copy never staged its head");
+        _ = c.usleep(5_000);
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const record = @import("mux/fsjournal.zig").load(arena.allocator(), journalPathOf(allocator, &pb[2], sock_path, first)) catch fail("killed copy journal");
+    if (record.value.pid <= 1 or c.kill(@intCast(record.value.pid), c.SIGKILL) != 0) fail("killed copy helper");
+    tries = 0;
+    wait: while (true) : (tries += 1) {
+        if (tries > 1000) fail("killed copy never failed");
+        for (fs.jobList(arena.allocator()) catch failErr("killed copy list", fs.lastErr())) |row| {
+            if (row.job == first and std.mem.eql(u8, row.state, "failed")) break :wait;
+        }
+        _ = c.usleep(5_000);
+    }
+    _ = c.close(hold);
+    _ = c.unlink(src.ptr);
+    writeFile(src, text);
+
+    const second = fs.startCopy(src, dst, .{ .resumable = true }) catch failErr("resume by path", fs.lastErr());
+    if (second == first) fail("a resume by path reused the failed job's id");
+    const end = fs.waitJobEnd(second, 20_000) catch failErr("resume by path wait", fs.lastErr());
+    if (!end.ok) failErr("resume by path outcome", end.messageText());
+    if (end.resumed_from != head) fail("resume by path did not continue the killed copy's stage");
+    expectText(dst, text, "resumed by path content");
+    if (hasCopyStage(dir, null)) fail("a copy stage outlived its copy");
+}
+
 fn jobStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag: []const u8) void {
     var dbuf: [64]u8 = undefined;
     const dir = mkTmpDir(&dbuf, tag ++ "-job");
@@ -1375,6 +1432,7 @@ fn jobStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag: [
     fs.jobCancel(pjob) catch failErr("job_cancel", fs.lastErr());
     const pout = collectJob(&fs, pjob, 20_000);
     if (!pout.is("canceled")) fail("blocked job not canceled");
+    resumeByPathStage(allocator, &fs, sock_path, dir);
 
     // ── tree copy + delete_tree ────────────────────────────────
     const tsrc = (std.fmt.bufPrint(&pb[6], "{s}/tree", .{dir}) catch unreachable);

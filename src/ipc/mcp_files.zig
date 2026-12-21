@@ -658,8 +658,8 @@ fn startCopy(fs: *fsdrive.Fs, args: std.json.Value) JobStart {
         .exists => return .{ .exists = dst },
         .unknown => return .{ .failed = fsdrive.Error.FsOpFailed },
     };
-    if (guard == .atomic) return .of(fs.startCopy(src, dst, .{ .no_replace = true }));
-    return .of(fs.startCopy(src, dst, .{ .resumable = resumable }));
+    if (guard == .atomic) return .of(fs.startCopy(src, dst, .{ .no_replace = true, .keep_partial = true }));
+    return .of(fs.startCopy(src, dst, .{ .resumable = resumable, .keep_partial = true }));
 }
 
 fn startDeleteTree(fs: *fsdrive.Fs, args: std.json.Value) JobStart {

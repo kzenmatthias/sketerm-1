@@ -11,6 +11,8 @@ const max_record = 32 * 1024;
 pub const Journal = struct {
     dir: []const u8 = "",
     id: u64 = 0,
+    /// A failed attempt leaves its stage for a later job to `inherit`.
+    keep: bool = false,
 
     pub fn enabled(self: Journal) bool {
         return self.dir.len != 0 and self.id != 0;
@@ -29,6 +31,31 @@ pub const Journal = struct {
             if (st.st_mode & c.S_IFMT != c.S_IFDIR) return error.InvalidReceiptDirectory;
         } else if (std.posix.errno(rc) != .NOENT) return error.StatReceipts;
         return root;
+    }
+
+    /// Whether an attempt of this job left stages behind.
+    pub fn staged(self: Journal) bool {
+        var buf: [4096]u8 = undefined;
+        return self.enabled() and c.access(self.directory(&buf) catch return false, c.F_OK) == 0;
+    }
+
+    /// Take over the stages job `from` left. Receipts name no job, so moving
+    /// their directory is the whole transfer; what they stage is verified
+    /// against the source before use like this job's own. Best effort: a copy
+    /// that inherits nothing starts from zero.
+    pub fn inherit(self: Journal, from: u64) void {
+        const old = Journal{ .dir = self.dir, .id = from };
+        const guard = (old.lock() catch return) orelse return;
+        defer guard.release();
+        var from_buf: [4096]u8 = undefined;
+        var to_buf: [4096]u8 = undefined;
+        _ = c.rename(old.directory(&from_buf) catch return, self.directory(&to_buf) catch return);
+    }
+
+    /// Forget a receipt directory that holds nothing, so `staged` means a stage.
+    pub fn dropEmpty(self: Journal) void {
+        var buf: [4096]u8 = undefined;
+        if (self.enabled()) _ = c.rmdir(self.directory(&buf) catch return);
     }
 
     fn path(self: Journal, link: bool, dst: []const u8, buf: []u8) ![:0]u8 {

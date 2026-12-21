@@ -145,7 +145,7 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
                     };
                     _ = cancel_result;
                 }
-                if (restartFsJobFromJournal(self, cl, existing, r.client_token)) |replacement| {
+                if (restartFsJobFromJournal(self, cl, existing, r)) |replacement| {
                     existing = replacement;
                 } else {
                     existing.setMessage("could not restart transfer from its durable journal");
@@ -194,18 +194,6 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
             return;
         }
     }
-    // Stages are journaled per job id, so a resumable copy that names only
-    // its paths (MCP file_copy, fsdrive callers without a transfer_token)
-    // would otherwise mint a fresh job and restart from zero, leaving the
-    // failed attempt's hidden stage behind until that job is pruned.
-    if (op == .copy and r.@"resume" and !r.cancel_requested) {
-        if (failedCopyFor(self.fs_jobs.items, r.path, r.to, r.no_replace)) |failed| {
-            if (restartFsJobFromJournal(self, cl, failed, r.client_token)) |replacement| {
-                queueFsJobStartReply(self, cl, r.req, replacement);
-                return;
-            }
-        }
-    }
     if (r.cancel_requested)
         return fsReplyErr(cl, r.req, "canceled transfer has no durable coordinator job to recover");
     var source_owner: ?*FsJob = null;
@@ -237,6 +225,11 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
         .max_matches = r.max_matches,
         .perm = .{ .mode = r.mode, .uid = if (r.uid) |v| @as(i64, v) else -1, .gid = if (r.gid) |v| @as(i64, v) else -1 },
         .copy = .{ .conflict = r.conflict, .dir_mode = r.dir_mode, .no_replace = r.no_replace },
+        .keep_partial = r.keep_partial,
+        // A copy that names only its paths gets its own job and its own
+        // policy: reusing the failed job's id would hand the caller that
+        // job's old events, and its record's policy instead of this one.
+        .inherit_job = if (op == .copy and r.@"resume") stagedCopyFor(self, r.path, r.to) else 0,
         .image_codecs = r.image_codecs,
         .bound = r.bound,
         .wire_cache = r.wire_cache,
@@ -255,14 +248,14 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
     cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .job = job.id });
 }
 
-/// The newest failed resumable copy of exactly `src` to `dst`, whose journal owns the retained stage.
-fn failedCopyFor(jobs: []const *FsJob, src: []const u8, dst: []const u8, no_replace: bool) ?*FsJob {
-    var found: ?*FsJob = null;
-    for (jobs) |job| {
-        if (job.ephemeral or job.op != .copy or job.state != .failed or !job.resumable) continue;
-        if (job.no_replace != no_replace) continue;
+/// The newest failed copy of exactly `src` to `dst` that left a stage, or 0.
+/// Whatever its policy was: the stage is only bytes, verified before use.
+fn stagedCopyFor(self: *Daemon, src: []const u8, dst: []const u8) u64 {
+    var found: u64 = 0;
+    for (self.fs_jobs.items) |job| {
+        if (job.ephemeral or job.op != .copy or job.state != .failed or job.id < found) continue;
         if (!std.mem.eql(u8, job.src, src) or !std.mem.eql(u8, job.dst, dst)) continue;
-        if (found == null or job.id > found.?.id) found = job;
+        if ((CopyJournal{ .dir = self.fs_job_dir, .id = job.id }).staged()) found = job.id;
     }
     return found;
 }
@@ -270,9 +263,12 @@ fn failedCopyFor(jobs: []const *FsJob, src: []const u8, dst: []const u8, no_repl
 /// Respawn a terminally-failed transfer job from its journal, keeping
 /// its id — and therefore its staged partials, destination stage,
 /// quarantine and durable move phase. The new attempt's client_token
-/// replaces the spent one. Returns null when the journal is gone or
-/// the respawn fails; the caller then replays the terminal state.
-fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, client_token: []const u8) ?*FsJob {
+/// replaces the spent one, and so does a same-host copy's policy, except
+/// `dir_mode`: replacing again would delete the partial result. A
+/// cross-host transfer keeps the policy its phases were journaled under.
+/// Returns null when the journal is gone or the respawn fails; the caller
+/// then replays the terminal state.
+fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, r: FsOpReq) ?*FsJob {
     var path_buf: [4096]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{d}.json", .{ self.fs_job_dir, existing.id }) catch return null;
     var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -287,12 +283,12 @@ fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, client_
         .pattern = rec.pattern,
         .src_host = rec.src_host,
         .dst_host = rec.dst_host,
-        .client_token = client_token,
+        .client_token = r.client_token,
         .transfer_token = rec.transfer_token,
         .resumable = true,
-        .copy = .{ .conflict = rec.conflict, .no_replace = rec.no_replace },
+        .copy = if (op == .copy) .{ .conflict = r.conflict, .no_replace = r.no_replace } else .{ .conflict = rec.conflict, .no_replace = rec.no_replace },
         .delete_src = rec.delete_src,
-        .verify = rec.verify,
+        .verify = if (op == .copy) r.verify else rec.verify,
         .phase = rec.phase,
         .source_quarantine = rec.source_quarantine,
         .destination_stage = rec.destination_stage,
@@ -350,6 +346,9 @@ pub const FsJobArgs = struct {
     max_matches: u64 = 0,
     perm: PermArgs = .{},
     copy: CopyArgs = .{},
+    /// copy: not journaled, like `inherit_job`; see fsjob.Spec for both.
+    keep_partial: bool = false,
+    inherit_job: u64 = 0,
     image_codecs: []const u8 = "",
     bound: u32 = 0,
     wire_cache: bool = false,
@@ -420,6 +419,8 @@ pub fn spawnFsJob(self: *Daemon, owner: ?*Client, op: FsJob.Op, id: u64, args: F
         .conflict = copy.conflict,
         .dir_mode = copy.dir_mode,
         .no_replace = copy.no_replace,
+        .keep_partial = args.keep_partial,
+        .inherit_job = args.inherit_job,
         .image_codecs = image_codecs,
         .bound = args.bound,
         .wire_cache = args.wire_cache,
@@ -1973,27 +1974,31 @@ test "copy cancellation retries journal and cleanup failures before acknowledgin
     try t.expectEqualStrings("canceled", saved.value.state);
 }
 
-test "a path-only resumable copy finds the newest failed attempt that owns its stage" {
+test "a resumed copy continues the newest failed attempt that left a stage, whatever its policy" {
     const t = std.testing;
+    const td = @import("../util/pathz.zig").TempDir.make("copy-staged") orelse return error.SkipZigTest;
+    defer td.remove();
     var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = &empty };
+    var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
     defer {
         for (d.fs_jobs.items) |job| job.deinit(false);
         d.fs_jobs.deinit(t.allocator);
     }
-    const Case = struct { id: u64, dst: []const u8, state: FsJob.State, @"resume": bool = true, no_replace: bool = false };
+    const Case = struct { id: u64, dst: []const u8 = "/d/big", state: FsJob.State = .failed, no_replace: bool = false, staged: bool = true };
     for ([_]Case{
-        .{ .id = 3, .dst = "/d/big", .state = .failed },
-        .{ .id = 5, .dst = "/d/big", .state = .failed },
-        .{ .id = 6, .dst = "/d/big", .state = .failed, .@"resume" = false },
-        .{ .id = 7, .dst = "/d/big", .state = .failed, .no_replace = true },
-        .{ .id = 8, .dst = "/d/big", .state = .done },
-        .{ .id = 9, .dst = "/d/other", .state = .failed },
+        .{ .id = 3 },
+        // The default `file_copy`: not resumable, never over an existing file.
+        .{ .id = 5, .no_replace = true },
+        .{ .id = 6, .staged = false },
+        .{ .id = 8, .state = .done },
+        .{ .id = 9, .dst = "/d/other" },
     }) |case| {
-        _ = restoredFsJob(&d, .{ .op = "copy", .id = case.id, .src = "/s/big", .dst = case.dst, .@"resume" = case.@"resume", .no_replace = case.no_replace }, .copy, case.state) orelse return error.OutOfMemory;
+        _ = restoredFsJob(&d, .{ .op = "copy", .id = case.id, .src = "/s/big", .dst = case.dst, .no_replace = case.no_replace }, .copy, case.state) orelse return error.OutOfMemory;
+        if (!case.staged) continue;
+        var buf: [256]u8 = undefined;
+        try t.expect(c.mkdir(try std.fmt.bufPrintSentinel(&buf, "{s}/{d}.copy", .{ td.path(), case.id }, 0), 0o700) == 0);
     }
-    try t.expectEqual(@as(u64, 5), failedCopyFor(d.fs_jobs.items, "/s/big", "/d/big", false).?.id);
-    try t.expectEqual(@as(u64, 7), failedCopyFor(d.fs_jobs.items, "/s/big", "/d/big", true).?.id);
-    try t.expect(failedCopyFor(d.fs_jobs.items, "/s/big", "/d/none", false) == null);
-    try t.expect(failedCopyFor(d.fs_jobs.items, "/s/other", "/d/big", false) == null);
+    try t.expectEqual(@as(u64, 5), stagedCopyFor(&d, "/s/big", "/d/big"));
+    try t.expectEqual(@as(u64, 0), stagedCopyFor(&d, "/s/big", "/d/none"));
+    try t.expectEqual(@as(u64, 0), stagedCopyFor(&d, "/s/other", "/d/big"));
 }
