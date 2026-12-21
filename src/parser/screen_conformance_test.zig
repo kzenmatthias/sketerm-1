@@ -832,3 +832,18 @@ test "OSC 8: an oversized target links nothing" {
     try std.testing.expectEqual(@as(u8, 0), h.screen.cellAt(0, 1).reserved);
     try std.testing.expectEqual(@as(usize, 1), h.screen.links.count());
 }
+
+test "a reset ends a synchronized update, insert mode and newline mode" {
+    for ([_][]const u8{ "\x1bc", "\x1b[!p" }) |reset| {
+        var h = try Harness.init(std.testing.allocator, 8, 2);
+        defer h.deinit();
+        h.arm();
+        h.feed("\x1b[?2026h\x1b[4h\x1b[20h");
+        try std.testing.expect(h.screen.sync_output and h.screen.insert_mode and h.screen.line_feed_mode);
+        h.feed(reset);
+        try std.testing.expect(!h.screen.sync_output);
+        try std.testing.expect(!h.screen.insert_mode);
+        try std.testing.expect(!h.screen.line_feed_mode);
+        try std.testing.expect(h.screen.dirty);
+    }
+}

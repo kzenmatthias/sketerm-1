@@ -287,6 +287,9 @@ pub const Screen = struct {
     /// and have it appear atomically. Reset triggers an immediate
     /// redraw via the dirty flag.
     sync_output: bool = false,
+    /// Counts the synchronized updates begun, so a viewer that gives up
+    /// on one that never ends can tell it from the next.
+    sync_serial: u32 = 0,
 
     /// Pending wrap: cursor "logically" past col cols-1, awaiting
     /// next print to actually wrap. Matches xterm semantics.

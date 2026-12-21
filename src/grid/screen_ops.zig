@@ -613,6 +613,7 @@ pub fn decstr(self: *Screen) void {
     self.cursor_shape = .block_blink;
     self.bracketed_paste = false;
     self.focus_reports = false;
+    self.sync_output = false;
     self.app_cursor_keys = false;
     self.app_keypad = false;
     self.mouse_mode = 0;
@@ -648,6 +649,8 @@ pub fn fullReset(self: *Screen) void {
     self.scroll_bot = if (self.rows > 0) self.rows - 1 else 0;
     self.autowrap = true;
     self.origin_mode = false;
+    self.insert_mode = false;
+    self.line_feed_mode = false;
     self.pending_wrap = false;
     self.pending_single_shift = .none;
     self.charset_g0 = .ascii;
@@ -661,6 +664,7 @@ pub fn fullReset(self: *Screen) void {
     self.mouse_enc = .legacy;
     self.bracketed_paste = false;
     self.focus_reports = false;
+    self.sync_output = false;
     self.cursor_visible = true;
     self.cursor_shape = .block_blink;
     self.reverse_screen = false;
@@ -1156,6 +1160,7 @@ pub fn modeSet(self: *Screen, params: Event.Csi, set: bool) void {
                 // Synchronized output mode (kitty/wezterm/iTerm2).
                 // Setting on: app begins a multi-step update that
                 // shouldn't be displayed mid-state. Reset: flush.
+                if (set and !self.sync_output) self.sync_serial +%= 1;
                 self.sync_output = set;
                 if (!set) self.dirty = true;
             },

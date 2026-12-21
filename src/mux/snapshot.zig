@@ -154,6 +154,7 @@ const field_policy = [_]struct { name: []const u8, class: FieldClass }{
     .{ .name = "mouse_enc", .class = .carried },
     .{ .name = "pending_single_shift", .class = .carried },
     .{ .name = "sync_output", .class = .carried },
+    .{ .name = "sync_serial", .class = .transient },
     .{ .name = "pending_wrap", .class = .carried },
     .{ .name = "decoder", .class = .carried },
     .{ .name = "dirty", .class = .derived },

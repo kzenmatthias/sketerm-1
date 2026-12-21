@@ -426,6 +426,10 @@ pub const Terminal = struct {
         /// prediction stays off whatever the config or env say.
         local_echo: bool = false,
         expire_timer: c_uint = 0,
+        /// Ends a synchronized update nobody closes (`capSyncHold`);
+        /// armed only while one is open. The serial names which.
+        sync_timer: c_uint = 0,
+        sync_timer_serial: u32 = 0,
         /// Sketerm-native app channels: the wlhost compositor brain
         /// renders these as local windows.
         napps: std.ArrayList(*NApp) = .empty,
@@ -1518,6 +1522,7 @@ pub const Terminal = struct {
                     self.transportLost("malformed event stream");
                     return;
                 };
+                self.capSyncHold();
                 const any = event_remote.event_seq != old_seq;
                 if (any) self.activity_seq +%= 1;
                 // Tab-activity signal (drives the aurora glow + inactivity
@@ -1832,6 +1837,7 @@ pub const Terminal = struct {
         mux_snapshot.keepViewerColors(fresh, self.screen);
         restored.commitReplacing(&self.screen);
         self.wireScreenSink();
+        self.capSyncHold();
         if (self.debug_to_stderr) std.debug.print("sketerm: [{s}] snapshot {d}x{d} seq={d}\n", .{
             if (self.remote) |r| r.session else "",
             self.screen.cols,
@@ -1847,6 +1853,36 @@ pub const Terminal = struct {
         }
         self.replayRetainedImages();
         if (self.on_render_request) |f| f(self.user_ctx);
+    }
+
+    /// Longest a synchronized update (DECSET 2026) may hold painting
+    /// back: a program that dies or hangs inside one must not freeze its
+    /// pane. `mux attach` and alacritty wait as long.
+    const SYNC_HOLD_MS = 150;
+
+    /// Keep the timer above in step with the screen: one per update,
+    /// none while nothing is held.
+    fn capSyncHold(self: *Terminal) void {
+        const remote = self.remote orelse return;
+        const held = self.screen.sync_output;
+        if (remote.sync_timer != 0) {
+            if (held and remote.sync_timer_serial == self.screen.sync_serial) return;
+            _ = c.g_source_remove(remote.sync_timer);
+            remote.sync_timer = 0;
+        }
+        if (!held) return;
+        remote.sync_timer_serial = self.screen.sync_serial;
+        remote.sync_timer = c.g_timeout_add(SYNC_HOLD_MS, @ptrCast(&syncHoldExpired), self.drain.userData());
+    }
+
+    fn syncHoldExpired(user: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = DrainHandle.resolveUser(user) orelse return 0;
+        const remote = self.remote orelse return 0;
+        remote.sync_timer = 0;
+        self.screen.sync_output = false;
+        self.screen.dirty = true;
+        if (self.on_render_request) |f| f(self.user_ctx);
+        return 0;
     }
 
     fn applyRemoteEvent(self: *Terminal, ev: Event) void {
@@ -3491,6 +3527,7 @@ pub const Terminal = struct {
             remote.fs_reads.deinit(self.allocator);
             if (remote.reconnect_timer != 0) _ = c.g_source_remove(remote.reconnect_timer);
             if (remote.expire_timer != 0) _ = c.g_source_remove(remote.expire_timer);
+            if (remote.sync_timer != 0) _ = c.g_source_remove(remote.sync_timer);
             self.cancelUploads();
             self.cancelDownload();
             remote.upload_queue.deinit(self.allocator);
@@ -4578,4 +4615,46 @@ test "a snapshot swap keeps the viewer's own screen settings" {
     try std.testing.expectEqual(track, now.track_activity);
     try std.testing.expectEqual(@as(usize, 12345), now.kitty_images.budget_bytes);
     try std.testing.expect(now.kitty_images.debug);
+}
+
+test "an abandoned synchronized update is painted without further output" {
+    var rig: FrameRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.feed(&.{ FrameRig.sync(true), .{ .print = 'x' } });
+    rig.paints = 0;
+    try std.testing.expect(rig.term.screen.sync_output);
+    rig.pump(2_000);
+    try std.testing.expectEqual(@as(u32, 1), rig.paints);
+    try std.testing.expect(!rig.term.screen.sync_output);
+}
+
+test "a synchronized update has a timer only while it is open, and a new one starts over" {
+    var rig: FrameRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.feed(&.{.{ .print = 'x' }});
+    try std.testing.expectEqual(@as(c_uint, 0), rig.remote.sync_timer);
+    try rig.feed(&.{FrameRig.sync(true)});
+    const first = rig.remote.sync_timer;
+    try std.testing.expect(first != 0);
+    // More output, or a second ?2026h, does not extend it.
+    try rig.feed(&.{ FrameRig.sync(true), .{ .print = 'y' } });
+    try std.testing.expectEqual(first, rig.remote.sync_timer);
+    // Closed and opened between two looks: a new update, a new timer.
+    try rig.feed(&.{ FrameRig.sync(false), FrameRig.sync(true) });
+    try std.testing.expect(rig.remote.sync_timer != 0 and rig.remote.sync_timer != first);
+    try rig.feed(&.{FrameRig.sync(false)});
+    try std.testing.expectEqual(@as(c_uint, 0), rig.remote.sync_timer);
+    // An attach in the middle of one is held no longer than that.
+    try rig.feed(&.{FrameRig.sync(true)});
+    const held = rig.remote.sync_timer;
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(std.testing.allocator);
+    try payload.appendSlice(std.testing.allocator, &@as([9]u8, @splat(0)));
+    try mux_snapshot.serialize(rig.term.screen, &payload, std.testing.allocator);
+    try rig.feed(&.{FrameRig.sync(false)});
+    try rig.term.applyRemoteSnapshot(payload.items);
+    try std.testing.expect(rig.remote.sync_timer != 0 and rig.remote.sync_timer != held);
+    try rig.feed(&.{FrameRig.sync(false)});
 }
