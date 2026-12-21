@@ -27,7 +27,8 @@ const template = @import("../util/template.zig");
 pub const png_util = @import("../util/png.zig");
 pub const mcpassets = @import("mcpassets.zig");
 pub const mcpfilter = @import("mcpfilter.zig");
-pub const argcheck = @import("argcheck.zig");
+pub const strz = @import("../util/strz.zig");
+const argcheck = @import("argcheck.zig");
 const mcp_tools = @import("mcp_tools.zig");
 pub const panelstore = @import("panelstore.zig");
 const paneldrive = @import("paneldrive.zig");
@@ -444,11 +445,9 @@ pub const McpLog = struct {
         const w = &aw.writer;
         var tbuf: [40]u8 = undefined;
         w.print("{{\"ts\":\"{s}\",\"event\":\"{s}\",\"line\":", .{ stamp(&tbuf), event }) catch return;
-        var keep = @min(raw.len, LINE_MAX);
-        // Never split a UTF-8 sequence — Stringify wants valid UTF-8.
-        while (keep > 0 and (raw[keep - 1] & 0xC0) == 0x80) keep -= 1;
-        std.json.Stringify.value(raw[0..keep], .{}, w) catch return;
-        if (keep < raw.len) w.print(",\"truncated\":true,\"full_len\":{d}", .{raw.len}) catch return;
+        const kept = strz.clipUtf8(raw, LINE_MAX);
+        std.json.Stringify.value(utf8(arena_state.allocator(), kept) catch return, .{}, w) catch return;
+        if (kept.len < raw.len) w.print(",\"truncated\":true,\"full_len\":{d}", .{raw.len}) catch return;
         w.writeAll("}") catch return;
         self.emit(aw.written());
     }
@@ -3377,4 +3376,22 @@ test "text that is not UTF-8 stays a JSON string in results and errors" {
         if (msg != .string) return error.ErrorIsNotAString;
         try t.expect(std.mem.endsWith(u8, msg.string, "cannot hash caf\u{fffd}"));
     }
+}
+
+test "a trace line cut inside a character is still logged as text" {
+    const t = std.testing;
+    const td = @import("../util/pathz.zig").TempDir.make("mcplog-cut") orelse return error.SkipZigTest;
+    defer td.remove();
+    var log = McpLog.open(t.allocator, td.path()) orelse return error.OpenFailed;
+    var pbuf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pbuf, "{s}/mcp-{d}.jsonl", .{ log.dir, c.getpid() });
+    // Two-byte characters starting at an odd offset: LINE_MAX falls inside one.
+    log.logMessage("out", "x" ++ @import("../util/repeat.zig").repeat("\u{e9}", McpLog.LINE_MAX));
+    log.close();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const text = try @import("../util/readfile.zig").cappedAlloc(arena_state.allocator(), path, 1 << 20);
+    const entry = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), text, .{});
+    if (entry.object.get("line").? != .string) return error.LineIsNotAString;
+    try t.expectEqual(McpLog.LINE_MAX - 1, entry.object.get("line").?.string.len);
 }
