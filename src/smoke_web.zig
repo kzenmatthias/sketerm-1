@@ -8346,6 +8346,62 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     if (!b.waitInlineCenter(.{ 0x00, 0xff, 0x00 }, 15_000)) fail("stage ob4: the observer's frame did not turn green after its click");
     pass("stage ob4 a controlling observer's click changes the page for owner and observer alike");
 
+    // ── ob4a: a chooser on the watched page is the controller's to answer ──
+    {
+        const both = struct {
+            fn wait(one: *Client, other: *Client, which: *const u32, seq: u32, ms: i64) bool {
+                const d = nowMs() + ms;
+                while (which.* == seq and nowMs() < d) {
+                    one.pump(50);
+                    other.pump(0);
+                }
+                return which.* != seq;
+            }
+        }.wait;
+        var file_buf: [96]u8 = undefined;
+        const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/ob-pick.txt", .{dir}, 0) catch fail("ob4a path");
+        const f = c.fopen(file.ptr, "wb") orelse fail("stage ob4a: could not write the file to pick");
+        _ = c.fwrite("PICK", 1, 4, f);
+        _ = c.fclose(f);
+        a.send(proto.UploadWatch{ .view = 1, .enabled = 1 });
+        _ = a.evalWaitView(1, chooser_js, false, 15_000);
+        const b0 = b.up_seq;
+        b.send(proto.InputFocus{ .view = 1, .focused = 1 });
+        var tries: u8 = 0;
+        while (tries < 5 and b.up_seq == b0) : (tries += 1) {
+            b.clickAt(1, cx, cy);
+            _ = both(&b, &a, &b.up_seq, b0, 1_500);
+        }
+        if (b.up_seq == b0) fail("stage ob4a: the controlling observer was not told of the chooser its click opened");
+        if (b.up_view != 1 or b.up_req != 0 or b.up_chooser == 0) fail("stage ob4a: the observer's chooser report names the wrong view or request");
+        const picked = b.up_seq;
+        b.send(proto.UploadArm{ .view = 1, .req = proto.upload_req_observer | 1, .paths = file, .chooser = b.up_chooser });
+        if (!both(&b, &a, &b.up_seq, picked, 15_000)) fail("stage ob4a: the observer's pick was never answered");
+        if (b.up_req != proto.upload_req_observer | 1 or b.up_outcome != proto.upload_answered) fail("stage ob4a: the page did not take the observer's pick");
+        if (std.mem.indexOf(u8, a.evalWaitView(1, "document.querySelector('input').files[0].name", false, 15_000), "ob-pick.txt") == null)
+            fail("stage ob4a: the page's input does not hold the picked file");
+
+        // Without control the same chooser is the owner's alone.
+        const state0 = b.ost_seq;
+        b.send(proto.ObserveControl{ .view = 1, .control = 0 });
+        if (!both(&b, &a, &b.ost_seq, state0, 10_000) or b.ost_control != 0) fail("stage ob4a: control was not given back");
+        const a1 = a.up_seq;
+        const b1 = b.up_seq;
+        tries = 0;
+        while (tries < 5 and a.up_seq == a1) : (tries += 1) {
+            a.clickAt(1, cx, cy);
+            _ = both(&a, &b, &a.up_seq, a1, 1_500);
+        }
+        if (a.up_seq == a1) fail("stage ob4a: the owner was not told of its own chooser");
+        for (0..10) |_| b.pump(50);
+        if (b.up_seq != b1) fail("stage ob4a: a read-only observer was told of a chooser");
+        a.send(proto.UploadWatch{ .view = 1, .enabled = 0 });
+        const state1 = b.ost_seq;
+        b.send(proto.ObserveControl{ .view = 1, .control = 1 });
+        if (!both(&b, &a, &b.ost_seq, state1, 10_000) or b.ost_control != 1) fail("stage ob4a: control was not granted again");
+    }
+    pass("stage ob4a a controlling observer answers the watched page's file chooser, a read-only one never hears of it");
+
     // ── ob4b: a controlling observer pastes into, and copies from, the
     // watched page ───────────────────────────────────────────────────
     //

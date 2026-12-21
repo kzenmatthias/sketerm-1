@@ -4245,7 +4245,9 @@ pub const Host = struct {
             proto.EvScroll,
             proto.EvCrashed,
             => .all,
-            proto.EvContextMenu, proto.EvFindResult => .control,
+            // A file chooser is answered by whoever is driving the page
+            // (`observerAllows` takes the answer from nobody else).
+            proto.EvContextMenu, proto.EvFindResult, proto.EvUpload => .control,
             else => .no,
         };
     }
@@ -5275,6 +5277,58 @@ test "a page popup keeps its opener's file chooser watch" {
         host.pending_popups[0] = .{};
         host.destroyView(pv.id);
     }
+}
+
+test "a chooser is reported to the owner and an observer in control, never to a plain watcher" {
+    const t = std.testing;
+    const Conns = struct {
+        outs: [4]proto.Outbox,
+
+        fn route(ctx: *anyopaque, conn: u32) ?*proto.Outbox {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return if (conn < self.outs.len) &self.outs[conn] else null;
+        }
+        fn count(_: *anyopaque) usize {
+            return 0;
+        }
+        fn at(_: *anyopaque, _: usize) ?*proto.Outbox {
+            return null;
+        }
+        fn mapView(_: *anyopaque, _: u32, id: u32) u32 {
+            return id;
+        }
+        fn uploads(self: *@This(), conn: u32) !u32 {
+            var n: u32 = 0;
+            while (self.outs[conn].front()) |msg| {
+                var reader = proto.Reader.init(msg.bytes);
+                while (try reader.next()) |frame| {
+                    if (frame.tag != .ev_upload) continue;
+                    const ev = try proto.decode(proto.EvUpload, frame.payload);
+                    // Every connection reads it under its own id for the view.
+                    if (ev.view != conn or ev.chooser != 9) return error.WrongUpload;
+                    n += 1;
+                }
+                self.outs[conn].advance(msg.bytes.len);
+            }
+            return n;
+        }
+    };
+    var conns: Conns = undefined;
+    for (&conns.outs) |*o| o.* = proto.Outbox.init(t.allocator);
+    defer for (&conns.outs) |*o| o.deinit();
+    var host = Host.init(t.allocator, &conns.outs[0]);
+    defer host.deinit();
+    host.router = .{ .ctx = &conns, .route = Conns.route, .count = Conns.count, .at = Conns.at, .mapView = Conns.mapView };
+    const W = proto.CONN_ID_WINDOW;
+    const v = try host.registerView(ViewConstructionTest.req(W + 1, 0));
+    v.owner = 1;
+    try host.subs.append(t.allocator, .{ .conn = 2, .alias = 2 * W + 2, .target = v.id, .control = true });
+    try host.subs.append(t.allocator, .{ .conn = 3, .alias = 3 * W + 3, .target = v.id, .control = false });
+    // From a CEF callback: no connection is being dispatched.
+    host.post(proto.EvUpload{ .view = v.id, .req = 0, .outcome = proto.upload_unanswered, .multiple = 0, .count = 0, .chooser = 9 });
+    try t.expectEqual(@as(u32, 1), try conns.uploads(1));
+    try t.expectEqual(@as(u32, 1), try conns.uploads(2));
+    try t.expectEqual(@as(u32, 0), try conns.uploads(3));
 }
 
 test "engine-closed inspector frees its target slot and extension popup is retired once" {
