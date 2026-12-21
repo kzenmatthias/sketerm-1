@@ -51,6 +51,7 @@ const Selection = sel_mod.Selection;
 const fsdrive = @import("../ipc/fsdrive.zig");
 const muxclient = @import("../mux/client.zig");
 const paths = @import("../filebrowser/paths.zig");
+const errorPhrase = @import("../filebrowser/format.zig").errorPhrase;
 const confirm = @import("confirm.zig");
 const editorproj = @import("editorproj.zig");
 const editoroutline = @import("editoroutline.zig");
@@ -297,16 +298,23 @@ pub fn withFs(host: ?[]const u8, ctx: anytype, comptime op: anytype) !void {
 // Reads
 // ======================================================================
 
+/// `err`, just returned by `fs`, says there is nothing at the path. Every other refusal (permission, a directory,
+/// no descriptors left) is about something that IS there, and calling it absent invites a save over it.
+fn isMissing(fs: *const fsdrive.Fs, err: anyerror) bool {
+    return err == fsdrive.Error.FsOpFailed and std.mem.eql(u8, fs.lastErr(), "NOENT");
+}
+
 /// Observe one path's identity, following symlinks (fsdrive.statFollow
 /// explains why the follow is mandatory).
 ///
-/// A missing path answers `present = false`; a TRANSPORT failure returns
-/// the error, so a dead link can never be mistaken for a deleted file.
+/// A missing path answers `present = false`; any other failure returns
+/// the error, so neither a dead link nor a directory we may not search
+/// can be mistaken for a deleted file.
 pub fn probePath(fs: *fsdrive.Fs, path: []const u8, out: *reload.DiskState) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const e = fs.statFollow(arena.allocator(), path) catch |err| {
-        if (err == fsdrive.Error.FsOpFailed or err == fsdrive.Error.BadRequest) {
+        if (isMissing(fs, err)) {
             out.* = .{ .known = true, .present = false };
             return;
         }
@@ -423,13 +431,10 @@ const IoJob = struct {
         readAllInto(fs, loc.path, &out, MAX_FILE_BYTES, &info) catch |err| {
             out.deinit(allocator);
             if (isTransportError(err)) return err;
-            if (err == error.SourceTooLarge or err == error.ShortRead) {
-                self.setErr(@errorName(err));
-            } else {
-                // Unreadable = treat as a NEW file (editor convention).
+            if (isMissing(fs, err)) {
                 self.not_found = true;
                 self.ok = true;
-            }
+            } else self.setErr(if (err == fsdrive.Error.FsOpFailed) errorPhrase(fs.lastErr()) else @errorName(err));
             return;
         };
         const text = doc_mod.decodeFile(allocator, out.items) catch |err| {
@@ -671,7 +676,7 @@ fn onIoDone(view: *EditorView, job: *IoJob) void {
 fn reloadFailure(job: *const IoJob, revision: u64) ?[]const u8 {
     if (!job.keep_position) return null;
     if (job.revision != revision) return "The buffer changed during reload. Your edits were kept.";
-    if (job.not_found) return "The file is missing or unreadable. The buffer was kept.";
+    if (job.not_found) return "The file is missing. The buffer was kept.";
     if (job.binary or !job.ok) return job.errText();
     return null;
 }
@@ -704,9 +709,8 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
         return;
     }
     if (job.not_found) {
-        // New file (or an unreadable one): keep the empty document and
-        // record NO baseline, so the disk probe stays silent about a file
-        // we never read.
+        // New file: keep the empty document and record NO baseline, so
+        // the disk probe stays silent about a file we never read.
         tab.disk = .{};
         tab.keep_active = false;
         clearAlert(view, tab);
@@ -1432,6 +1436,45 @@ test "editorio: failed or stale reload keeps the live buffer instead of taking t
     job.not_found = false;
     try testing.expect(reloadFailure(&job, 3) != null);
     try testing.expect(reloadFailure(&job, 2) == null);
+}
+
+test "editorio: only a missing file opens as a new one" {
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    const pathz = @import("../util/pathz.zig");
+    var td = pathz.TempDir.make("openkind") orelse return error.SkipZigTest;
+    defer td.remove();
+    var z: [4][128:0]u8 = undefined;
+    const secret = try std.fmt.bufPrintSentinel(&z[0], "{s}/secret", .{td.path()}, 0);
+    const locked = try std.fmt.bufPrintSentinel(&z[1], "{s}/locked", .{td.path()}, 0);
+    try @import("../util/atomicwrite.zig").writeFile(secret, "keep me", 0o000);
+    try testing.expect(c.mkdir(locked.ptr, 0o000) == 0);
+    defer _ = c.chmod(locked.ptr, 0o700);
+    var svc: @import("../mux/daemon_fsops.zig").TestService = undefined;
+    try svc.start(a);
+    defer svc.stop();
+
+    const Case = struct { leaf: []const u8, new: bool, err: []const u8 = "" };
+    for ([_]Case{
+        .{ .leaf = "absent", .new = true },
+        .{ .leaf = "no/such/dir/file", .new = true },
+        .{ .leaf = "secret", .new = false, .err = "permission denied" },
+        .{ .leaf = "locked/file", .new = false, .err = "permission denied" },
+        .{ .leaf = "locked", .new = false, .err = "path is not a regular file" },
+        .{ .leaf = "secret/below", .new = false, .err = "not a directory" },
+    }) |case| {
+        const path = try std.fmt.bufPrint(&z[2], "{s}/{s}", .{ td.path(), case.leaf });
+        var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = path };
+        try job.load(&svc.fs);
+        try testing.expectEqual(case.new, job.not_found);
+        try testing.expectEqual(case.new, job.ok);
+        try testing.expectEqualStrings(case.err, job.errText());
+    }
+    // The probe holds the same line: "deleted" drops the save guard.
+    var seen: reload.DiskState = .{};
+    try testing.expectError(error.FsOpFailed, probePath(&svc.fs, try std.fmt.bufPrint(&z[3], "{s}/locked/file", .{td.path()}), &seen));
+    try probePath(&svc.fs, try std.fmt.bufPrint(&z[3], "{s}/absent", .{td.path()}), &seen);
+    try testing.expect(seen.isMissing());
 }
 
 const FakeConn = struct {
