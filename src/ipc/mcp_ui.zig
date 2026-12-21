@@ -1769,9 +1769,12 @@ test "every ui tool rejects a present non-string session without fallback or sid
 
     var fake = FakeBackend{ .responses = &.{}, .allocator = t.allocator };
     defer fake.deinit();
-    const tools = [_][]const u8{
-        "ui_show",   "ui_show_files", "ui_patch", "ui_wait_event",
-        "ui_panels", "ui_save",       "ui_close", "ui_delete",
+    // Each tool with the other arguments its schema requires.
+    const tools = [_][2][]const u8{
+        .{ "ui_show", "\"name\":\"p\"," }, .{ "ui_show_files", "\"files\":[\"/a.png\"]," },
+        .{ "ui_patch", "\"patch\":[]," },  .{ "ui_wait_event", "" },
+        .{ "ui_panels", "" },              .{ "ui_save", "\"name\":\"p\"," },
+        .{ "ui_close", "" },               .{ "ui_delete", "\"name\":\"p\"," },
     };
     const invalid = [_][]const u8{ "null", "0", "1.5", "{}", "[]", "true", "false" };
     var id: usize = 1;
@@ -1779,13 +1782,13 @@ test "every ui tool rejects a present non-string session without fallback or sid
         for (invalid) |value| {
             const request = try std.fmt.allocPrint(
                 arena,
-                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{{\"session\":{s}}}}}}}",
-                .{ id, tool, value },
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{{{s}\"session\":{s}}}}}}}",
+                .{ id, tool[0], tool[1], value },
             );
             id += 1;
             const response = handleMessage(arena, fake.backend(), request).?;
             try t.expect(std.mem.indexOf(u8, response, "isError") != null);
-            try t.expect(std.mem.indexOf(u8, response, "must be a string when present") != null);
+            try t.expect(std.mem.indexOf(u8, response, "'session' must be a string") != null);
             try t.expect(std.mem.indexOf(u8, response, "environment-session") == null);
         }
     }

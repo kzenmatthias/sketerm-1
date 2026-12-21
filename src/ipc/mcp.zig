@@ -27,7 +27,8 @@ const template = @import("../util/template.zig");
 pub const png_util = @import("../util/png.zig");
 pub const mcpassets = @import("mcpassets.zig");
 pub const mcpfilter = @import("mcpfilter.zig");
-pub const mcp_tools = @import("mcp_tools.zig");
+pub const argcheck = @import("argcheck.zig");
+const mcp_tools = @import("mcp_tools.zig");
 pub const panelstore = @import("panelstore.zig");
 const paneldrive = @import("paneldrive.zig");
 const mcp_registry = @import("mcp_registry.zig");
@@ -1505,26 +1506,30 @@ pub const Called = union(enum) { reply: []const u8, deferred };
 /// the request id a deferred answer must carry (null: a notification).
 fn callTool(arena: std.mem.Allocator, backend: Backend, name: []const u8, args: std.json.Value, id: ?std.json.Value) !Called {
     const routed = mcp_tools.route(name) orelse return .{ .reply = try errRes(arena, .unknown_tool, "unknown tool") };
+    if (try argcheck.refusal(arena, mcp_tools.find(name).?.input_schema, args)) |why|
+        return .{ .reply = try errRes(arena, .invalid_args, try std.fmt.allocPrint(arena, "{s}: {s}", .{ name, why })) };
     // The tools that run across server-loop turns, so concurrent calls
     // (and every other tool) are served while they work: web_fetch, and
     // the web calls of a headless browser, ordered per tab.
     if (routed == .browser and routed.browser == .web_fetch) return mcp_webfetch.start(arena, id, args);
     if (routed == .browser and mcp_webjobs.applies(name, id)) return mcp_webjobs.start(arena, backend, name, args, id.?);
-    return .{ .reply = try switch (routed) {
-        .panes => |tool| mcp_panes.panesTool(arena, backend, tool, args),
-        .app => |tool| mcp_app.appTool(arena, tool, args),
-        .term => |tool| mcp_term.termTool(arena, tool, args),
-        .files => |tool| mcp_files.filesTool(arena, tool, args),
-        .net => |tool| mcp_term.forwardTool(arena, tool, args),
-        // mcp_web.zig resolves its own tool names.
-        .browser => |tool| @import("mcp_web.zig").webTool(arena, backend, @tagName(tool), args),
-        .ui => |tool| mcp_ui.uiTool(arena, backend, tool, args),
-        .agent => |tool| mcp_agent.agentTool(arena, tool, args),
-        .peer => |tool| mcp_peer.peerTool(arena, tool, args),
-        .core => |tool| switch (tool) {
-            .capabilities => mcp_caps.capabilitiesTool(arena, backend),
+    return .{
+        .reply = try switch (routed) {
+            .panes => |tool| mcp_panes.panesTool(arena, backend, tool, args),
+            .app => |tool| mcp_app.appTool(arena, tool, args),
+            .term => |tool| mcp_term.termTool(arena, tool, args),
+            .files => |tool| mcp_files.filesTool(arena, tool, args),
+            .net => |tool| mcp_term.forwardTool(arena, tool, args),
+            // mcp_web.zig resolves its own tool names.
+            .browser => |tool| @import("mcp_web.zig").webTool(arena, backend, @tagName(tool), args),
+            .ui => |tool| mcp_ui.uiTool(arena, backend, tool, args),
+            .agent => |tool| mcp_agent.agentTool(arena, tool, args),
+            .peer => |tool| mcp_peer.peerTool(arena, tool, args),
+            .core => |tool| switch (tool) {
+                .capabilities => mcp_caps.capabilitiesTool(arena, backend),
+            },
         },
-    } };
+    };
 }
 
 /// Answer a deferred call: `id_json` is its request id as JSON text.
@@ -3310,4 +3315,31 @@ test "a channel session's pushes start after the handshake, before any tool call
     waiter.noteHandshake(now);
     waiter.tickPush(now + waiter.PUSH_ARM_GRACE_MS + 1);
     try t.expect(!mcp_agent.state.push_live);
+}
+
+test "a call whose arguments do not fit the tool's schema never reaches its handler" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = FakeBackend{ .responses = &.{}, .allocator = t.allocator };
+    defer fake.deinit();
+    for ([_][2][]const u8{
+        .{ "\"name\":\"send_text\",\"arguments\":{\"text\":7}", "send_text: 'text' must be a string, not 7" },
+        .{ "\"name\":\"send_text\",\"arguments\":{\"text\":\"x\",\"enter\":\"true\"}", "send_text: 'enter' must be true or false, not the string \"true\"" },
+        .{ "\"name\":\"send_text\"", "send_text: 'text' is required: a string" },
+        .{ "\"name\":\"split_pane\",\"arguments\":{\"direction\":\"vertical\"}", "split_pane: 'direction' must be one of h, v, not the string \"vertical\"" },
+        .{ "\"name\":\"focus_pane\",\"arguments\":{\"pane\":null}", "focus_pane: 'pane' is required: an integer" },
+        // A pane named by a string is a headless terminal's; with a GUI it
+        // must not fall back to the focused pane.
+        .{ "\"name\":\"send_text\",\"arguments\":{\"pane\":\"3\",\"text\":\"x\"}", "'pane' must be a GUI pane's number (list_terminals)" },
+    }) |case| {
+        const line = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{{s}}}}}", .{case[0]});
+        const out = try std.json.parseFromSliceLeaky(std.json.Value, arena, handleMessage(arena, fake.backend(), line).?, .{});
+        const sc = out.object.get("result").?.object.get("structuredContent") orelse return error.NotRefused;
+        const err = sc.object.get("error") orelse return error.NotRefused;
+        try t.expectEqualStrings("invalid_args", err.object.get("code").?.string);
+        try t.expectEqualStrings(case[1], err.object.get("message").?.string);
+    }
+    try t.expectEqual(@as(usize, 0), fake.requests.items.len);
 }

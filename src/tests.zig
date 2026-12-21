@@ -46,6 +46,7 @@ comptime {
     _ = @import("ipc/agentglance.zig");
     _ = @import("ipc/agentpush.zig");
     _ = @import("ipc/agentindex.zig");
+    _ = @import("ipc/argcheck.zig");
     _ = @import("ipc/peeraddr.zig");
     _ = @import("util/headers.zig");
     _ = @import("util/glob.zig");

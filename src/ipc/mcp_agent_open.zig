@@ -1364,15 +1364,14 @@ fn remotePort(local: u16) !u16 {
 }
 
 pub fn attachTool(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 {
-    const term_id = argInt(args, "term") orelse return errRes(arena, .invalid_args, "agent_attach needs 'agent' (an agent id or name to resume) or 'term' (a term_open terminal to put an adapter on)");
+    if ((mcp.argValue(args, "term") orelse .null) == .null) return errRes(arena, .invalid_args, "agent_attach needs 'agent' (an agent id or name to resume) or 'term' (a term_open terminal to put an adapter on)");
     const app = argStr(args, "app") orelse return errRes(arena, .invalid_args, "agent_attach needs 'app': a screen adapter id from agent_adapters");
     const set = try adapters();
     const loaded = set.get(app) orelse return errRes(arena, .not_found, try std.fmt.allocPrint(arena, "no adapter '{s}'", .{app}));
     if (loaded.spec.source != .screen)
         return errRes(arena, .invalid_args, try std.fmt.allocPrint(arena, "agent_attach reads a terminal, and {s} is an {s} source; agent_open runs it", .{ app, @tagName(loaded.spec.source) }));
-    if (term_id < 0 or term_id > std.math.maxInt(u32)) return errRes(arena, .invalid_args, "term out of range");
-    const tid: u32 = @intCast(term_id);
-    const t = mcp_term.term_state.terms.get(tid) orelse return errRes(arena, .not_found, try std.fmt.allocPrint(arena, "no headless terminal {d} (term_list)", .{tid}));
+    const t = mcp_term.termFromArgs(args, "term") orelse return errRes(arena, .not_found, "no such headless terminal (term_list)");
+    const tid = mcp_term.termIdOf(t);
     for (state.entries.items) |x| if (x.visible) |l| switch (l) {
         .borrowed => |b| if (b == tid) return errRes(arena, .conflict, try std.fmt.allocPrint(arena, "terminal {d} already carries agent {s}", .{ tid, x.id })),
         .owned => {},

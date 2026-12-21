@@ -554,7 +554,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Read a pane's rendered screen: text plus cursor position, size and flags. This is the parsed terminal grid (what a human sees), not raw output; scrollback adds the history above it. Pass last_command=true to get ONLY the last completed command's output and exit code (precise, no prompt noise; needs shell integration, which sketerm injects by default). Without a GUI socket, `pane` addresses the headless terminals this server opened (the ids term_* tools take; new_tab opens one).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"pane":{"type":"integer","description":"Pane id (omit = focused pane)"},"scrollback":{"type":["boolean","integer"],"description":"Include the scrollback history too (true, or any positive number)"},"last_command":{"type":"boolean","description":"Return only the last completed command's output + exit code"}}}
+        \\{"type":"object","properties":{"pane":{"type":["integer","string"],"description":"Pane id (omit = focused pane). With no GUI attached: a headless terminal's id, or the name term_open gave it"},"scrollback":{"type":["boolean","integer"],"description":"Include the scrollback history too (true, or any positive number)"},"last_command":{"type":"boolean","description":"Return only the last completed command's output + exit code"}}}
         ,
         .output_schema = contentSchema(PANE_ADDR_PROPS, READ_PROPS, "\"headless\""),
     },
@@ -578,7 +578,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Start recording a terminal pane's session as an asciicast v2 (.cast) file: raw output with timestamps, playable with asciinema. Recorded by the session daemon (no wrapper); a remote session records to a path on ITS host. It replaces the session's current recording, including the automatic one of a headless terminal. Without a GUI socket, `pane` addresses the headless terminals this server opened (the ids term_* tools take; new_tab opens one).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"pane":{"type":"integer","description":"Pane id (omit = focused pane)"},"path":{"type":"string","description":"Absolute output path ending in .cast"}},"required":["path"]}
+        \\{"type":"object","properties":{"pane":{"type":["integer","string"],"description":"Pane id (omit = focused pane). With no GUI attached: a headless terminal's id, or the name term_open gave it"},"path":{"type":"string","description":"Absolute output path ending in .cast"}},"required":["path"]}
         ,
         .output_schema = contentSchema(PANE_ADDR_PROPS, "\"path\":{\"type\":\"string\"},\"recording\":{\"type\":\"boolean\"}", "\"headless\",\"path\",\"recording\""),
     },
@@ -590,7 +590,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Stop the asciicast recording of a terminal pane's session. Without a GUI socket, `pane` addresses the headless terminals this server opened (the ids term_* tools take; new_tab opens one).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"pane":{"type":"integer","description":"Pane id (omit = focused pane)"}}}
+        \\{"type":"object","properties":{"pane":{"type":["integer","string"],"description":"Pane id (omit = focused pane). With no GUI attached: a headless terminal's id, or the name term_open gave it"}}}
         ,
         .output_schema = contentSchema(PANE_ADDR_PROPS, "\"recording\":{\"type\":\"boolean\"}", "\"headless\",\"recording\""),
     },
@@ -602,7 +602,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Type literal text into a pane's terminal. Set enter=true to press Enter afterwards. Use send_keys for control keys. Without a GUI socket, `pane` addresses the headless terminals this server opened (the ids term_* tools take; new_tab opens one).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"pane":{"type":"integer"},"text":{"type":"string"},"enter":{"type":"boolean","description":"Press Enter after the text"}},"required":["text"]}
+        \\{"type":"object","properties":{"pane":{"type":["integer","string"],"description":"Pane id (omit = focused pane). With no GUI attached: a headless terminal's id, or the name term_open gave it"},"text":{"type":"string"},"enter":{"type":"boolean","description":"Press Enter after the text"}},"required":["text"]}
         ,
         .output_schema = contentSchema(PANE_ADDR_PROPS, SEND_TEXT_PROPS, "\"headless\",\"bytes\",\"enter\""),
     },
@@ -614,7 +614,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Press named keys in a pane: space-separated chords like 'ctrl+c', 'enter', 'up', 'escape', 'f5', 'alt+x', 'shift+tab', 'pagedown'. Single characters are typed literally. Without a GUI socket, `pane` addresses the headless terminals this server opened (the ids term_* tools take; new_tab opens one).
         ++ " " ++ keys.modifiers_doc,
         .input_schema =
-        \\{"type":"object","properties":{"pane":{"type":"integer"},"keys":{"type":"string"}},"required":["keys"]}
+        \\{"type":"object","properties":{"pane":{"type":["integer","string"],"description":"Pane id (omit = focused pane). With no GUI attached: a headless terminal's id, or the name term_open gave it"},"keys":{"type":"string"}},"required":["keys"]}
         ,
         .output_schema = contentSchema(PANE_ADDR_PROPS, SEND_KEYS_PROPS, "\"headless\",\"keys\",\"sent\""),
     },
@@ -626,7 +626,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Type a shell command, press Enter, wait until OUTPUT settles (quiet_ms of no output), and return the resulting screen. Output going quiet does not mean a silent foreground command exited. output_only=true returns only THIS command's completed OSC 133 zone (its output and exit status): a zone is reported only when it completed after the command was sent, otherwise the screen comes back with output_only_unavailable and the reason, never an earlier command's output. wait_for=command waits for the shell's own completion mark with an exact exit status; it needs a headless terminal (term_run is the same tool for term ids). For interactive programs prefer send_text/send_keys + read_screen. Without a GUI socket, `pane` addresses the headless terminals this server opened (the ids term_* tools take; new_tab opens one).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"pane":{"type":"integer"},"command":{"type":"string"},"wait_for":{"type":"string","enum":["idle","command"],"description":"idle (default) waits for output quiescence; command waits for the shell's completion mark (headless terminals)"},"timeout_ms":{"type":"integer","description":"Max wait (default 30000, max 120000 - larger values are clamped)"},"quiet_ms":{"type":"integer","description":"Idle mode: no-output window that counts as idle (default 400)"},"output_only":{"type":"boolean","description":"Return just this command's completed zone and exit code instead of the whole screen"}},"required":["command"]}
+        \\{"type":"object","properties":{"pane":{"type":["integer","string"],"description":"Pane id (omit = focused pane). With no GUI attached: a headless terminal's id, or the name term_open gave it"},"command":{"type":"string"},"wait_for":{"type":"string","enum":["idle","command"],"description":"idle (default) waits for output quiescence; command waits for the shell's completion mark (headless terminals)"},"timeout_ms":{"type":"integer","description":"Max wait (default 30000, max 120000 - larger values are clamped)"},"quiet_ms":{"type":"integer","description":"Idle mode: no-output window that counts as idle (default 400)"},"output_only":{"type":"boolean","description":"Return just this command's completed zone and exit code instead of the whole screen"}},"required":["command"]}
         ,
         .output_schema = contentSchema(PANE_ADDR_PROPS, RUN_PROPS, "\"command_sent\""),
     },
@@ -638,7 +638,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Wait until a pane produced no output for quiet_ms (or timeout_ms elapsed). Output idle does NOT imply that the foreground command exited; where shell integration can tell, the reply distinguishes 'idle at shell prompt' from 'idle, but a foreground command is still RUNNING'. Without a GUI socket, `pane` addresses the headless terminals this server opened (the ids term_* tools take; new_tab opens one).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"pane":{"type":"integer"},"timeout_ms":{"type":"integer","description":"Max wait (default 30000, max 120000 - larger values are clamped)"},"quiet_ms":{"type":"integer","description":"No-output window that counts as idle (default 400)"}}}
+        \\{"type":"object","properties":{"pane":{"type":["integer","string"],"description":"Pane id (omit = focused pane). With no GUI attached: a headless terminal's id, or the name term_open gave it"},"timeout_ms":{"type":"integer","description":"Max wait (default 30000, max 120000 - larger values are clamped)"},"quiet_ms":{"type":"integer","description":"No-output window that counts as idle (default 400)"}}}
         ,
         .output_schema = contentSchema(PANE_ADDR_PROPS, WAIT_IDLE_PROPS, "\"headless\",\"settled\",\"timed_out\""),
     },
@@ -796,7 +796,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\BLOCK until one of the app's log lines matches a pattern, then return that line immediately. This is the event-synchronisation primitive for apps whose interesting moments are announced in their own stdout/stderr — a cinematic ending, a subsystem reporting ready, an effect firing — and especially for apps that ANIMATE CONTINUOUSLY and therefore never satisfy app_wait/stable_ms. Replaces the poll loop of (app_wait as a timer + app_log) with one call. The whole ring is scanned first, so a line that has ALREADY been printed matches at once; pass from_id to require a NEW occurrence past a known id. On a match the reply also carries the window's current frame number, so screenshot_app min_frame:<that> gives pixels committed after the event. For events shorter than the poll interval (an explosion lasting one second) do not poll at all: have the app emit the OSC 5522 marker escape, which stashes the exact frame (see app_log).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"app":{"type":"integer"},"pattern":{"type":"string","description":"Regex subset (. [] * + ? ^ $ |; no groups) matched against each log line"},"grep":{"type":"string","description":"Alias for 'pattern'."},"ignore_case":{"type":"boolean","description":"Case-insensitive matching (default true)"},"from_id":{"type":"integer","description":"Only consider lines with an id >= this (skip history; the reply of a timed-out wait tells you which id to resume from)"},"timeout_ms":{"type":"integer","description":"Max wait (default 30000, max 120000)"},"screenshot":{"type":"boolean","description":"Also capture the app window at the moment the line matched"}},"required":["pattern"]}
+        \\{"type":"object","properties":{"app":{"type":"integer"},"pattern":{"type":"string","description":"Regex subset (. [] * + ? ^ $ |; no groups) matched against each log line"},"grep":{"type":"string","description":"Alias for 'pattern'; one of the two is needed"},"ignore_case":{"type":"boolean","description":"Case-insensitive matching (default true)"},"from_id":{"type":"integer","description":"Only consider lines with an id >= this (skip history; the reply of a timed-out wait tells you which id to resume from)"},"timeout_ms":{"type":"integer","description":"Max wait (default 30000, max 120000)"},"screenshot":{"type":"boolean","description":"Also capture the app window at the moment the line matched"}}}
         ,
         .output_schema = "{\"type\":\"object\",\"properties\":{" ++ SHOT_PROPS ++ "," ++ "\"app\":{\"type\":\"integer\"},\"matched\":{\"type\":\"boolean\"},\"timed_out\":{\"type\":\"boolean\"},\"pattern\":{\"type\":\"string\"},\"line_id\":{\"type\":\"integer\"},\"marker\":{\"type\":\"boolean\"},\"text\":{\"type\":\"string\"},\"elapsed_ms\":{\"type\":\"integer\"},\"scanned\":{\"type\":\"integer\"},\"window\":{\"type\":\"integer\"},\"frame_at_match\":{\"type\":\"integer\"}" ++ "},\"required\":[\"app\",\"matched\",\"pattern\"]}",
     },
@@ -1456,7 +1456,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Close a port forward (kills its ssh).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"forward":{"type":"integer"}},"required":["forward"]}
+        \\{"type":"object","properties":{"forward":{"type":"integer","description":"From port_forward_open; may be omitted while only one is open"}}}
         ,
         .output_schema =
         \\{"type":"object","properties":{"forward":{"type":"integer"},"closed":{"type":"boolean"}},"required":["forward","closed"]}
@@ -1628,7 +1628,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Change permissions on the owning host. Mode is an integer containing octal permission bits (for example 420 = 0644).
         ,
         .input_schema =
-        \\{"type":"object","properties":{"path":{"type":"string"},"mode":{"type":"integer"}},"required":["path","mode"]}
+        \\{"type":"object","properties":{"path":{"type":"string"},"mode":{"type":"integer","minimum":0,"maximum":4095}},"required":["path","mode"]}
         ,
         .output_schema = "{\"type\":\"object\",\"properties\":{" ++ "\"path\":{\"type\":\"string\"},\"mode\":{\"type\":\"integer\"}" ++ "},\"required\":[\"path\",\"mode\"]}",
     },
@@ -1640,7 +1640,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\Set a file's exact byte length on the owning host.
         ,
         .input_schema =
-        \\{"type":"object","properties":{"path":{"type":"string"},"size":{"type":"integer"}},"required":["path","size"]}
+        \\{"type":"object","properties":{"path":{"type":"string"},"size":{"type":"integer","minimum":0}},"required":["path","size"]}
         ,
         .output_schema = "{\"type\":\"object\",\"properties\":{" ++ "\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}" ++ "},\"required\":[\"path\",\"size\"]}",
     },

@@ -1412,14 +1412,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
         // A present session is type-strict for every ui tool. None may treat
         // null or another JSON type as absence and inherit SKETERM_SESSION.
-        for ([_][]const u8{ "ui_show", "ui_show_files", "ui_patch", "ui_wait_event", "ui_panels", "ui_save", "ui_close", "ui_delete" }) |tool| {
+        const ui_tools = [_][2][]const u8{
+            .{ "ui_show", "\"name\":\"p\"," }, .{ "ui_show_files", "\"files\":[\"/a.png\"]," },
+            .{ "ui_patch", "\"patch\":[]," },  .{ "ui_wait_event", "" },
+            .{ "ui_panels", "" },              .{ "ui_save", "\"name\":\"p\"," },
+            .{ "ui_close", "" },               .{ "ui_delete", "\"name\":\"p\"," },
+        };
+        for (ui_tools) |tool| {
             for ([_][]const u8{ "null", "0", "1.5", "{}", "[]", "true", "false" }) |bad_session| {
                 var args_buf: [96]u8 = undefined;
-                const arguments = std.fmt.bufPrint(&args_buf, "{{\"session\":{s}}}", .{bad_session}) catch
+                const arguments = std.fmt.bufPrint(&args_buf, "{{{s}\"session\":{s}}}", .{ tool[1], bad_session }) catch
                     fail("invalid-session smoke arguments too long");
-                const invalid_session = m.callTool(tool, arguments);
+                const invalid_session = m.callTool(tool[0], arguments);
                 if (std.mem.indexOf(u8, invalid_session, "isError") == null or
-                    std.mem.indexOf(u8, invalid_session, "must be a string when present") == null)
+                    std.mem.indexOf(u8, invalid_session, "'session' must be a string") == null)
                     fail("a ui tool accepted a present non-string session");
             }
         }
@@ -6711,7 +6717,7 @@ fn webCaptureStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const
     // Narrowing only.
     {
         const refused = capSc(arena, m.callTool("web_capture_set", "{\"action\":\"enable\"}"), "a widening", true);
-        if (!std.mem.eql(u8, refused.get("error").?.object.get("code").?.string, "refused")) fail("a widening was not refused");
+        if (!std.mem.eql(u8, refused.get("error").?.object.get("code").?.string, "invalid_args")) fail("a widening was not refused");
         const before = capSc(arena, m.callTool("web_capture", "{}"), "list before clear", false);
         const cleared = capSc(arena, m.callTool("web_capture_set", "{\"action\":\"clear\",\"upto\":1}"), "clear upto 1", false);
         if (capInt(cleared, "stored_bytes") >= capInt(before, "stored_bytes")) fail("clear did not give bytes back");

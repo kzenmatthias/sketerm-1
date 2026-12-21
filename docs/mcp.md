@@ -377,6 +377,20 @@ Group and read-only classification are fields of the one tool table,
 it cannot be advertised without a group or grouped without being
 advertised.
 
+## Arguments are checked before a call runs
+
+`tools/call` checks a call against the tool's own `inputSchema` before
+the handler sees it (`src/ipc/argcheck.zig`): a missing required
+property, a string, number or boolean of the wrong type, a value outside
+an `enum`, `minimum` or `maximum` is `invalid_args`, naming the property
+and what it takes (`file_truncate: 'size' must be an integer of at least
+0, not the string "1000"`), and nothing ran. JSON null counts as absent.
+A whole number written as a float (`5000.0`) is that integer. Objects,
+arrays and properties the schema does not declare are left to the tool.
+
+With a GUI attached, `pane` is the pane's number; without one the same
+argument takes a headless terminal's id or its `term_open` name.
+
 ## Syncing a directory (`file_sync`)
 
 `file_sync {local_dir, targets: [{host?, path}], keep_newer, delete,

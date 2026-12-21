@@ -416,6 +416,7 @@ comptime {
     _ = @import("agent/facts.zig");
     _ = @import("agent/statusline.zig");
     _ = @import("ipc/agentwait.zig");
+    _ = @import("ipc/argcheck.zig");
     _ = @import("ipc/agentsline.zig");
     _ = @import("ipc/mcp_hook.zig");
     _ = @import("ipc/mcp_setup.zig");

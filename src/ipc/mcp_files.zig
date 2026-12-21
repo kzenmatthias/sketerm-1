@@ -456,7 +456,8 @@ fn fileDelete(arena: std.mem.Allocator, fs: *fsdrive.Fs, args: std.json.Value) !
 
 fn fileChmod(arena: std.mem.Allocator, fs: *fsdrive.Fs, args: std.json.Value) ![]const u8 {
     const path = argStr(args, "path") orelse return errRes(arena, .invalid_args, "missing path");
-    const mode: u32 = @intCast(std.math.clamp(argInt(args, "mode") orelse -1, 0, 0o7777));
+    const mode = (mcp.argIntAs(u12, args, "mode") catch null) orelse
+        return errRes(arena, .invalid_args, "file_chmod needs 'mode': the permission bits as a whole number from 0 to 4095 (420 = 0644)");
     fs.chmod(path, mode) catch |err| return fsFail(arena, fs, "chmod", err);
     var res = Res.init(arena);
     try res.fact("path", path);
@@ -467,7 +468,8 @@ fn fileChmod(arena: std.mem.Allocator, fs: *fsdrive.Fs, args: std.json.Value) ![
 
 fn fileTruncate(arena: std.mem.Allocator, fs: *fsdrive.Fs, args: std.json.Value) ![]const u8 {
     const path = argStr(args, "path") orelse return errRes(arena, .invalid_args, "missing path");
-    const size: u64 = @intCast(@max(0, argInt(args, "size") orelse 0));
+    const size = (mcp.argIntAs(u64, args, "size") catch null) orelse
+        return errRes(arena, .invalid_args, "file_truncate needs 'size': the new length in bytes, a whole number from 0");
     fs.truncate(path, size) catch |err| return fsFail(arena, fs, "truncate", err);
     var res = Res.init(arena);
     try res.fact("path", path);
@@ -566,8 +568,7 @@ fn fileJobs(arena: std.mem.Allocator, fs: *fsdrive.Fs, _: std.json.Value) ![]con
     try res.raw("jobs", jobs.written());
     if (rows.len == 0)
         try res.text("no file jobs")
-    else
-    {
+    else {
         try res.textf("{d} file job(s)", .{rows.len});
         try res.section("jobs", table.written());
     }
@@ -772,4 +773,24 @@ test "text mode: file_read states sizes in units and file_jobs each job's paths"
     const jobs = try fileJobs(arena, &fs, .null);
     try t.expect(std.mem.indexOf(u8, jobs, "job 3: copy failed 2 KiB of 4 KiB  /a -> box:/b  (NOSPC)") != null);
     try t.expect(std.mem.indexOf(u8, jobs, "structuredContent") == null);
+}
+
+test "a truncate or chmod without a usable number does nothing" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A connection that would answer "unavailable" had anything been sent.
+    var fs = fsdrive.Fs.initConn(t.allocator, .{ .allocator = t.allocator, .fd = -1 });
+    defer fs.deinit();
+    for ([_][]const u8{
+        "{\"path\":\"/x\"}",
+        "{\"path\":\"/x\",\"size\":\"1000\",\"mode\":\"0644\"}",
+        "{\"path\":\"/x\",\"size\":-1,\"mode\":-1}",
+        "{\"path\":\"/x\",\"size\":null,\"mode\":4096}",
+    }) |json| {
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+        for ([_][]const u8{ try fileTruncate(arena, &fs, args), try fileChmod(arena, &fs, args) }) |out|
+            try t.expect(std.mem.indexOf(u8, out, "\"code\":\"invalid_args\"") != null);
+    }
 }

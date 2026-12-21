@@ -139,7 +139,14 @@ pub const Target = union(enum) {
     const Term = struct { t: *termdrive.Term, id: u32 };
 
     fn resolve(family: Family, backend: ?Backend, args: std.json.Value) Outcome(Target) {
-        if (guiOf(family, backend)) |b| return .{ .ok = .{ .gui = .{ .backend = b, .pane = paneFromArgs(args) } } };
+        if (guiOf(family, backend)) |b| {
+            const pane = paneFromArgs(args);
+            // Not the focused pane: the caller named one, in a way only a
+            // headless terminal answers to.
+            if (pane == null and (mcp.argValue(args, "pane") orelse .null) != .null)
+                return .{ .fail = .{ .code = .invalid_args, .msg = "'pane' must be a GUI pane's number (list_terminals)" } };
+            return .{ .ok = .{ .gui = .{ .backend = b, .pane = pane } } };
+        }
         if (mcp_term.term_state.mux_sock == null) return .{ .fail = noHeadlessFail(family) };
         const t = mcp_term.termFromArgs(args, family.addr()) orelse return .{ .fail = .{ .code = .not_found, .msg = switch (family) {
             .pane => "no such headless terminal: with no GUI socket attached, `pane` addresses the headless terminals this server opened (list_terminals lists them, new_tab opens one; omit `pane` when only one is open)",
