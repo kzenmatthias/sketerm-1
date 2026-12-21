@@ -283,6 +283,7 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
                 .profile = profile,
             });
             pane.setSpawnArgv(argv_buf);
+            pane.setUnrestoredMux(p.mux_session, p.mux_host);
             // Restore extras the base factory doesn't cover: per-pane
             // font-size override + explicit shader preset/clear.
             if (p.font_size != null)
@@ -764,13 +765,13 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.P
                     if (r.host) |h| mux_host = try arena.dupe(u8, h);
                 }
             }
-            // Placeholder for an async remote reattach still in
-            // flight: keep the saved mux identity so quitting
-            // mid-connect doesn't demote the pane to a plain shell.
+            // The stand-in for a session whose reattach is in flight or
+            // failed: keep the saved identity, never demote the pane to
+            // a plain shell.
             if (mux_session.len == 0) {
-                if (muxtabs.muxRestoreJobFor(self, p.id)) |job| {
-                    mux_session = try arena.dupe(u8, job.session);
-                    mux_host = try arena.dupe(u8, job.host);
+                if (p.unrestored_mux) |saved| {
+                    mux_session = try arena.dupe(u8, saved.session);
+                    mux_host = try arena.dupe(u8, saved.host);
                 }
             }
             // Browser face: persist the internal tab paths so a
