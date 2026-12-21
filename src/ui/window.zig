@@ -3975,6 +3975,12 @@ fn paneInSplit(pane: *Pane) bool {
     return c.g_type_check_instance_is_a(@ptrCast(@alignCast(parent)), c.gtk_paned_get_type()) != 0;
 }
 
+/// No later main-loop turn can be counted on: the window is going away.
+/// Being unmapped is not that; a hidden quake window is alive.
+fn windowEnding(self: *Window) bool {
+    return self.destroying or c.gtk_widget_in_destruction(self.app_window) != 0;
+}
+
 /// Accept a pending tab close. Single funnel for every accept branch
 /// of the close-page gate, so the tree-style `tab_close_parent =
 /// close-subtree` policy applies uniformly: the tab's descendants
@@ -4222,7 +4228,7 @@ fn onPageDetached(_: *c.AdwTabView, page: *c.AdwTabPage, _: c_int, user: ?*anyop
 
     // App/window shutdown: no transfer is possible, and idles may
     // never run again — tear down synchronously (prior behaviour).
-    if (c.gtk_widget_get_mapped(self.app_window) == 0) {
+    if (windowEnding(self)) {
         collectAndFreePanes(self, @ptrCast(child));
         self.freeTabTree(page);
         return;
@@ -4306,7 +4312,7 @@ fn afterPageDetached(self: *Window) c.gboolean {
     // Window-alive bookkeeping. Bail if the window died or the
     // tab_view has been finalised in the meantime (visible as
     // `ADW_IS_TAB_VIEW` assertion warnings during quit).
-    if (c.gtk_widget_get_mapped(self.app_window) == 0) return 0;
+    if (windowEnding(self)) return 0;
     if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(self.tab_view)), c.adw_tab_view_get_type()) == 0) return 0;
     if (c.adw_tab_view_get_n_pages(self.tab_view) == 0) {
         if (self.is_primary) {
