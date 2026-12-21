@@ -62,6 +62,15 @@ pub const TabLabel = struct {
         else
             std.fmt.bufPrintSentinel(&buf, "{s}", .{t}, 0) catch return;
         c.gtk_label_set_text(self.label, txt.ptr);
+        self.nameTab();
+    }
+
+    /// Name the tab for a screen reader: since GTK 4.24 one whose label is
+    /// not a plain GtkLabel is announced as "Page N", given to every tab
+    /// again when one comes or goes (`onTabsRenumbered`).
+    fn nameTab(self: *TabLabel) void {
+        const tab = c.gtk_widget_get_parent(self.box) orelse return;
+        c.gtk_accessible_update_property(@ptrCast(tab), c.GTK_ACCESSIBLE_PROPERTY_LABEL, c.gtk_label_get_text(self.label), @as(c_int, -1));
     }
 };
 
@@ -136,7 +145,18 @@ pub const TabHost = struct {
         c.gtk_notebook_set_scrollable(@ptrCast(notebook), 1);
         c.gtk_widget_set_hexpand(notebook, 1);
         c.gtk_widget_set_vexpand(notebook, 1);
+        for ([_][*:0]const u8{ "page-added", "page-removed", "page-reordered" }) |signal|
+            _ = c.g_signal_connect_data(notebook, signal, @ptrCast(&onTabsRenumbered), null, null, c.G_CONNECT_AFTER);
         return .{ .allocator = allocator, .notebook = @ptrCast(@alignCast(notebook)) };
+    }
+
+    fn onTabsRenumbered(nb: *c.GtkNotebook, _: *c.GtkWidget, _: c_uint, _: ?*anyopaque) callconv(.c) void {
+        var i: c_int = 0;
+        while (c.gtk_notebook_get_nth_page(nb, i)) |page| : (i += 1) {
+            const box = c.gtk_notebook_get_tab_label(nb, page) orelse continue;
+            const handle = c.g_object_get_data(@ptrCast(@alignCast(box)), "sketerm-tabhandle") orelse continue;
+            cast.userData(TabLabel, handle).nameTab();
+        }
     }
 
     pub fn widget(self: *TabHost) *c.GtkWidget {
@@ -211,6 +231,7 @@ pub const TabHost = struct {
         _ = c.gtk_notebook_append_page(self.notebook, content, null);
         c.gtk_notebook_set_tab_label(self.notebook, content, label_box);
         c.gtk_notebook_set_tab_reorderable(self.notebook, content, 1);
+        handle.nameTab();
         return handle;
     }
 
