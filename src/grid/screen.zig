@@ -1225,8 +1225,19 @@ pub const Screen = struct {
 
     /// Drop clusters for cells at (row, lo..hi).
     pub fn clearClustersRange(self: *Screen, row: u16, lo: u16, hi: u16) void {
-        var c = lo;
-        while (c < hi) : (c += 1) self.clearClusterAt(row, c);
+        if (self.clusters.count() == 0 or lo >= hi) return;
+        // Whichever is less to look at: the range, or every cluster.
+        if (hi - lo < self.clusters.capacity()) {
+            for (lo..hi) |col| self.clearClusterAt(row, @intCast(col));
+            return;
+        }
+        var it = self.clusters.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (key < cellKey(row, lo) or key > cellKey(row, hi - 1)) continue;
+            entry.value_ptr.deinit(self.allocator);
+            self.clusters.removeByPtr(entry.key_ptr);
+        }
     }
 
     fn shiftedKey(key: u32, top: u16, bottom: u16, delta: i32, rows: []const Line) ?u32 {
@@ -4494,6 +4505,7 @@ pub const Screen = struct {
             // pairs straddling the boundaries need an explicit split.
             self.splitWidePair(ln, self.col);
             self.splitWidePair(ln, self.col + can_write - 1);
+            self.clearClustersRange(self.row, self.col, self.col + can_write);
             var k: u16 = 0;
             while (k < can_write) : (k += 1) {
                 ln.cells[self.col + k] = .{
@@ -4525,7 +4537,6 @@ pub const Screen = struct {
     fn fastAsciiEligible(self: *const Screen) bool {
         if (self.insert_mode or self.overstrike) return false;
         if (self.pending_wrap) return false;
-        if (self.clusters.count() != 0) return false;
         const active = if (self.active_charset == .g0) self.charset_g0 else self.charset_g1;
         if (active != .ascii) return false;
         return true;

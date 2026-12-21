@@ -241,3 +241,26 @@ test "a combining mark arriving after a resize follows the last printed base" {
     h.feed("\x1b[S\u{303}");
     try std.testing.expectEqualSlices(u32, &.{ 0x301, 0x302, 0x303 }, h.screen.clusterAt(0, 1));
 }
+
+test "ASCII written among marked cells drops the marks it covers and no others" {
+    // A few marks and then hundreds: the range is cleared either way.
+    for ([_]usize{ 1, 12 }) |marked_rows| {
+        var h = try Harness.init(std.testing.allocator, 40, 14);
+        defer h.deinit();
+        h.arm();
+        for (0..marked_rows) |_| {
+            for (0..20) |_| h.feed("e\u{301} ");
+            h.feed("\r\n");
+        }
+        h.feed("\x1b[1;5Habcdef");
+        try std.testing.expectEqual(marked_rows * 20 - 3, h.screen.clusters.count());
+        try std.testing.expectEqualSlices(u32, &.{0x301}, h.screen.clusterAt(0, 2));
+        for ([_]u16{ 4, 6, 8 }) |col| try std.testing.expectEqual(@as(usize, 0), h.screen.clusterAt(0, col).len);
+        try std.testing.expectEqualSlices(u32, &.{0x301}, h.screen.clusterAt(0, 10));
+        // A mark right behind the run belongs to its last letter.
+        h.feed("\u{302}");
+        try std.testing.expectEqualSlices(u32, &.{0x302}, h.screen.clusterAt(0, 9));
+        h.feed("\x1b[1;1H\x1b[K");
+        try std.testing.expectEqual((marked_rows - 1) * 20, h.screen.clusters.count());
+    }
+}
