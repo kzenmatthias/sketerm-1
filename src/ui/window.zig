@@ -192,9 +192,39 @@ fn onManualPopoverClosed(_: *c.GtkPopover, user: ?*anyopaque) callconv(.c) void 
     if (user) |u| {
         const pop: *c.GtkWidget = @ptrCast(@alignCast(u));
         if (c.gtk_widget_get_parent(pop) != null) {
+            returnPopoverFocus(pop);
             c.gtk_widget_unparent(pop);
         }
     }
+}
+
+/// Give the focus a closing manual popover still holds back to the widget
+/// that had it. GTK would look from the popover's parent upwards, which ends
+/// on a tab-strip button or, below a hidden title bar, on nothing at all:
+/// the next keys would never reach the pane.
+fn returnPopoverFocus(pop: *c.GtkWidget) void {
+    const back: *c.GtkWidget = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(@alignCast(pop)), FOCUS_BACK_KEY) orelse return));
+    const root = c.gtk_widget_get_root(pop) orelse return;
+    if (c.gtk_widget_get_root(back) != root or c.gtk_widget_get_mapped(back) == 0) return;
+    // What the popover did may have moved the focus on purpose.
+    if (c.gtk_root_get_focus(root)) |now| if (now != pop and c.gtk_widget_is_ancestor(now, pop) == 0) return;
+    _ = c.gtk_widget_grab_focus(back);
+}
+
+/// Remember on `popover` who has the focus in the window of `parent`. A
+/// popover opened from another one takes over what that one remembered.
+fn rememberFocus(popover: *c.GtkWidget, parent: *c.GtkWidget) void {
+    const root = c.gtk_widget_get_root(parent) orelse return;
+    const focus = c.gtk_root_get_focus(root) orelse return;
+    var back: *c.GtkWidget = focus;
+    var up: ?*c.GtkWidget = focus;
+    while (up) |w| : (up = c.gtk_widget_get_parent(w)) {
+        if (c.g_object_get_data(@ptrCast(@alignCast(w)), FOCUS_BACK_KEY)) |b| {
+            back = @ptrCast(@alignCast(b));
+            break;
+        }
+    }
+    c.g_object_set_data_full(@ptrCast(@alignCast(popover)), FOCUS_BACK_KEY, c.g_object_ref(@ptrCast(back)), c.g_object_unref);
 }
 
 /// The pane's "AI attached" chip was clicked: open the assistant
@@ -217,8 +247,10 @@ fn onPaneContinuousFrames(ctx: ?*anyopaque, _: *Pane) void {
 }
 
 const MANUAL_POPOVER_KEY = "sketerm-manual-popover";
+const FOCUS_BACK_KEY = "sketerm-focus-back";
 
-/// Parent a per-open popover on `parent` and unparent it on close.
+/// Parent a per-open popover on `parent`; on close, unparent it and return
+/// the focus to the widget that has it now.
 /// Any manual popover still open on `parent` is closed first: reopening
 /// would otherwise stack a second grabbing popup on a non-topmost parent,
 /// which GDK warns about on every open.
@@ -240,6 +272,7 @@ pub fn parentManualPopover(popover: *c.GtkWidget, parent: *c.GtkWidget) void {
         if (c.gtk_widget_get_parent(old) != null) c.gtk_widget_unparent(old);
     }
 
+    rememberFocus(popover, parent);
     c.gtk_widget_set_parent(popover, parent);
     c.g_object_set_data(@ptrCast(@alignCast(popover)), MANUAL_POPOVER_KEY, @ptrCast(popover));
     _ = c.g_signal_connect_data(
@@ -2563,7 +2596,8 @@ pub const Window = struct {
         // the natural visual anchor for "set pane title". Falls back
         // to a thin rect at the top of the GLArea so the popover
         // lands at the top of the pane instead of dropping below it.
-        if (pane.titlebar.box) |tb| {
+        const bar: ?*c.GtkWidget = if (pane.titlebar.box) |tb| (if (c.gtk_widget_get_visible(tb) != 0) tb else null) else null;
+        if (bar) |tb| {
             parentManualPopover(popover, tb);
         } else {
             parentManualPopover(popover, @ptrCast(pane.surface.area));
