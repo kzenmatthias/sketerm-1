@@ -10,6 +10,7 @@ const wire = @import("wire.zig");
 const fsjournal = @import("fsjournal.zig");
 const fsjob = @import("fsjob.zig");
 const CopyJournal = @import("jobs/copy_stage.zig").Journal;
+const platform = @import("../util/platform.zig");
 const selfexec = @import("selfexec.zig");
 const pathZ = @import("../util/pathz.zig").pathZ;
 const dmod = @import("daemon.zig");
@@ -395,7 +396,7 @@ pub fn spawnFsJob(self: *Daemon, owner: ?*Client, op: FsJob.Op, id: u64, args: F
     const image_codecs = args.image_codecs;
     const ephemeral = ephemeralOp(op) or args.owns_dst or args.owns_src;
     var exe_buf: [4096:0]u8 = undefined;
-    const exe = @import("../util/platform.zig").selfExecPathZ(&exe_buf) orelse return error.NoExecutable;
+    const exe = platform.selfExecPathZ(&exe_buf) orelse return error.NoExecutable;
     var spec_aw: std.Io.Writer.Allocating = .init(self.allocator);
     defer spec_aw.deinit();
     try std.json.Stringify.value(.{
@@ -562,10 +563,22 @@ pub fn spawnFsJob(self: *Daemon, owner: ?*Client, op: FsJob.Op, id: u64, args: F
     return job;
 }
 
+/// Whether `pid` is still the helper a journal recorded. Journals outlive a
+/// reboot, so the number alone may name anyone's process, which the job
+/// would then report as running and `job_cancel` would kill.
+fn helperAlive(pid: c.pid_t) bool {
+    if (pid <= 0 or c.kill(pid, 0) != 0) return false;
+    if (!platform.can_inspect_processes) return true;
+    var argv_buf: [1024]u8 = undefined;
+    var args_buf: [8][]const u8 = undefined;
+    const argv = platform.argvOfPid(pid, &argv_buf) orelse return false;
+    return selfexec.modeOf(selfexec.splitArgv(argv, &args_buf)) == .job;
+}
+
 fn moveHelperOwnsJournal(job: *const FsJob) bool {
     if (job.op != .cross_copy or (!job.delete_src and !job.no_replace) or job.pid <= 0) return false;
     if (job.out_fd >= 0) return true;
-    return !job.finished() and c.kill(job.pid, 0) == 0;
+    return !job.finished() and helperAlive(job.pid);
 }
 
 /// Whether `kill(-job.pid, …)` addresses this job's helper GROUP.
@@ -950,7 +963,7 @@ pub fn restoreFsJobs(self: *Daemon) void {
             _ = restoredFsJob(self, rec, op, state);
             continue;
         }
-        if (rec.pid > 0 and c.kill(@intCast(rec.pid), 0) == 0) {
+        if (helperAlive(std.math.cast(c.pid_t, rec.pid) orelse -1)) {
             _ = restoredFsJob(self, rec, op, if (safety_recovery) .running else state);
             continue;
         }
@@ -1027,7 +1040,7 @@ pub fn refreshDetachedFsJobs(self: *Daemon) void {
     for (self.fs_jobs.items) |job| {
         if (job.restart_pending or job.out_fd >= 0 or job.pid <= 0) continue;
         if (job.finished()) {
-            if (job.state == .canceled and c.kill(job.pid, 0) != 0) {
+            if (job.state == .canceled and !helperAlive(job.pid)) {
                 job.pid = -1;
                 saveFsJob(self, job) catch {
                     job.terminal_pending = true;
@@ -1035,7 +1048,7 @@ pub fn refreshDetachedFsJobs(self: *Daemon) void {
             }
             continue;
         }
-        if (c.kill(job.pid, 0) == 0) continue;
+        if (helperAlive(job.pid)) continue;
         var pbuf: [4096]u8 = undefined;
         const path = std.fmt.bufPrint(&pbuf, "{s}/{d}.json", .{ self.fs_job_dir, job.id }) catch continue;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
@@ -1972,6 +1985,49 @@ test "copy cancellation retries journal and cleanup failures before acknowledgin
     const saved = try fsjournal.load(t.allocator, path);
     defer saved.deinit();
     try t.expectEqualStrings("canceled", saved.value.state);
+}
+
+test "a restored job is adopted from its helper, never from a process that took the pid" {
+    const t = std.testing;
+    const td = @import("../util/pathz.zig").TempDir.make("job-pid") orelse return error.SkipZigTest;
+    defer td.remove();
+    for ([_]bool{ true, false }, 1..) |helper, id| {
+        const pid = c.fork();
+        if (pid == 0) {
+            _ = c.setpgid(0, 0);
+            // `sh` keeps this argv, which reads as a file job's.
+            const argv = [_:null]?[*:0]const u8{ selfexec.BINARY, "-c", "sleep 30; :", selfexec.Mode.job.flag().?.ptr };
+            if (helper) _ = c.execv("/bin/sh", @ptrCast(@constCast(&argv)));
+            while (true) _ = c.pause();
+        }
+        try t.expect(pid > 0);
+        defer {
+            _ = c.kill(-pid, c.SIGKILL);
+            _ = c.waitpid(pid, null, 0);
+        }
+        _ = c.setpgid(pid, pid);
+        var tries: usize = 0;
+        while (helper and !helperAlive(pid) and tries < 500) : (tries += 1) _ = c.usleep(10_000);
+
+        var empty: [0]u8 = .{};
+        var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
+        defer {
+            for (d.fs_jobs.items) |job| job.deinit(false);
+            d.fs_jobs.deinit(t.allocator);
+        }
+        try fsjournal.save(td.path(), .{ .id = id, .op = "copy", .src = "/s", .dst = "/d", .pid = pid });
+        restoreFsJobs(&d);
+        const job = for (d.fs_jobs.items) |j| {
+            if (j.id == id) break j;
+        } else return error.NotRestored;
+        try t.expectEqual(if (helper) FsJob.State.running else .failed, job.state);
+
+        var cl = Client{ .allocator = t.allocator, .fd = -1, .id = 1 };
+        defer cl.wbuf.deinit(t.allocator);
+        fsJobOp(&d, &cl, .{ .op = "job_cancel", .job = id, .req = 1 });
+        _ = c.usleep(50_000);
+        try t.expectEqual(if (helper) pid else 0, c.waitpid(pid, null, c.WNOHANG));
+    }
 }
 
 test "a resumed copy continues the newest failed attempt that left a stage, whatever its policy" {
