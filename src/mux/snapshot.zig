@@ -177,6 +177,7 @@ const field_policy = [_]struct { name: []const u8, class: FieldClass }{
 
     .{ .name = "current_link_id", .class = .carried },
     .{ .name = "next_link_id", .class = .carried },
+    .{ .name = "link_keys", .class = .transient },
     .{ .name = "links", .class = .carried },
     // IME preedit and the bell timestamp belong to the local frame.
     .{ .name = "preedit_text", .class = .transient },

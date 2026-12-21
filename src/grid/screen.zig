@@ -27,6 +27,10 @@ const glyph_protocol = @import("../parser/glyph_protocol.zig");
 
 pub const CMD_ZONE_CAP = 64;
 
+/// Longest OSC 8 target kept; every id can hold one, and each snapshot
+/// carries them all.
+const LINK_URI_CAP = 8 * 1024;
+
 /// How many OSC 133 prompt rows are remembered.
 const PROMPT_MARK_CAP = 256;
 
@@ -343,6 +347,9 @@ pub const Screen = struct {
     current_link_id: u8 = 0,
     next_link_id: u8 = 1,
     links: std.AutoHashMap(u8, []u8),
+    /// `linkKey` per link id, so a repeated link reuses its id. 0 = not
+    /// known (free, or restored from a snapshot, which has no `id=`).
+    link_keys: [256]u64 = @splat(0),
 
     /// IME preedit (composition-in-progress). UTF-8, owned. Empty
     /// when no composition active. Renderer overlays at cursor.
@@ -3272,10 +3279,22 @@ pub const Screen = struct {
         // Empty URI = end of link.
         const semi = std.mem.indexOfScalar(u8, params, ';');
         const uri = if (semi) |s| params[s + 1 ..] else params;
-        if (uri.len == 0) {
-            self.current_link_id = 0;
+        // A link that cannot be kept leaves its text unlinked, never
+        // linked to the target before it.
+        self.current_link_id = 0;
+        if (uri.len == 0 or uri.len > LINK_URI_CAP) return;
+
+        // Ids are a byte wide: one per open would soon hand an id still
+        // on screen to another target.
+        const key = linkKey(if (semi) |s| params[0..s] else "", uri);
+        for (self.link_keys, 0..) |k, id| {
+            if (k != key) continue;
+            const known = self.links.get(@intCast(id)) orelse continue;
+            if (!std.mem.eql(u8, known, uri)) continue;
+            self.current_link_id = @intCast(id);
             return;
         }
+
         const owned = self.allocator.dupe(u8, uri) catch return;
         if (self.next_link_id == 0) self.next_link_id = 1;
         const id = self.next_link_id;
@@ -3285,9 +3304,22 @@ pub const Screen = struct {
             self.allocator.free(owned);
             return;
         };
+        self.link_keys[id] = key;
         self.next_link_id +%= 1; // wraps from 255 → 1 (we set 0 → 1 above)
         if (self.next_link_id == 0) self.next_link_id = 1;
         self.current_link_id = id;
+    }
+
+    /// What makes two OSC 8 opens one link: the same target under the
+    /// same explicit `id=`, or both without one. Never 0.
+    fn linkKey(params: []const u8, uri: []const u8) u64 {
+        var explicit: []const u8 = "";
+        var it = std.mem.splitScalar(u8, params, ':');
+        while (it.next()) |param| {
+            if (std.mem.startsWith(u8, param, "id=")) explicit = param["id=".len..];
+        }
+        const id_hash = std.hash.Wyhash.hash(0, explicit);
+        return std.hash.Wyhash.hash(id_hash, uri) | 1;
     }
 
     /// Look up the URI for a cell's link_id (from Cell.reserved).

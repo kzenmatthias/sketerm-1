@@ -791,3 +791,44 @@ test "ill-formed UTF-8 prints U+FFFD whole or split across reads" {
         }
     }
 }
+
+test "OSC 8: a repeated link keeps its id, so older links keep their target" {
+    var h = try Harness.init(std.testing.allocator, 40, 4);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b]8;;https://first.example\x07a\x1b]8;;\x07\r\n");
+    const first = h.screen.cellAt(0, 0).reserved;
+    // More opens than there are ids, over two targets.
+    for (0..300) |_| {
+        h.feed("\x1b]8;;https://b.example\x07b\x1b]8;;\x07");
+        h.feed("\x1b]8;;https://c.example\x07c\x1b]8;;\x07\x1b[2;1H");
+    }
+    try std.testing.expectEqualStrings("https://first.example", h.screen.linkUri(first).?);
+    try std.testing.expectEqual(@as(usize, 3), h.screen.links.count());
+}
+
+test "OSC 8: links with different id= stay apart, the same id= rejoins" {
+    var h = try Harness.init(std.testing.allocator, 40, 2);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b]8;id=x;https://a\x07a\x1b]8;id=y;https://a\x07b\x1b]8;;https://a\x07c\x1b]8;id=x;https://a\x07d\x1b]8;id=x;https://b\x07e");
+    const x = h.screen.cellAt(0, 0).reserved;
+    const y = h.screen.cellAt(0, 1).reserved;
+    const none = h.screen.cellAt(0, 2).reserved;
+    try std.testing.expect(x != y and y != none and x != none);
+    try std.testing.expectEqual(x, h.screen.cellAt(0, 3).reserved);
+    // The same id= on another target is another link.
+    try std.testing.expect(h.screen.cellAt(0, 4).reserved != x);
+    try std.testing.expectEqualStrings("https://b", h.screen.linkUri(h.screen.cellAt(0, 4).reserved).?);
+}
+
+test "OSC 8: an oversized target links nothing" {
+    var h = try Harness.init(std.testing.allocator, 40, 2);
+    defer h.deinit();
+    h.arm();
+    const uri = "https://e/" ++ @import("../util/repeat.zig").repeat("x", 9000);
+    h.feed("\x1b]8;;https://ok\x07a\x1b]8;;" ++ uri ++ "\x07b");
+    try std.testing.expect(h.screen.cellAt(0, 0).reserved != 0);
+    try std.testing.expectEqual(@as(u8, 0), h.screen.cellAt(0, 1).reserved);
+    try std.testing.expectEqual(@as(usize, 1), h.screen.links.count());
+}
