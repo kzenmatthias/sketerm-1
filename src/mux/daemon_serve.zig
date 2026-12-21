@@ -748,6 +748,44 @@ test "attach after a fast exit preserves negotiated identity and final screen or
     }
 }
 
+test "a resize drag queues no more than a backlog and ends on the final size" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try a.create(Daemon);
+    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
+    defer d.deinit();
+    const s = try d.spawnSession(.{ .name = "drag", .argv = &.{"/bin/cat"}, .local = true, .rows = 50, .cols = 300 });
+    try d.sessions.append(a, s);
+    var batch = d.ingestBegin(s);
+    for (0..4000) |_| dmod.ingestBytes(s, &batch, "line\r\n");
+    d.ingestFinish(s, &batch, true);
+    const viewer = try testClient(d, 1);
+    const sender = try testClient(d, 2);
+    for ([_]*Client{ viewer, sender }) |cl|
+        d.attachClientToSession(cl, s, .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 0, .identity_first = false }, "test");
+
+    var rz: [4]u8 = undefined;
+    std.mem.writeInt(u16, rz[0..2], 50, .little);
+    for (0..60) |step| {
+        std.mem.writeInt(u16, rz[2..4], @intCast(299 - step), .little);
+        handleFrame(d, sender, .{ .ftype = .resize, .payload = &rz });
+    }
+    for ([_]*Client{ viewer, sender }) |cl| {
+        try t.expect(!cl.dead);
+        try t.expect(cl.queuedBytes() < (8 << 20) + wire.MAX_SEND_FRAME);
+        cl.wbuf.clearRetainingCapacity();
+    }
+    // Once drained, one snapshot brings each to the size the drag ended on.
+    try d.tick(0);
+    for ([_]*Client{ viewer, sender }) |cl| {
+        const p = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(wire.FrameType.snapshot, p.frame.ftype);
+        const body = (try snapshot.peelEnvelope(p.frame.payload)).body;
+        try t.expectEqual(@as(u16, 240), std.mem.readInt(u16, body[4..6], .little));
+        cl.wbuf.clearRetainingCapacity();
+    }
+}
+
 test "a view-only client cannot type into, paste into or resize a terminal session" {
     const t = std.testing;
     const a = t.allocator;

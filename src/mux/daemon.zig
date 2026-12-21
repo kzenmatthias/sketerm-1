@@ -6172,9 +6172,13 @@ pub const Daemon = struct {
         }
     }
 
+    /// Snapshot every viewer of `s`. One that has not read the last few yet
+    /// gets a single snapshot once it drained: a resize drag queued a full
+    /// scrollback per step, past what `MAX_WBUF` lets a client owe.
     pub fn broadcastSnapshot(self: *Daemon, s: *Session) void {
         for (self.clients.items) |cl| {
-            if (terminalViewer(cl, s)) self.queueSnapshot(cl, s);
+            if (!terminalViewer(cl, s)) continue;
+            if (cl.queuedBytes() > Client.EVENTS_BACKLOG) cl.needs_resync = true else self.queueSnapshot(cl, s);
         }
     }
 
