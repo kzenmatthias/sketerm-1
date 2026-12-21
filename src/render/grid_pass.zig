@@ -822,15 +822,8 @@ pub const GridPass = struct {
                     if (end_col <= start_col) continue;
                     const y: f32 = pad + @as(f32, @floatFromInt(visible_row)) * ch;
 
-                    // Quick bidi check on this row.
-                    var row_has_bidi = false;
-                    if (self.enable_bidi) {
-                        const cells = screen.lineCellsAt(sr) orelse &.{};
-                        for (cells) |cl| if (cl.rune > 0x7F) {
-                            row_has_bidi = true;
-                            break;
-                        };
-                    }
+                    // The rows `logicalToVisualCol` can reorder.
+                    const row_has_bidi = self.enable_bidi and rowNeedsBidi(screen.lineCellsAt(sr) orelse &.{});
 
                     if (!row_has_bidi) {
                         const x: f32 = pad + @as(f32, @floatFromInt(@max(0, start_col))) * cw;
@@ -1989,6 +1982,33 @@ test "failed-command ticks mark the zones still in the buffer and only those" {
     std.mem.sort(i32, ticks.items, {}, std.sort.asc(i32));
     const swapped = screen.rowForLineId(ids[3].id).?;
     try testing.expectEqualSlices(i32, &.{ -6, swapped, 2 }, ticks.items);
+}
+
+test "only a reordered row draws its selection cell by cell" {
+    var pool = try StylePool.init(testing.allocator);
+    defer pool.deinit();
+    var atlas: Atlas = undefined;
+    atlas.cell_w = 8;
+    atlas.cell_h = 16;
+    atlas.ascent = 12;
+    atlas.pages = @splat(.{});
+    // Wide text shows where it is stored, so one quad covers it.
+    const cases = [_]struct { cp: u32, quads: usize }{ .{ .cp = 0x4E2D, .quads = 1 }, .{ .cp = 0x05D0, .quads = 4 } };
+    for (cases) |case| {
+        const screen = try Screen.init(testing.allocator, &pool, 8, 1);
+        defer screen.deinit();
+        screen.cursor_visible = false;
+        var gp = GridPass.init(testing.allocator);
+        defer gp.deinit();
+        // The row's own glyphs need a font: cache it while still blank.
+        try gp.buildVertices(screen, &pool, &atlas, false, true, &.{true});
+        const plain = gp.vbuf.items.len;
+        for (0..4) |_| screen.printCp(case.cp);
+        screen.selection.start(0, 0, .normal);
+        screen.selection.extend(0, 4);
+        try gp.buildVertices(screen, &pool, &atlas, false, false, &.{false});
+        try testing.expectEqual(plain + 6 * case.quads, gp.vbuf.items.len);
+    }
 }
 
 test "a failed atlas rebuild cannot cache a partial overlay on the next idle frame" {
