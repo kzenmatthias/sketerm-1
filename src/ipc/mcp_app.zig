@@ -5982,8 +5982,8 @@ test "screenshot_app path writes a full-resolution PNG and inline:false skips th
     }
     const app_tools = @import("mcp_app.zig");
     const path = try std.fmt.allocPrint(arena, "/tmp/sketerm-mcp-shot-test-{d}.png", .{c.getpid()});
-    defer _ = c.unlink(path.ptr);
     const pathz_ = try arena.dupeSentinel(u8, path, 0);
+    defer _ = c.unlink(pathz_.ptr);
     _ = c.unlink(pathz_.ptr);
     const args = try std.fmt.allocPrint(arena, "{{\"app\":1,\"window\":1,\"path\":\"{s}\",\"inline\":false}}", .{path});
     const result = try app_tools.appTool(arena, .screenshot_app, try parseTestValue(arena, args));

@@ -947,19 +947,7 @@ test "storage.local answers immediately and writes once the window passes" {
     var tmpl = "/tmp/sketerm-webext-storage-XXXXXX".*;
     const base_z = c.mkdtemp(&tmpl) orelse return error.SkipZigTest;
     const base = std.mem.span(@as([*:0]u8, @ptrCast(base_z)));
-    defer {
-        var zbuf: [512:0]u8 = undefined;
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/webext/storage@sketerm.test/storage.json", .{base}, 0)) |p| {
-            _ = c.unlink(p.ptr);
-        } else |_| {}
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/webext/storage@sketerm.test", .{base}, 0)) |p| {
-            _ = c.rmdir(p.ptr);
-        } else |_| {}
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/webext", .{base}, 0)) |p| {
-            _ = c.rmdir(p.ptr);
-        } else |_| {}
-        _ = c.rmdir(base_z);
-    }
+    defer pathz.removeTree(base);
 
     const data_dir = try std.fmt.allocPrint(t.allocator, "{s}/webext", .{base});
     var host = Host{ .gpa = t.allocator, .data_dir = data_dir };
@@ -1045,17 +1033,7 @@ test "an extension torn down inside the window still writes its store" {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/webext/flush@sketerm.test/storage.json", .{base});
     var path_z_buf: [512:0]u8 = undefined;
     const path_z = try std.fmt.bufPrintSentinel(&path_z_buf, "{s}", .{path}, 0);
-    defer {
-        var zbuf: [512:0]u8 = undefined;
-        _ = c.unlink(path_z.ptr);
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/webext/flush@sketerm.test", .{base}, 0)) |p| {
-            _ = c.rmdir(p.ptr);
-        } else |_| {}
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/webext", .{base}, 0)) |p| {
-            _ = c.rmdir(p.ptr);
-        } else |_| {}
-        _ = c.rmdir(base_z);
-    }
+    defer pathz.removeTree(base);
 
     const data_dir = try std.fmt.allocPrint(t.allocator, "{s}/webext", .{base});
     {
