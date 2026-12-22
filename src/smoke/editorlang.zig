@@ -396,7 +396,10 @@ pub fn paletteQuery(allocator: std.mem.Allocator, app: *appdrive.App, kbd: ?u32,
     // a fraction of one.
     const FILTERED: f64 = 1.0;
     app.typeText(kbd, label) catch return "typing the palette query failed";
-    if (!app.waitChangeSince(win_id, &ref2, 8_000, FILTERED, null)) return "the palette never filtered down to the typed query";
+    if (!app.waitChangeSince(win_id, &ref2, 8_000, FILTERED, null)) {
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-palette-FAIL.png");
+        return "the palette never filtered down to the typed query (zig-out/smoke-e2e-palette-FAIL.png)";
+    }
     if (platform.is_macos) {
         // The GTK preload is Linux-only.
         _ = app.waitVisualSettle(win_id, 1_000, 8_000, 0.002, null);
