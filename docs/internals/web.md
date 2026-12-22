@@ -1245,6 +1245,46 @@ over, and both are measured, not assumed:
   quietly ran with no profile of its own. Nothing above the log said
   so; it was found by writing a cookie in a container and looking for
   it afterwards.
+- **A saved profile opens when the engine says so, and its views wait for
+  that.** CEF opens a profile with a cache path asynchronously, and
+  `cef_browser_host_create_browser_sync` answers null in it until
+  `on_request_context_initialized`: 6 to 10 ms after `create_context`
+  returned on a quiet machine, 125 ms measured under load, and as long as
+  the disk takes when it is slow. `Host.profileOpening(id)` is that fact. A
+  throwaway context never touches the disk and is usable at once.
+  - The SERVER waits, never the helper loop. `xlateIn`, where every
+    inbound id passes, asks `Server.mustQueue`: the `view_create*` that
+    names an opening profile is parked (`Conn.parked`, whole frames in the
+    order they came), and so is every later frame of that connection that
+    names the view or the profile, a wrapped `sem_request` included.
+    Everything else is served meanwhile, on that connection and on every
+    other. `resumeParked` runs after each pump and serves what was parked
+    through the same `dispatchFrames`.
+  - A view waits `PROFILE_OPEN_WAIT_MS` (10 s) from its own creation. Then
+    its creation is let through and `createViewFull` refuses it with
+    `ev_view_create_failed`: "the saved profile was still opening after
+    10 s". The context stays: the profile may open yet, and a later view
+    in it then works.
+  - What this replaced slept in `createViewFull`, 300 ms at a time and up
+    to 1.5 s, with every client and view standing still, and then refused
+    the view. It did so for every profile, the default one (context 0)
+    too, and its comment blamed "profile recovery" after a killed
+    predecessor. That was not seen. Measured on CEF 158, 2026-12-22, on 16
+    cores: the helper killed with `SIGKILL` at a random moment, its
+    successor started and asked for a page at once.
+    - A saved profile, 130 kills, part of them on a loaded machine: no
+      creation was refused once the callback had come.
+    - The default profile, its jar on disk in the instance's store, 120
+      kills under 24 to 60 busy processes: no creation was refused. It has
+      no entry in `Host.contexts` and nothing waits for it: the helper
+      listens only after `cef_initialize` has returned.
+    - Not measured: a routed browser's default profile, an untrusted
+      helper, macOS.
+
+    So a null is a real failure, in any profile, and is not retried.
+  - Smoke-web stage sp holds an opening back without a switch in the
+    helper: the profile's `Preferences` file is a FIFO, which the engine's
+    reader blocks on until the rig writes `{}` to it.
 - **Reference ownership across the C API, in BOTH directions: every
   ref-counted struct that crosses the boundary carries exactly one
   reference owned by the RECEIVER.** This is what CEF's translator

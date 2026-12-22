@@ -3309,6 +3309,14 @@ pub const SemRequest = struct {
     request: u32,
     kind: u8,
     payload: Text,
+
+    /// The view the wrapped request names. Every semantic request starts
+    /// with it, so it can be known without decoding one per kind. Zero for
+    /// a payload too short to hold any.
+    pub fn view(self: SemRequest) u32 {
+        const bytes = self.payload.s;
+        return if (bytes.len < 4) 0 else std.mem.readInt(u32, bytes[0..4], .little);
+    }
 };
 
 /// Correlated wrapper around one existing helper-to-client semantic
@@ -5918,6 +5926,9 @@ fn optionalFrom(comptime T: type) usize {
 // ---------------------------------------------------------------------
 
 pub const Frame = struct { tag: Tag, payload: []const u8 };
+
+/// What precedes a frame's payload: its u32 length and its tag.
+pub const FRAME_HEADER = 5;
 
 /// Length-prefix framer over an accumulated byte stream.
 ///

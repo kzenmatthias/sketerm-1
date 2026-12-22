@@ -1372,6 +1372,12 @@ owns and names.
   `contexts-fail-closed` helper capabilities, an open store, and no
   `ev_view_create_failed` for the new view. There is no shared-jar
   fallback, ever; a refusal opens nothing.
+- **A profile that opens slowly is waited for.** The engine reads a
+  profile from disk before it can show a page in it. A new view waits for
+  that up to 10 s without holding up other views, and is then refused with
+  "the saved profile was still opening after 10 s"; the profile goes on
+  opening, so asking again can work. A `web_open` whose own `timeout_ms`
+  ends first answers as for any page that is still loading.
 - **Reset retires the id.** The entry is dropped and the jar removed, so
   the next use mints a fresh id and a fresh directory; a half-failed
   removal can never come back as that profile's cookies. Orphan jars

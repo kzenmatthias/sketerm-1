@@ -74,7 +74,9 @@ pub fn flushProfileStores(self: *Host, token: u32, conn: u32) void {
         if (flushOne(mgr)) outstanding += 1;
     }
     for (self.contexts.items) |ctx| {
-        if (ctx.ephemeral) continue;
+        // A profile still opening has nothing to write yet, and would
+        // leave the flush unanswered until it is open.
+        if (ctx.ephemeral or ctx.opening) continue;
         const get = ctx.rc.get_cookie_manager orelse continue;
         const mgr: *cef.cef_cookie_manager_t = get(ctx.rc, null) orelse continue;
         defer release(&mgr.base);

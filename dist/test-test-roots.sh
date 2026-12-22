@@ -71,7 +71,7 @@ cef_count=0
 while IFS= read -r module; do
     case "$module" in
         # CEF types are legal only in the opt-in browser-helper test root.
-        web/cefhost.zig|web/cefhost/*)
+        web/cefhost.zig|web/cefhost/*|web/server.zig)
             class=cef
             ;;
         # Deliberate GTK-free model/data exceptions under ui/.

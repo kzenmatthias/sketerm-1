@@ -167,12 +167,6 @@ const FrameMap = []align(std.heap.page_size_min) u8;
 /// Wraps fallible browser-spawn calls so CEF-gated tests can inject failures without starting the engine.
 const BrowserSpawnOps = struct {
     ctx: ?*anyopaque = null,
-    /// Times a refused browser create is retried (pumping CEF between
-    /// attempts) before the DESCRIBED refusal is posted. Non-zero only
-    /// for the system ops: the transient being absorbed is CEF's
-    /// profile recovery after a predecessor's SIGKILL, which injected
-    /// test ops do not have.
-    create_retries: u32 = 0,
     create_browser: *const fn (?*anyopaque, *Host, *View, []const u8) ?*cef.cef_browser_t = Host.createBrowserSystem,
     create_memfd: *const fn (?*anyopaque) ?c_int = Host.createMemfdSystem,
     truncate: *const fn (?*anyopaque, c_int, usize) bool = Host.truncateSystem,
@@ -180,7 +174,7 @@ const BrowserSpawnOps = struct {
     announce: *const fn (?*anyopaque, *Host, *View, c_int) anyerror!void = Host.announceBufferSystem,
 };
 
-const system_browser_spawn_ops: BrowserSpawnOps = .{ .create_retries = 5 };
+const system_browser_spawn_ops: BrowserSpawnOps = .{};
 
 /// Wraps the one engine call `contextCreate` makes, so CEF-gated tests can
 /// drive its refusal and rollback paths without starting the engine.
@@ -191,6 +185,11 @@ const ContextCreateOps = struct {
 };
 
 const system_context_create_ops: ContextCreateOps = .{};
+
+/// How long a view waits for the saved profile it was asked for in
+/// (`Host.profileOpening`) before it is refused.
+pub const PROFILE_OPEN_WAIT_MS: i64 = 10_000;
+const profile_opening_msg = std.fmt.comptimePrint("the saved profile was still opening after {d} s", .{@divExact(PROFILE_OPEN_WAIT_MS, 1000)});
 
 /// Cap on damage rects forwarded per paint; beyond it a single
 /// full-view rect is cheaper than the bookkeeping.
@@ -1397,10 +1396,13 @@ pub const Host = struct {
 
     /// A live identity context: our owned reference to the engine's
     /// request context, keyed by the client's id.
-    const Ctx = struct {
+    pub const Ctx = struct {
         id: u32,
         rc: *cef.cef_request_context_t,
         ephemeral: bool,
+        /// A saved profile the engine is still reading from disk
+        /// (`profileOpening`).
+        opening: bool = false,
         /// Creating connection (multi-client), 0 without a router.
         owner: u32 = 0,
         /// Untrusted mode: the one view this context was dedicated to; never released, so a jar is never reused.
@@ -1478,6 +1480,32 @@ pub const Host = struct {
             if (ctx.id == id) return ctx.rc;
         }
         return null;
+    }
+
+    /// Whether `id` names a saved profile the engine has not opened yet.
+    ///
+    /// CEF opens a profile with a cache path asynchronously and refuses
+    /// every browser in it until `on_request_context_initialized`. That
+    /// takes milliseconds or, on a loaded machine, seconds. A profile
+    /// whose helper was killed opened in the same way and refused nothing
+    /// afterwards, and neither did the default profile (0), which is not
+    /// in `contexts` (what was measured: "A saved profile opens when" in
+    /// `docs/internals/web.md`). The server keeps a view's creation
+    /// back meanwhile (`Conn.parked`); one that reaches the host all the
+    /// same is refused by name, never handed to an engine that would
+    /// answer it with a bare null.
+    pub fn profileOpening(self: *const Host, id: u32) bool {
+        for (self.contexts.items) |ctx| {
+            if (ctx.id == id) return ctx.opening;
+        }
+        return false;
+    }
+
+    /// The engine finished opening `rc`'s profile.
+    fn profileOpened(self: *Host, rc: *cef.cef_request_context_t) void {
+        for (self.contexts.items) |*ctx| {
+            if (ctx.opening and sameRequestContext(ctx.rc, rc)) ctx.opening = false;
+        }
     }
 
     /// The request context a view's browser must be created in.
@@ -1590,6 +1618,8 @@ pub const Host = struct {
             .id = req.id,
             .rc = rc,
             .ephemeral = req.ephemeral != 0,
+            // The engine posts its answer, so it cannot have come yet.
+            .opening = settings.cache_path.length != 0,
             // A persisted context (id below the partition line) is
             // ENGINE-GLOBAL: its id came from the one profile store
             // this engine serves, other connections may name it to
@@ -1919,6 +1949,10 @@ pub const Host = struct {
             });
             return;
         }
+        if (self.profileOpening(req.context)) {
+            self.post(proto.EvViewCreateFailed{ .view = req.view, .context = req.context, .reason = profile_opening_msg });
+            return;
+        }
         if (host_icpt.policyRefusedView(req.view)) {
             self.post(proto.EvViewCreateFailed{ .view = req.view, .context = req.context, .reason = "network policy table is full; this view was refused its policy" });
             return;
@@ -1931,43 +1965,18 @@ pub const Host = struct {
         // registerView transferred ownership to Host.views. From here on
         // every failure leaves cleanup to that owner, never to spawnBrowser.
         errdefer self.destroyView(v.id);
-        // CEF refuses a browser TRANSIENTLY while a persistent profile a
-        // SIGKILLed predecessor held is still in recovery (reproduced in
-        // every third focused smoke run once engines began surviving
-        // kills). Deterministic bring-up is this engine's contract now:
-        // pump CEF and retry briefly, and only a refusal that outlasts
-        // the budget becomes a DESCRIBED failure — never a cut
-        // connection, which blamed the client with a bare ECONNRESET.
-        var attempt: u32 = 0;
-        while (true) : (attempt += 1) {
-            const spawned: bool = if (self.spawnBrowserWith(v, initial_url, ops)) |_| true else |err| switch (err) {
-                error.BrowserCreateFailed => false,
-                error.EmulationRefused => {
-                    self.failView(v.id, "could not register or submit media emulation before initial navigation");
-                    return;
-                },
-                else => return err,
-            };
-            if (spawned) {
-                self.observeViewPresent(v);
-                return;
-            }
-            if (attempt >= ops.create_retries) break;
-            var pumps: u32 = 0;
-            while (pumps < 10) : (pumps += 1) {
-                pump();
-                _ = c.usleep(30_000);
-            }
-        }
-        std.debug.print("sketerm-web: browser create failed for view {d} (context {d}) after retries\n", .{ v.id, v.context });
-        const view_id = v.id;
-        const ctx_id = v.context;
-        self.destroyView(view_id);
-        self.post(proto.EvViewCreateFailed{
-            .view = view_id,
-            .context = ctx_id,
-            .reason = "the engine could not create a browser (transient engine condition; retry)",
-        });
+        // A refusal by the engine is a DESCRIBED failure, never a cut
+        // connection. It is not retried: the one passing refusal ever
+        // seen was that of a profile still opening (`profileOpening`).
+        self.spawnBrowserWith(v, initial_url, ops) catch |err| switch (err) {
+            error.BrowserCreateFailed => {
+                std.debug.print("sketerm-web: browser create failed for view {d} (context {d})\n", .{ v.id, v.context });
+                return self.failView(v.id, "the engine could not create a browser");
+            },
+            error.EmulationRefused => return self.failView(v.id, "could not register or submit media emulation before initial navigation"),
+            else => return err,
+        };
+        self.observeViewPresent(v);
     }
 
     /// Construct a view and transfer ownership only after it is in the list.
@@ -5526,11 +5535,9 @@ test "view construction system failures release one owned view" {
 }
 
 test "a refused browser create is a DESCRIBED failure, never an error or a kept view" {
-    // The engine absorbs CEF's transient refusals itself (retry budget
-    // on the SYSTEM ops); a refusal that outlasts the budget posts
-    // `ev_view_create_failed` and destroys the registered view — it
-    // does NOT error, which used to cut the whole connection with a
-    // bare ECONNRESET for an engine-side condition.
+    // A refusal posts `ev_view_create_failed` and destroys the registered
+    // view — it does NOT error, which used to cut the whole connection
+    // with a bare ECONNRESET for an engine-side condition.
     var out = proto.Outbox.init(std.testing.allocator);
     defer out.deinit();
     defer ViewConstructionTest.closeOutboxFds(&out);
@@ -5540,8 +5547,8 @@ test "a refused browser create is a DESCRIBED failure, never an error or a kept 
     const prior = try host.registerView(ViewConstructionTest.req(51, 0));
     var injected = ViewConstructionTest{ .failure = .browser, .seed_semantic = true };
     var spawn_ops = injected.ops();
-    // Exhausting the retry budget is the point of this test, and the
-    // engine prints a diagnostic when it happens — see StderrHush.
+    // The refusal is the point of this test, and the engine prints a
+    // diagnostic when it happens — see StderrHush.
     {
         const hush = ViewConstructionTest.StderrHush.begin();
         defer hush.end();
@@ -6728,6 +6735,82 @@ test "an accepted context is released exactly once, by its destroy" {
     try std.testing.expectEqual(@as(usize, 0), host.contexts.items.len);
 }
 
+test "no browser is asked for in a saved profile until the engine says that it is open" {
+    const t = std.testing;
+    const Engine = struct {
+        /// Balance of the references our code takes and gives back.
+        var refs: isize = 0;
+        fn add(_: [*c]cef.cef_base_ref_counted_t) callconv(.c) void {
+            refs += 1;
+        }
+        fn rel(_: [*c]cef.cef_base_ref_counted_t) callconv(.c) c_int {
+            refs -= 1;
+            return 0;
+        }
+        fn same(a: [*c]cef.cef_request_context_t, b: [*c]cef.cef_request_context_t) callconv(.c) c_int {
+            defer _ = rel(&b.*.base.base);
+            return @intFromBool(a == b);
+        }
+        fn create(ctx: ?*anyopaque, _: *const cef.cef_request_context_settings_t) ?*cef.cef_request_context_t {
+            const rc: *cef.cef_request_context_t = @ptrCast(@alignCast(ctx.?));
+            rc.* = std.mem.zeroes(cef.cef_request_context_t);
+            rc.base.base.add_ref = add;
+            rc.base.base.release = rel;
+            rc.is_same = same;
+            refs += 1;
+            return rc;
+        }
+        /// The engine's callback; it carries one reference.
+        fn opened(rc: *cef.cef_request_context_t) void {
+            refs += 1;
+            onRequestContextInitialized(null, rc);
+        }
+    };
+    Engine.refs = 0;
+    var out = proto.Outbox.init(t.allocator);
+    defer out.deinit();
+    defer ViewConstructionTest.closeOutboxFds(&out);
+    {
+        var host = Host.init(t.allocator, &out);
+        defer host.deinit();
+        g_host = &host;
+        defer g_host = null;
+
+        // What never touches the disk is usable at once: a throwaway
+        // identity, and a named one on a helper without a profile store.
+        var rcs: [4]cef.cef_request_context_t = undefined;
+        host.contextCreateWith(.{ .id = 4, .ephemeral = 0, .name = "nostore", .proxy = "" }, &.{ .ctx = &rcs[0], .create = Engine.create });
+        host.profile_dir = "/profiles";
+        host.contextCreateWith(.{ .id = 7, .ephemeral = 1, .name = "", .proxy = "" }, &.{ .ctx = &rcs[1], .create = Engine.create });
+        host.contextCreateWith(.{ .id = 5, .ephemeral = 0, .name = "kept", .proxy = "" }, &.{ .ctx = &rcs[2], .create = Engine.create });
+        host.contextCreateWith(.{ .id = 6, .ephemeral = 0, .name = "other", .proxy = "" }, &.{ .ctx = &rcs[3], .create = Engine.create });
+        for ([_]struct { u32, bool }{ .{ 0, false }, .{ 4, false }, .{ 7, false }, .{ 5, true }, .{ 6, true }, .{ 99, false } }) |row|
+            try t.expectEqual(row[1], host.profileOpening(row[0]));
+
+        // Asked too early it is refused by name, without the engine.
+        var injected: ViewConstructionTest = .{};
+        var spawn_ops = injected.ops();
+        try host.createViewAtWith(ViewConstructionTest.req(9, 5), "", &spawn_ops);
+        try t.expectEqual(@as(usize, 0), injected.browser_calls);
+        var reader = proto.Reader.init(out.front().?.bytes);
+        const failure = try proto.decode(proto.EvViewCreateFailed, (try reader.next()).?.payload);
+        try t.expectEqual(@as(u32, 5), failure.context);
+        try t.expectEqualStrings("the saved profile was still opening after 10 s", failure.reason);
+
+        // One profile's answer opens that profile only.
+        Engine.opened(&rcs[2]);
+        try t.expect(!host.profileOpening(5));
+        try t.expect(host.profileOpening(6));
+        try host.createViewAtWith(ViewConstructionTest.req(9, 5), "", &spawn_ops);
+        try t.expectEqual(@as(usize, 1), injected.browser_calls);
+        // One that was let go meanwhile answers nobody.
+        host.contextDestroy(6);
+        Engine.opened(&rcs[3]);
+        try t.expect(!host.profileOpening(6));
+    }
+    try t.expectEqual(@as(isize, 0), Engine.refs);
+}
+
 test "a persistent jar directory is named by the id its OWNER minted" {
     // Multi-client windows the engine's context ids per connection, but
     // the jar directory is the CLIENT's durable profile store's own
@@ -6829,6 +6912,25 @@ pub const wreqAbandonExt = host_wreq.wreqAbandonExt;
 pub const wreqAbandonView = host_wreq.wreqAbandonView;
 pub const webrequestDeinit = host_wreq.webrequestDeinit;
 const onGetResourceRequestHandler = host_wreq.onGetResourceRequestHandler;
+
+/// UI thread, always from the message loop: see `Host.profileOpening`.
+fn onRequestContextInitialized(
+    _: [*c]cef.cef_request_context_handler_t,
+    context: [*c]cef.cef_request_context_t,
+) callconv(.c) void {
+    const rc: *cef.cef_request_context_t = context orelse return;
+    defer release(&rc.base.base);
+    if (g_host) |host| host.profileOpened(rc);
+}
+
+/// Whether both name one browser context. Pointers cannot say: libcef may
+/// wrap the same object anew each time it crosses. `is_same` consumes the
+/// reference it is passed.
+fn sameRequestContext(a: *cef.cef_request_context_t, b: *cef.cef_request_context_t) bool {
+    const f = a.is_same orelse return false;
+    addRef(&b.base.base);
+    return f(a, b) != 0;
+}
 
 fn onContextResourceRequestHandler(
     _: [*c]cef.cef_request_context_handler_t,
@@ -7582,6 +7684,7 @@ fn installHandlers() void {
     context_resource_handler = std.mem.zeroes(cef.cef_request_context_handler_t);
     context_resource_handler.base = staticBase(cef.cef_request_context_handler_t);
     context_resource_handler.get_resource_request_handler = onContextResourceRequestHandler;
+    context_resource_handler.on_request_context_initialized = onRequestContextInitialized;
 
     resource_request_handler = std.mem.zeroes(cef.cef_resource_request_handler_t);
     resource_request_handler.base = staticBase(cef.cef_resource_request_handler_t);

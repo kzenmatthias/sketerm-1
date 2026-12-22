@@ -314,6 +314,10 @@ H.264/AAC) while the distro build enables them.
   keeps smoke-web 26s (nothing direct from process start) and 26p (a saved
   profile on a route) green; what they cannot see is in "Cookies and site
   data".
+- **The helper loop never sleeps for the engine.** One loop serves every
+  client and view. What has to wait for an engine callback is parked and
+  resumed when it comes (`Conn.parked` for a saved profile that is still
+  opening), with a deadline and an error that names the cause.
 - **A refused main document must reach `recordNavigationRefusal`.** The
   engine reports it as ERR_ABORTED, which means nothing by itself, so a
   new path that cancels one without recording it leaves the client waiting

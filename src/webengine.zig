@@ -26,6 +26,7 @@ pub const std_options: @import("std").Options = blk: {
 
 test {
     _ = @import("web/cefhost.zig");
+    _ = @import("web/server.zig");
     _ = @import("web/cefhost/semlayer.zig");
     _ = @import("web/cefhost/intercept.zig");
     _ = @import("web/cefhost/downloads.zig");

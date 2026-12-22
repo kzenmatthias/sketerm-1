@@ -9264,33 +9264,133 @@ fn spawnHelperArgs(exe: [*:0]const u8, sock: [*:0]const u8, cache: [*:0]const u8
 }
 
 /// View 1 in `ctx_id`, navigated to `url`, waiting for a title with
-/// `prefix` — with ONE retry when the engine answers
-/// `ev_view_create_failed` instead. A predecessor SIGKILLed mid-write
-/// can leave the profile in recovery and CEF then refuses the FIRST
-/// browser transiently (reproduced ~1 in 3 focused runs); the refusal
-/// is described and a single retry succeeds, which is exactly the
-/// contract this helper pins.
+/// `prefix`. A refusal fails the stage, also in a profile whose helper was
+/// SIGKILLed with it open: a profile that opens slowly is waited for.
 fn openInProfile(cl: *Client, ctx_id: u32, url: []const u8, prefix: []const u8, comptime what: []const u8) void {
-    var attempt: u32 = 0;
-    while (true) : (attempt += 1) {
-        const fail_seq = cl.view_create_fail_seq;
-        cl.send(proto.ViewCreate{ .view = 1, .w = 320, .h = 240, .scale_x1000 = 1000, .context = ctx_id });
-        cl.send(proto.Navigate{ .view = 1, .url = url });
-        const d = nowMs() + 20_000;
-        var refused = false;
-        while (nowMs() < d) {
-            cl.pump(50);
-            if (std.mem.startsWith(u8, cl.titleSlice(), prefix)) return;
-            if (cl.view_create_fail_seq != fail_seq) {
-                refused = true;
-                break;
-            }
+    const fail_seq = cl.view_create_fail_seq;
+    cl.send(proto.ViewCreate{ .view = 1, .w = 320, .h = 240, .scale_x1000 = 1000, .context = ctx_id });
+    cl.send(proto.Navigate{ .view = 1, .url = url });
+    const d = nowMs() + 20_000;
+    while (nowMs() < d) {
+        cl.pump(50);
+        if (std.mem.startsWith(u8, cl.titleSlice(), prefix)) return;
+        if (cl.view_create_fail_seq != fail_seq) {
+            std.debug.print("smoke-web: {s}: refused: \"{s}\"\n", .{ what, cl.view_create_fail_reason[0..cl.view_create_fail_reason_len] });
+            fail(what ++ ": the browser was refused");
         }
-        if (!refused) fail(what ++ ": the page never reached its title");
-        if (attempt >= 1) fail(what ++ ": browser create refused twice (bring-up not deterministic)");
-        std.debug.print("smoke-web: NOTE {s}: browser create refused (\"{s}\"), retrying once\n", .{ what, cl.view_create_fail_reason[0..cl.view_create_fail_reason_len] });
-        _ = c.usleep(1_000_000);
     }
+    fail(what ++ ": the page never reached its title");
+}
+
+/// A saved profile whose opening this rig holds back: the engine reads the
+/// profile's settings first, and they are a pipe nobody wrote to yet. So
+/// the opening is the engine's own, only slow, with no switch in the
+/// helper for it.
+const SlowProfile = struct {
+    path: [160:0]u8 = undefined,
+    fd: c_int = -1,
+
+    /// Before the profile is asked for. `dir_name` is the helper's own
+    /// `<name>-<id>`.
+    fn prepare(self: *SlowProfile, cache: []const u8, dir_name: []const u8) void {
+        const dir = std.fmt.bufPrintSentinel(&self.path, "{s}/{s}", .{ cache, dir_name }, 0) catch fail("slow profile path");
+        mkdirZ(dir);
+        const file = std.fmt.bufPrintSentinel(&self.path, "{s}/{s}/Preferences", .{ cache, dir_name }, 0) catch fail("slow profile path");
+        if (c.mkfifo(file.ptr, 0o600) != 0) fail("slow profile: mkfifo");
+    }
+
+    /// The pipe opens for writing only once the engine is reading it.
+    fn waitReading(self: *SlowProfile, cl: *Client, comptime what: []const u8) void {
+        const deadline = nowMs() + 10_000;
+        while (true) {
+            self.fd = c.open(@as([*:0]const u8, &self.path), c.O_WRONLY | c.O_NONBLOCK | c.O_CLOEXEC);
+            if (self.fd >= 0) return;
+            if (nowMs() > deadline) fail(what ++ ": the engine never read the profile's settings, so nothing holds it back");
+            cl.pump(10);
+        }
+    }
+
+    fn release(self: *SlowProfile) void {
+        if (c.write(self.fd, "{}", 2) != 2) fail("slow profile: write");
+        _ = c.close(self.fd);
+        self.fd = -1;
+    }
+};
+
+/// A saved profile that opens slowly holds up its own views and nothing
+/// else: another view of the same client and another client's are served
+/// meanwhile. The view opens when the profile does, however long that took
+/// within ten seconds, and after them it is refused with the cause.
+fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/sp.sock", .{dir}, 0) catch fail("stage sp sock path");
+    var cache_buf: [96]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/sp-cache", .{dir}, 0) catch fail("stage sp cache path");
+    mkdirZ(cache);
+    var slow: SlowProfile = .{};
+    slow.prepare(cache, "slow-5");
+    var stuck: SlowProfile = .{};
+    stuck.prepare(cache, "stuck-6");
+
+    const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &.{"--ozone-platform=headless"});
+    g_pid = pid;
+    var a = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    a.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-sp-a" });
+    if (!a.waitSeq(&a.ack_proto, 0, 15_000)) fail("stage sp: handshake");
+    var b = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    b.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-sp-b" });
+    if (!b.waitSeq(&b.ack_proto, 0, 15_000)) fail("stage sp: second handshake");
+
+    const Rig = struct {
+        fn open(client: *Client, view: u32, context: u32, title: []const u8) void {
+            var buf: [96]u8 = undefined;
+            client.send(proto.ViewCreate{ .view = view, .w = 320, .h = 240, .scale_x1000 = 1000, .context = context });
+            client.send(proto.Navigate{ .view = view, .url = std.fmt.bufPrint(&buf, "data:text/html,<title>{s}</title>", .{title}) catch unreachable });
+        }
+    };
+    const t0 = nowMs();
+    a.send(proto.ContextCreate{ .id = 5, .ephemeral = 0, .name = "slow", .proxy = "" });
+    Rig.open(&a, 1, 5, "sp:slow");
+    a.send(proto.ContextCreate{ .id = 6, .ephemeral = 0, .name = "stuck", .proxy = "" });
+    Rig.open(&a, 2, 6, "sp:stuck");
+    Rig.open(&a, 3, 0, "sp:same client");
+    Rig.open(&b, 1, 0, "sp:other client");
+    if (!a.waitTitle("sp:same client", 10_000)) fail("stage sp: a view was not served while another one's profile was opening");
+    const same_ms = nowMs() - t0;
+    if (!b.waitTitle("sp:other client", 10_000)) fail("stage sp: another client was not served while a profile was opening");
+    const other_ms = nowMs() - t0;
+    slow.waitReading(&a, "stage sp");
+    stuck.waitReading(&a, "stage sp");
+
+    // Well past what a blind retry used to allow.
+    while (nowMs() < t0 + 4_000) a.pump(50);
+    if (a.view_create_fail_seq != 0) {
+        std.debug.print("smoke-web: stage sp: \"{s}\"\n", .{a.view_create_fail_reason[0..a.view_create_fail_reason_len]});
+        fail("stage sp: a view was refused while its profile was still opening");
+    }
+    slow.release();
+    const released = nowMs();
+    if (!a.waitTitle("sp:slow", 10_000)) fail("stage sp: the view did not open when its profile did");
+    std.debug.print("smoke-web: MEASURED stage sp: while a profile opens the same client's other view took {d} ms and another client's {d} ms; the waiting view had its page {d} ms after the profile was let go\n", .{ same_ms, other_ms, nowMs() - released });
+    pass("stage sp a slow profile holds up its own view only, which opens when the profile does");
+
+    if (!a.waitSeq(&a.view_create_fail_seq, 0, 12_000)) fail("stage sp: a view whose profile never opens was never answered");
+    const refused_ms = nowMs() - t0;
+    const reason = a.view_create_fail_reason[0..a.view_create_fail_reason_len];
+    if (a.view_create_fail_view != 2 or a.view_create_fail_context != 6 or !std.mem.eql(u8, reason, "the saved profile was still opening after 10 s")) {
+        std.debug.print("smoke-web: stage sp: view {d} \"{s}\"\n", .{ a.view_create_fail_view, reason });
+        fail("stage sp: the refusal does not name its cause");
+    }
+    if (refused_ms < 9_500 or refused_ms > 12_000) fail("stage sp: a view waits ten seconds for its profile");
+    stuck.release();
+    Rig.open(&a, 4, 6, "sp:late");
+    if (!a.waitTitle("sp:late", 10_000)) fail("stage sp: a profile that opened late does not serve a new view");
+    pass("stage sp a view whose profile does not open is refused after ten seconds, naming the cause");
+
+    b.teardown_allow_close = true;
+    b.deinit();
+    a.deinit();
+    reapHelperTimeout(pid, "stage sp teardown", 30_000);
 }
 
 /// Flush + linger (capabilities "flush-store" and `--linger-ms`, the
@@ -10405,6 +10505,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         runLifecycleStage(gpa, exe, dir);
         runNetChangeStage(gpa, exe, dir);
         runRefusedStage(gpa, exe, dir);
+        runSlowProfileStage(gpa, exe, dir);
         cleanup();
         if (gpa_state.deinit() == .leak) return 1;
         say("smoke-web: PASS (lifecycle only)");
@@ -13291,6 +13392,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     runFedcmStage(gpa, exe, dir);
     runEncodedStage(gpa, exe, dir);
     // ── Stage fl: flush + linger (broker-owned lifecycle) ─────────
+    runSlowProfileStage(gpa, exe, dir);
     runFlushLingerStage(gpa, exe, dir);
     // ── Stage 42: cross-instance cookie sync (two real helpers) ───
     runCookieSyncStage(gpa, exe, dir);

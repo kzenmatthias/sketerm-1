@@ -8,6 +8,7 @@
 const std = @import("std");
 const cef = @import("cef");
 const clock = @import("../../util/clock.zig");
+const reflect = @import("../../util/reflect.zig");
 const nowMs = clock.nowMs;
 const proto = @import("../protocol.zig");
 const semantic = @import("../semantic.zig");
@@ -430,6 +431,8 @@ pub fn mapDispatchView(self: *Host, id: u32) u32 {
 /// its view id is in the client's namespace — the socket edge only
 /// translates top-level frames. Map it here, through the router.
 pub fn innerReq(self: *Host, comptime T: type, payload: []const u8) !T {
+    // `proto.SemRequest.view` reads the view without knowing the kind.
+    comptime std.debug.assert(std.mem.eql(u8, reflect.fields(T)[0].name, "view"));
     var req = try proto.decode(T, payload);
     req.view = self.mapDispatchView(req.view);
     return req;

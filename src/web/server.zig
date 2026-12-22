@@ -92,6 +92,11 @@ const max_conns = 32;
 /// connection by `max_frame_backlog`, so this cap is the belt.
 const max_conn_backlog_bytes: usize = 64 * 1024 * 1024;
 
+/// Bytes a connection may send for views that wait for their profile
+/// (`Conn.parked`). A client that floods a view it cannot see yet is cut
+/// off, like one that stopped reading.
+const max_parked_bytes: usize = 16 * 1024 * 1024;
+
 /// Highest connection id the window arithmetic can namespace:
 /// `id * CONN_ID_WINDOW` must stay below `ENGINE_VIEW_BASE`. Ids are
 /// never reused, so this is a lifetime budget per engine, not a
@@ -263,6 +268,39 @@ const Conn = struct {
     inline_mode: bool = false,
     /// Marked by a read/flush failure; reaped at the end of the step.
     dead: bool = false,
+    /// The views whose creation waits for a saved profile to open, and the
+    /// frames that queue behind them: whole, in the order they came. Only
+    /// a frame that names such a view, or the profile it waits for, queues
+    /// (`mustQueue`). Everything else of this connection, and every other
+    /// connection, is served meanwhile, and the client sees no more than a
+    /// view that took longer to answer.
+    waiting: std.ArrayList(Waiting) = .empty,
+    parked: std.ArrayList(u8) = .empty,
+
+    /// Ids are engine-global, as `xlateIn` leaves them.
+    const Waiting = struct {
+        view: u32,
+        context: u32,
+        deadline_ms: i64,
+        /// Out of time: its creation is let through, and refused by the
+        /// host because the profile is still opening.
+        expired: bool = false,
+        /// Its creation is in `parked`. False only while `resumeParked`
+        /// serves those frames and has not come to it yet: a frame does
+        /// not queue behind a creation that was sent after it.
+        parked: bool = true,
+    };
+
+    /// Whether a frame that names `view` or `context` (zero: none) has to
+    /// queue behind a creation that waits.
+    fn queues(self: *const Conn, view: u32, context: u32) bool {
+        for (self.waiting.items) |w| {
+            if (!w.parked) continue;
+            if (view != 0 and w.view == view) return true;
+            if (context != 0 and w.context == context) return true;
+        }
+        return false;
+    }
 
     fn base(self: *const Conn) u32 {
         return self.id * proto.CONN_ID_WINDOW;
@@ -391,6 +429,8 @@ pub const Server = struct {
 
     fn freeConn(self: *Server, cn: *Conn) void {
         cn.in.deinit(self.gpa);
+        cn.waiting.deinit(self.gpa);
+        cn.parked.deinit(self.gpa);
         drainOutboxFds(&cn.out);
         cn.out.deinit();
         if (cn.fd >= 0) _ = c.close(cn.fd);
@@ -654,7 +694,7 @@ pub const Server = struct {
             // Already holding something: the answer arrives through
             // CEF's message loop, which only turns when we pump.
             (if (wreq_spin) 0 else wreq_timeout_ms)
-        else if (self.host.viewCount() > 0)
+        else if (self.host.viewCount() > 0 or self.awaitsProfile())
             busy_timeout_ms
         else
             idle_timeout_ms;
@@ -714,6 +754,8 @@ pub const Server = struct {
         self.host.motionPump();
         // CEF callbacks queue outbound frames, so pump BEFORE flushing.
         cefhost.pump();
+        // A profile may have opened in there.
+        self.resumeParked(clock.nowMs());
         // A decision may have arrived in that pump; retire timeouts and
         // start any second phase without waiting a whole iteration.
         self.host.webrequestPump();
@@ -825,29 +867,108 @@ pub const Server = struct {
             if (@as(usize, @intCast(n)) < buf.len) break;
         }
 
-        var reader = proto.Reader.init(cn.in.items);
-        while (true) {
-            const frame = (reader.next() catch {
-                connNote("malformed frame", cn.id);
-                return false;
-            }) orelse break;
-            self.dispatch(cn, frame) catch |err| {
-                // An observer's frame the lease gate refused, or an
-                // alias verb served at the edge: not a violation, the
-                // connection stays.
-                if (err == error.ObserveDropped) continue;
-                if (debug_conns)
-                    std.debug.print("sketerm-web: conn {d} dispatch error on tag 0x{x}\n", .{ cn.id, @intFromEnum(frame.tag) });
-                return false;
-            };
-        }
-        const used = reader.consumed();
+        const used = self.dispatchFrames(cn, cn.in.items) orelse return false;
         if (used != 0) {
             const rest = cn.in.items.len - used;
             std.mem.copyForwards(u8, cn.in.items[0..rest], cn.in.items[used..]);
             cn.in.shrinkRetainingCapacity(rest);
         }
         return true;
+    }
+
+    /// Serve every whole frame in `bytes`, or park it when it has to wait
+    /// for a profile (`Conn.parked`). Returns how many bytes that took,
+    /// null on a protocol error.
+    fn dispatchFrames(self: *Server, cn: *Conn, bytes: []const u8) ?usize {
+        var reader = proto.Reader.init(bytes);
+        while (true) {
+            const frame = (reader.next() catch {
+                connNote("malformed frame", cn.id);
+                return null;
+            }) orelse return reader.consumed();
+            self.dispatch(cn, frame) catch |err| switch (err) {
+                // An observer's frame the lease gate refused, or an
+                // alias verb served at the edge: not a violation, the
+                // connection stays.
+                error.ObserveDropped => {},
+                error.ProfileOpening => {
+                    const end = reader.consumed();
+                    const whole = bytes[end - proto.FRAME_HEADER - frame.payload.len .. end];
+                    if (cn.parked.items.len + whole.len > max_parked_bytes) {
+                        connNote("flooded a view that waits for its profile", cn.id);
+                        return null;
+                    }
+                    cn.parked.appendSlice(self.gpa, whole) catch return null;
+                },
+                else => {
+                    if (debug_conns)
+                        std.debug.print("sketerm-web: conn {d} dispatch error on tag 0x{x}\n", .{ cn.id, @intFromEnum(frame.tag) });
+                    return null;
+                },
+            };
+        }
+    }
+
+    /// Some view waits for its profile: the engine opens it in its own
+    /// message loop, which only turns when we pump.
+    fn awaitsProfile(self: *const Server) bool {
+        for (self.conns.items) |cn| if (cn.waiting.items.len != 0) return true;
+        return false;
+    }
+
+    /// Serve what was parked for a profile that has opened (or is gone, or
+    /// whose view is out of time), in the order it came. What still waits
+    /// is parked again. A frame is only ever parked behind a creation that
+    /// is, so nothing stays behind when the last wait ends.
+    fn resumeParked(self: *Server, now: i64) void {
+        for (self.conns.items) |cn| {
+            if (cn.dead) continue;
+            var due = false;
+            for (cn.waiting.items) |*w| {
+                w.expired = now >= w.deadline_ms;
+                due = due or w.expired or !self.host.profileOpening(w.context);
+            }
+            if (!due) continue;
+            for (cn.waiting.items) |*w| w.parked = false;
+            var frames = cn.parked;
+            defer frames.deinit(self.gpa);
+            cn.parked = .empty;
+            if (self.dispatchFrames(cn, frames.items) == null) cn.dead = true;
+        }
+    }
+
+    /// Whether this frame, its ids translated, has to wait for a saved
+    /// profile to open. A creation that does starts the wait of its view.
+    fn mustQueue(self: *Server, cn: *Conn, comptime T: type, req: *const T) !bool {
+        if (T == proto.ContextCreate or T == proto.ContextDestroy) return cn.queues(0, req.id);
+        // An id past the client's window names no view here, as in
+        // `routerMapView`: the host finds none and leaves it unanswered.
+        if (T == proto.SemRequest) return cn.queues(cn.mapView(req.view()) catch 0, 0);
+        if (T == proto.ViewCreate or T == proto.ViewCreateUrl) {
+            // No view can have id 0; the host ignores the frame.
+            if (req.view == 0) return false;
+            const opening = self.host.profileOpening(req.context) or cn.queues(0, req.context);
+            for (cn.waiting.items, 0..) |*w, i| {
+                if (w.view != req.view) continue;
+                if (w.parked) return true; // A second creation of the same id.
+                if (opening and !w.expired) {
+                    w.parked = true;
+                    return true;
+                }
+                _ = cn.waiting.orderedRemove(i);
+                return false;
+            }
+            if (opening) try cn.waiting.append(self.gpa, .{
+                .view = req.view,
+                .context = req.context,
+                .deadline_ms = clock.nowMs() + cefhost.PROFILE_OPEN_WAIT_MS,
+            });
+            return opening;
+        }
+        inline for (.{ "view", "popup_view" }) |f| {
+            if (@hasField(T, f) and cn.queues(@field(req, f), 0)) return true;
+        }
+        return @hasField(T, "context") and cn.queues(0, req.context);
     }
 
     /// Decode `T` and translate its client-namespace ids into the
@@ -868,12 +989,16 @@ pub const Server = struct {
     fn xlateIn(self: *Server, cn: *Conn, comptime T: type, req: *T) !void {
         if (T == proto.ContextCreate or T == proto.ContextDestroy) {
             req.id = try cn.mapCtx(req.id);
+            if (try self.mustQueue(cn, T, req)) return error.ProfileOpening;
             return;
         }
         inline for (.{ "view", "popup_view" }) |f| {
             if (@hasField(T, f)) @field(req, f) = try cn.mapView(@field(req, f));
         }
         if (@hasField(T, "context")) req.context = try cn.mapCtx(req.context);
+        // Asked HERE because every inbound id passes here: a frame added
+        // tomorrow keeps its place without knowing about it.
+        if (try self.mustQueue(cn, T, req)) return error.ProfileOpening;
         // An OBSERVER ALIAS (capability "observe"): the id names a
         // subscription of this connection, not a view of its own. The
         // alias-only verbs are served here; everything else passes the
@@ -1256,4 +1381,229 @@ pub const Server = struct {
 
 fn errno() c_int {
     return std.c._errno().*;
+}
+
+/// Two greeted connections on a host whose profiles 5 and 6 are opening.
+const ParkTest = struct {
+    const t = std.testing;
+
+    srv: Server,
+    engine: [2]std.meta.Child(@FieldType(cefhost.Host.Ctx, "rc")),
+    a: *Conn,
+    b: *Conn,
+
+    fn init(self: *ParkTest) !void {
+        self.srv = Server.init(t.allocator, "");
+        self.srv.host = cefhost.Host.init(t.allocator, &self.srv.out);
+        self.srv.host.router = .{ .ctx = &self.srv, .route = Server.routerRoute, .count = Server.routerCount, .at = Server.routerAt, .mapView = Server.routerMapView };
+        for (&self.engine, [_]u32{ 5, 6 }) |*rc, id| {
+            rc.* = std.mem.zeroes(@TypeOf(rc.*));
+            try self.srv.host.contexts.append(t.allocator, .{ .id = id, .rc = rc, .ephemeral = false, .opening = true });
+        }
+        self.a = self.srv.addConn(-1).?;
+        self.b = self.srv.addConn(-1).?;
+        self.a.greeted = true;
+        self.b.greeted = true;
+    }
+
+    fn deinit(self: *ParkTest) void {
+        self.srv.host.deinit();
+        self.srv.deinit();
+    }
+
+    fn opened(self: *ParkTest, id: u32) void {
+        for (self.srv.host.contexts.items) |*ctx| if (ctx.id == id) {
+            ctx.opening = false;
+        };
+    }
+
+    /// `cn` sends `value`; false when that cuts the connection.
+    fn send(self: *ParkTest, cn: *Conn, value: anytype) !bool {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(t.allocator);
+        try proto.encode(t.allocator, &bytes, value);
+        const used = self.srv.dispatchFrames(cn, bytes.items) orelse return false;
+        try t.expectEqual(bytes.items.len, used);
+        return true;
+    }
+
+    /// A creation the host answers before it asks the engine: it is over
+    /// the frame rate cap. So its answer says when it was dispatched.
+    fn create(view: u32, context: u32) proto.ViewCreateUrl {
+        return .{ .view = view, .w = 8, .h = 8, .scale_x1000 = 1000, .context = context, .url = "", .max_fps = proto.MAX_VIEW_FPS + 1 };
+    }
+
+    /// A creation the host judges by its profile: refused by name while
+    /// that opens, and once it is gone.
+    fn plain(view: u32, context: u32) proto.ViewCreate {
+        return .{ .view = view, .w = 8, .h = 8, .scale_x1000 = 1000, .context = context };
+    }
+
+    /// A question about a view that does not exist is answered at once.
+    fn ask(view: u32) proto.DevToolsShow {
+        return .{ .view = view, .x = 0, .y = 0 };
+    }
+
+    /// What `cn` was answered since, in order: `created 1`, `asked 2`.
+    fn expectAnswers(cn: *Conn, want: []const u8) !void {
+        var got: std.Io.Writer.Allocating = .init(t.allocator);
+        defer got.deinit();
+        while (cn.out.front()) |m| {
+            var reader = proto.Reader.init(m.bytes);
+            while (try reader.next()) |frame| {
+                if (got.written().len != 0) try got.writer.writeAll(", ");
+                switch (frame.tag) {
+                    .ev_view_create_failed => {
+                        const ev = try proto.decode(proto.EvViewCreateFailed, frame.payload);
+                        const what = if (std.mem.startsWith(u8, ev.reason, "frame rate")) "created" else ev.reason;
+                        try got.writer.print("{s} {d}", .{ what, ev.view });
+                    },
+                    .ev_devtools_view => try got.writer.print("asked {d}", .{(try proto.decode(proto.EvDevToolsView, frame.payload)).view}),
+                    else => try got.writer.print("{t}", .{frame.tag}),
+                }
+            }
+            cn.out.advance(m.bytes.len);
+        }
+        try t.expectEqualStrings(want, got.written());
+    }
+};
+
+test "a view waits for its saved profile, and what names neither of them is served meanwhile" {
+    const t = std.testing;
+    var p: ParkTest = undefined;
+    try p.init();
+    defer p.deinit();
+    const ask = ParkTest.ask;
+    const create = ParkTest.create;
+
+    try t.expect(try p.send(p.a, ask(1)));
+    try t.expect(try p.send(p.a, create(1, 5)));
+    try t.expect(try p.send(p.a, ask(1)));
+    try t.expect(try p.send(p.a, create(2, 0)));
+    try t.expect(try p.send(p.a, ask(2)));
+    try t.expect(try p.send(p.a, create(3, 6)));
+    // The wrapped form names its view too.
+    var inner: std.ArrayList(u8) = .empty;
+    defer inner.deinit(t.allocator);
+    const unwrapped = p.a.parked.items.len;
+    try t.expect(try p.send(p.a, try proto.semRequestWrap(t.allocator, &inner, 8, proto.SemRead{ .view = 1 })));
+    try t.expect(p.a.parked.items.len > unwrapped);
+    // So does the profile's own end, and the creation after it.
+    try t.expect(try p.send(p.a, proto.ContextDestroy{ .id = 5 }));
+    try t.expect(try p.send(p.a, create(4, 5)));
+    try t.expect(try p.send(p.a, ask(3)));
+    // The other connection's view 1 is another view.
+    try t.expect(try p.send(p.b, ask(1)));
+    try ParkTest.expectAnswers(p.a, "asked 1, created 2, asked 2");
+    try ParkTest.expectAnswers(p.b, "asked 1");
+    try t.expect(p.srv.awaitsProfile());
+    try t.expect(p.srv.host.lookupContext(5) != null);
+
+    // Nothing opened: asked again, everything keeps waiting.
+    const kept = p.a.parked.items.len;
+    p.srv.resumeParked(clock.nowMs());
+    try ParkTest.expectAnswers(p.a, "");
+    try t.expectEqual(kept, p.a.parked.items.len);
+
+    // One profile opens. What waited for it is served, its destruction
+    // included, and the other view waits on.
+    p.opened(5);
+    p.srv.resumeParked(clock.nowMs());
+    try ParkTest.expectAnswers(p.a, "created 1, asked 1, created 4");
+    try t.expect(p.srv.host.lookupContext(5) == null);
+    try t.expect(p.srv.awaitsProfile());
+    p.opened(6);
+    p.srv.resumeParked(clock.nowMs());
+    try ParkTest.expectAnswers(p.a, "created 3, asked 3");
+    try t.expect(!p.srv.awaitsProfile());
+    try t.expectEqual(@as(usize, 0), p.a.parked.items.len);
+}
+
+test "what names a profile keeps its place between the creations around it, and none of it is left behind" {
+    const t = std.testing;
+    // The last view runs out of time together with the first, or later.
+    for ([_]i64{ 0, 500 }) |later| {
+        var p: ParkTest = undefined;
+        try p.init();
+        defer p.deinit();
+        try t.expect(try p.send(p.a, ParkTest.plain(1, 5)));
+        try t.expect(try p.send(p.a, proto.ContextDestroy{ .id = 5 }));
+        try t.expect(try p.send(p.a, ParkTest.plain(4, 5)));
+        try t.expect(try p.send(p.a, ParkTest.ask(4)));
+        const due = p.a.waiting.items[0].deadline_ms;
+        p.a.waiting.items[1].deadline_ms = due + later;
+
+        // The profile never opens. View 1 is refused for that; view 4 comes
+        // after the profile's end, and is refused for that instead.
+        p.srv.resumeParked(due);
+        try ParkTest.expectAnswers(p.a, "the saved profile was still opening after 10 s 1, requested browser context does not exist 4, asked 4");
+        try t.expect(p.srv.host.lookupContext(5) == null);
+        try t.expect(!p.srv.awaitsProfile());
+        try t.expectEqual(@as(usize, 0), p.a.parked.items.len);
+    }
+}
+
+test "a frame that names no view a client can have waits for nothing, and cuts nobody off" {
+    const t = std.testing;
+    var p: ParkTest = undefined;
+    try p.init();
+    defer p.deinit();
+
+    // View 0 is no view: its creation is ignored, not kept for ten seconds.
+    try t.expect(try p.send(p.a, ParkTest.plain(0, 5)));
+    try t.expect(!p.srv.awaitsProfile());
+    try t.expectEqual(@as(usize, 0), p.a.parked.items.len);
+
+    // A wrapped request about an id past the client's window finds no view
+    // and gets no answer, also while the connection waits.
+    var inner: std.ArrayList(u8) = .empty;
+    defer inner.deinit(t.allocator);
+    const astray = try proto.semRequestWrap(t.allocator, &inner, 8, proto.SemRead{ .view = proto.CONN_ID_WINDOW });
+    try t.expect(try p.send(p.a, astray));
+    try t.expect(try p.send(p.a, ParkTest.create(1, 5)));
+    const parked = p.a.parked.items.len;
+    try t.expect(try p.send(p.a, astray));
+    try t.expectEqual(parked, p.a.parked.items.len);
+    try ParkTest.expectAnswers(p.a, "");
+    try t.expectEqual(@as(usize, 1), p.a.waiting.items.len);
+}
+
+test "a view whose profile never opens is refused after its own ten seconds" {
+    const t = std.testing;
+    var p: ParkTest = undefined;
+    try p.init();
+    defer p.deinit();
+    const plain = ParkTest.plain;
+
+    const before = clock.nowMs();
+    try t.expect(try p.send(p.a, plain(1, 5)));
+    try t.expect(try p.send(p.a, ParkTest.ask(1)));
+    try t.expect(try p.send(p.b, plain(1, 5)));
+    const due = p.a.waiting.items[0].deadline_ms;
+    try t.expect(due >= before + 10_000 and due <= clock.nowMs() + 10_000);
+    p.b.waiting.items[0].deadline_ms = due + 500;
+
+    p.srv.resumeParked(due - 1);
+    try ParkTest.expectAnswers(p.a, "");
+    p.srv.resumeParked(due);
+    try ParkTest.expectAnswers(p.a, "the saved profile was still opening after 10 s 1, asked 1");
+    try ParkTest.expectAnswers(p.b, "");
+    // The profile is still opening: a new view gets its own ten seconds,
+    // and another connection letting the profile go ends every wait.
+    try t.expect(try p.send(p.a, plain(2, 5)));
+    p.srv.resumeParked(p.a.waiting.items[0].deadline_ms - 1);
+    try ParkTest.expectAnswers(p.a, "");
+    try t.expect(p.srv.awaitsProfile());
+    p.srv.host.contextDestroy(5);
+    p.srv.resumeParked(due);
+    try ParkTest.expectAnswers(p.a, "requested browser context does not exist 2");
+    try ParkTest.expectAnswers(p.b, "requested browser context does not exist 1");
+    try t.expect(!p.srv.awaitsProfile());
+
+    // A client that floods a view it cannot see yet is cut off.
+    try t.expect(try p.send(p.a, plain(3, 6)));
+    const long: [60_000]u8 = @splat('x');
+    var sent: usize = 0;
+    while (try p.send(p.a, proto.Navigate{ .view = 3, .url = &long })) sent += long.len;
+    try t.expect(sent < max_parked_bytes and sent > max_parked_bytes - 2 * long.len);
 }
