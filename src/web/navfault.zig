@@ -150,10 +150,7 @@ pub const LoadErrWire = struct {
 /// view is nothing yet (the address-change callback fills it later),
 /// and an unknown host must not read as a different one.
 pub fn loadStarted(gpa: std.mem.Allocator, cert: *?CertRec, load_error: *?LoadErrRec, url: []const u8) void {
-    if (load_error.*) |*old| {
-        old.free(gpa);
-        load_error.* = null;
-    }
+    dropFailure(gpa, load_error);
     if (cert.*) |*rec| {
         const host = urlhost.hostOf(url, urlhost.site);
         const keep = rec.verdict == .accepted and
@@ -166,15 +163,38 @@ pub fn loadStarted(gpa: std.mem.Allocator, cert: *?CertRec, load_error: *?LoadEr
 }
 
 /// The client asked for a navigation (navigate, reload, back, forward):
-/// a retry recorded for the previous request no longer describes what
-/// the client is waiting on. Only this clears it; a started load does
-/// not, since the retried load's own start is the first thing to follow
-/// the record.
-pub fn navigationRequested(gpa: std.mem.Allocator, retry: *?LoadErrRec) void {
-    if (retry.*) |*old| {
-        old.free(gpa);
-        retry.* = null;
-    }
+/// how the previous one ended no longer describes what the client is
+/// waiting on. `loadStarted` would drop the failure too, but a slow page
+/// starts long after it was asked for, and a refused one never does; until
+/// then the old failure read as the new navigation's. An ACCEPTED
+/// certificate stays: the page it is about stands until another commits.
+///
+/// Only this clears a retry; a started load does not, since the retried
+/// load's own start is the first thing to follow the record. A client that
+/// keeps none passes null.
+pub fn navigationRequested(gpa: std.mem.Allocator, cert: *?CertRec, load_error: *?LoadErrRec, retry: ?*?LoadErrRec) void {
+    dropFailure(gpa, load_error);
+    if (retry) |r| dropFailure(gpa, r);
+    if (cert.*) |*rec| if (rec.verdict != .accepted) {
+        rec.free(gpa);
+        cert.* = null;
+    };
+}
+
+fn dropFailure(gpa: std.mem.Allocator, record: *?LoadErrRec) void {
+    if (record.*) |*old| old.free(gpa);
+    record.* = null;
+}
+
+/// Whether a navigation action asks the engine for a document. Back and
+/// forward with nowhere to go, and stop, leave the view as it is.
+pub fn actionNavigates(action: proto.NavAct, can_back: bool, can_fwd: bool) bool {
+    return switch (action) {
+        .back => can_back,
+        .forward => can_fwd,
+        .reload, .reload_no_cache => true,
+        .stop, _ => false,
+    };
 }
 
 /// A SHA-256 fingerprint as the helper reports it: 64 hex digits, any
@@ -237,7 +257,29 @@ test "a retry record survives started loads and clears on the next navigation re
     loadStarted(gpa, &cert, &load_error, "https://a.test/");
     try std.testing.expect(retry != null);
     try std.testing.expectEqual(@as(i32, -21), retry.?.wire().code);
-    navigationRequested(gpa, &retry);
+    navigationRequested(gpa, &cert, &load_error, &retry);
     try std.testing.expect(retry == null);
-    navigationRequested(gpa, &retry);
+    navigationRequested(gpa, &cert, &load_error, &retry);
+}
+
+test "a navigation request forgets how the last one ended, but not the certificate the page stands on" {
+    const gpa = std.testing.allocator;
+    const ev = proto.EvCertError{ .view = 1, .code = -202, .url = "https://10.0.0.1/", .host = "10.0.0.1", .msg = "CERT", .subject = "", .issuer = "", .fingerprint = "" };
+    for ([_]CertVerdict{ .pending, .refused, .accepted }) |verdict| {
+        var cert: ?CertRec = try CertRec.init(gpa, ev, verdict);
+        defer if (cert) |*rec| rec.free(gpa);
+        var load_error: ?LoadErrRec = try LoadErrRec.init(gpa, .{ .view = 1, .code = -20, .url = "https://refused.test/", .msg = "refused" });
+        navigationRequested(gpa, &cert, &load_error, null);
+        try std.testing.expect(load_error == null);
+        try std.testing.expectEqual(verdict == .accepted, cert != null);
+    }
+    for ([_]struct { action: proto.NavAct, back: bool, fwd: bool, moves: bool }{
+        .{ .action = .back, .back = true, .fwd = false, .moves = true },
+        .{ .action = .back, .back = false, .fwd = true, .moves = false },
+        .{ .action = .forward, .back = false, .fwd = true, .moves = true },
+        .{ .action = .forward, .back = true, .fwd = false, .moves = false },
+        .{ .action = .reload, .back = false, .fwd = false, .moves = true },
+        .{ .action = .reload_no_cache, .back = false, .fwd = false, .moves = true },
+        .{ .action = .stop, .back = true, .fwd = true, .moves = false },
+    }) |case| try std.testing.expectEqual(case.moves, actionNavigates(case.action, case.back, case.fwd));
 }

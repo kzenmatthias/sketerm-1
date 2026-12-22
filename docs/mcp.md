@@ -717,6 +717,21 @@ flight, so a navigation that completes between two polls, or one a page
 script replaces, is answered at once (`replaced`/`replaced_url` as on
 `web_open`) instead of after the whole budget.
 
+A main document that is `blocked` is answered at once, on `web_open`,
+`web_navigate` and `web_fetch`, on the first request as on a redirect hop:
+the reply carries `navigation` as above (`url` is the refused address,
+`redirects` how it was reached), a `load_error` with that address
+(`code` -20), `settled:false` from `web_open`, and no snapshot; an asked
+`wait` is reported unmet without waiting. A document that a policy's
+`deadline_ms` stops on its way is answered at once too (`aborted`). After
+a refused `web_navigate` the page before it still shows and can be read.
+Only a navigation the call asked for ends so: a refused iframe or image
+does not end the page's load, and a refused link leaves the page it is on
+without a `load_error` (`web_network` lists the refused request). The one
+exception is a view with a navigation guard, whose client is told of every
+refused navigation, the page's own included.
+Older browser helpers answered all of this only when the budget ran out.
+
 `capabilities.web_nav_result` is the preflight: `outcomes`, the `wait`
 conditions, and `helper_detail` (whether the running helper sends
 `net-log-detail`; null before a headless helper starts, and with a GUI

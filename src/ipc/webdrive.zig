@@ -3449,10 +3449,13 @@ pub const Engine = struct {
     }
 
     pub fn navigate(self: *Engine, id: u32, url: []const u8) !void {
+        // `ensure` also reads what the helper has already sent. That comes
+        // first: a failure still in the socket is the navigation's before
+        // this one, and read afterwards it would answer this one.
         if (!self.ensure()) return error.Unavailable;
         self.diagnostic.stage = .navigating;
         const v = self.findView(id) orelse return error.NoView;
-        navfault.navigationRequested(self.gpa, &v.load_retry);
+        navfault.navigationRequested(self.gpa, &v.cert, &v.load_error, &v.load_retry);
         self.send(proto.Navigate{ .view = id, .url = url }) catch return error.Unavailable;
     }
 
@@ -3476,9 +3479,11 @@ pub const Engine = struct {
     }
 
     pub fn navAction(self: *Engine, id: u32, action: proto.NavAct) !void {
+        // Read first, as in `navigate`.
         if (!self.ensure()) return error.Unavailable;
         const v = self.findView(id) orelse return error.NoView;
-        if (action != .stop) navfault.navigationRequested(self.gpa, &v.load_retry);
+        if (navfault.actionNavigates(action, v.can_back, v.can_fwd))
+            navfault.navigationRequested(self.gpa, &v.cert, &v.load_error, &v.load_retry);
         self.send(proto.NavAction{ .view = id, .action = @intFromEnum(action) }) catch return error.Unavailable;
         if (action == .stop) v.reader_guards.invalidate();
     }
@@ -6588,6 +6593,52 @@ test "ev_cert_error is answered: refused by default, accepted only for the named
     try std.testing.expectEqualStrings("CERT_DATE_INVALID", v.load_error.?.msg);
     const again = frameOf(proto.CertDecision, p.drain(&buf)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 0), again.proceed);
+}
+
+test "a new navigation is not read as the failure of the one before it" {
+    const gpa = std.testing.allocator;
+    var p = try Pair.init(gpa);
+    defer p.deinit();
+    var buf: [8192]u8 = undefined;
+    const v = try p.eng.openViewIn("https://a.test/", 800, 600, .default, null);
+    _ = p.drain(&buf);
+    const Ask = enum { url, reload, back, back_nowhere, stop };
+    for ([_]struct { ask: Ask, kept: bool }{
+        .{ .ask = .url, .kept = false },
+        .{ .ask = .reload, .kept = false },
+        .{ .ask = .back, .kept = false },
+        .{ .ask = .back_nowhere, .kept = true },
+        .{ .ask = .stop, .kept = true },
+    }) |case| {
+        // The old failure is in the socket, unread, behind a frame that
+        // carries a descriptor as a new pixel buffer does.
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(gpa);
+        try proto.encode(gpa, &frame, proto.EvTitle{ .view = v.id, .title = "old" });
+        try @import("../smoke/unixsock.zig").sendWithFd(p.peer, frame.items, p.peer);
+        frame.clearRetainingCapacity();
+        try proto.encode(gpa, &frame, proto.EvLoadError{ .view = v.id, .code = -20, .url = "https://refused.test/", .msg = "refused" });
+        try std.testing.expectEqual(@as(isize, @intCast(frame.items.len)), c.write(p.peer, frame.items.ptr, frame.items.len));
+        v.can_back = case.ask == .back;
+        switch (case.ask) {
+            .url => try p.eng.navigate(v.id, "https://slow.test/"),
+            .reload => try p.eng.navAction(v.id, .reload),
+            .back, .back_nowhere => try p.eng.navAction(v.id, .back),
+            .stop => try p.eng.navAction(v.id, .stop),
+        }
+        // The slow page has not started when the first poll looks.
+        p.eng.pumpOnce(0);
+        try std.testing.expectEqual(case.kept, v.load_error != null);
+        _ = p.drain(&buf);
+    }
+    // What the new navigation itself ends in is still its answer.
+    try p.eng.navigate(v.id, "https://slow.test/");
+    var own: std.ArrayList(u8) = .empty;
+    defer own.deinit(gpa);
+    try proto.encode(gpa, &own, proto.EvLoadError{ .view = v.id, .code = -105, .url = "https://slow.test/", .msg = "ERR_NAME_NOT_RESOLVED" });
+    try std.testing.expectEqual(@as(isize, @intCast(own.items.len)), c.write(p.peer, own.items.ptr, own.items.len));
+    p.eng.pumpOnce(0);
+    try std.testing.expectEqual(@as(i32, -105), v.load_error.?.code);
 }
 
 test "resetProfile refuses a profile in use and retires its id when free" {

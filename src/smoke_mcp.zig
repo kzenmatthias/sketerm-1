@@ -705,6 +705,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         say("smoke-mcp: focused navigation results ok");
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_MCP_WEBREFUSED_ONLY") != null) {
+        var bin_buf: [4096:0]u8 = undefined;
+        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the refused-document stage");
+        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
+        defer _ = unsetEnv("SKETERM_WEB_BIN");
+        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
+        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
+        webRefusedStage(allocator, exe, rt);
+        say("smoke-mcp: focused refused documents ok");
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_MCP_WEBFETCH_ONLY") != null) {
         var bin_buf: [4096:0]u8 = undefined;
         const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the web_fetch stage");
@@ -8145,6 +8156,9 @@ fn webPolicyFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []co
 /// Stage wn's loopback site: one url per way a navigation can end.
 const NavHttp = struct {
     lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
+    /// Requests that named the host as `localhost`, which stage rd's
+    /// policy refuses.
+    other_host: std.atomic.Value(u32) = .init(0),
 
     const page = "<!doctype html><html><head><title>nav-page</title></head><body>NAV-PAGE</body></html>";
     const final = "<!doctype html><html><head><title>nav-final</title></head><body>NAV-FINAL</body></html>";
@@ -8181,14 +8195,28 @@ const NavHttp = struct {
         return self.lis.start(self, &onConn);
     }
 
-    fn onConn(_: ?*anyopaque, afd: c_int) bool {
+    fn onConn(user: ?*anyopaque, afd: c_int) bool {
+        const self: *NavHttp = @ptrCast(@alignCast(user.?));
         var buf: [16384]u8 = undefined;
         const raw = tcpserver.readRequest(afd, &buf, 3000);
         const path_start = (std.mem.indexOfScalar(u8, raw, ' ') orelse return false) + 1;
         const path_end = std.mem.indexOfScalarPos(u8, raw, path_start, ' ') orelse return false;
         const path = raw[path_start..path_end];
         const eq = std.mem.eql;
+        if (std.mem.indexOf(u8, raw, "Host: localhost:") != null) _ = self.other_host.fetchAdd(1, .acq_rel);
+        var there: [256]u8 = undefined;
         if (eq(u8, path, "/page")) {
+            tcpserver.respondOk(afd, "text/html", page, "");
+        } else if (eq(u8, path, "/away")) {
+            respondLocation(afd, std.fmt.bufPrint(&there, "http://localhost:{d}/final", .{self.lis.port}) catch return false);
+        } else if (eq(u8, path, "/to-filtered")) {
+            respondLocation(afd, "/filtered-document");
+        } else if (eq(u8, path, "/links")) {
+            tcpserver.respondOk(afd, "text/html", "<!doctype html><title>nav-links</title><p id=\"stands\">STANDS</p><a href=\"/away\">Leave</a>", "");
+        } else if (eq(u8, path, "/embeds")) {
+            tcpserver.respondOk(afd, "text/html", std.fmt.bufPrint(&there, "<!doctype html><title>nav-embeds</title><p>EMBEDS</p><iframe src=\"http://localhost:{d}/page\"></iframe><img src=\"http://localhost:{d}/x.png\">", .{ self.lis.port, self.lis.port }) catch return false, "");
+        } else if (eq(u8, path, "/hang")) {
+            _ = c.usleep(4_000_000);
             tcpserver.respondOk(afd, "text/html", page, "");
         } else if (eq(u8, path, "/r1")) {
             tcpserver.respond(afd, "301 Moved Permanently", "text/plain", "", "Location: /r2\r\n");
@@ -8466,6 +8494,156 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8)
         if (!r.get("wait").?.object.get("met").?.bool) fail("wn: web_open's wait was not met");
     }
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wn\"}"), "wn: close", false);
+    m.closeStdinWait();
+}
+
+/// Stage rd: a main document the browser itself refuses (the policy, on
+/// the first request or a redirect hop; the filter; a spent budget) is the
+/// answer at once, on web_open, web_navigate and web_fetch. It used to be
+/// reported only when the call's whole budget had run out. The facts are
+/// the ones that budget ended with, a refused iframe or image ends no page
+/// load, and a refused link leaves the page it was on healthy.
+fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+    const budget_ms = 10_000;
+    const at_once_ms = 2_000;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var http = NavHttp{};
+    if (!http.start()) fail("rd: could not bind the loopback fixture");
+    defer http.lis.deinit();
+    const port = http.lis.port;
+
+    // The helper reads its own filter lists once, at start.
+    const list = std.fmt.allocPrintSentinel(arena, "{s}/config/sketerm/filters/refused.txt", .{rt}, 0) catch fail("oom");
+    {
+        const cfg = std.fmt.allocPrintSentinel(arena, "{s}/config", .{rt}, 0) catch fail("oom");
+        @import("util/pathz.zig").makeParentDirs(list) catch fail("rd: filter directory");
+        const f = c.fopen(list.ptr, "wb") orelse fail("rd: filter list");
+        _ = c.fputs("/filtered-document$document\n", f);
+        _ = c.fclose(f);
+        _ = c.setenv("XDG_CONFIG_HOME", cfg.ptr, 1);
+    }
+    defer _ = c.unlink(list.ptr);
+
+    var m = Mcp.spawn(allocator, exe, &.{});
+    m.initialize();
+    // The engine's own start is not what is measured.
+    _ = capSc(arena, m.callToolTimeout("web_open", "{\"url\":\"about:blank\",\"snapshot\":\"none\"}", 60_000), "rd: warm-up", false);
+
+    const Refused = struct {
+        what: []const u8,
+        path: []const u8,
+        host: []const u8 = "127.0.0.1",
+        policy: ?[]const u8 = "",
+        outcome: []const u8 = "blocked",
+        reason: ?[]const u8,
+        /// The path the refused document had; its host is the other one.
+        ends: []const u8,
+        redirects: usize,
+    };
+    const cases = [_]Refused{
+        .{ .what = "a redirect to another host", .path = "/away", .reason = "redirect_host", .ends = "/final", .redirects = 1 },
+        .{ .what = "a host the policy does not allow", .path = "/page", .host = "localhost", .reason = "top_host", .ends = "/page", .redirects = 0 },
+        .{ .what = "a filtered document", .path = "/filtered-document", .policy = null, .reason = "filter_list", .ends = "/filtered-document", .redirects = 0 },
+        .{ .what = "a redirect to a filtered document", .path = "/to-filtered", .policy = null, .reason = "filter_list", .ends = "/filtered-document", .redirects = 1 },
+        .{ .what = "a hop over the navigation budget", .path = "/r1", .policy = ",\"max_navigations\":1", .reason = "nav_cap", .ends = "/r2", .redirects = 1 },
+        .{ .what = "a document its deadline stops", .path = "/hang", .policy = ",\"deadline_ms\":400", .outcome = "aborted", .reason = null, .ends = "/hang", .redirects = 0 },
+    };
+    for (cases) |case| {
+        const policy = if (case.policy) |more|
+            std.fmt.allocPrint(arena, ",\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true{s}}}", .{more}) catch fail("oom")
+        else
+            "";
+        const url = std.fmt.allocPrint(arena, "http://{s}:{d}{s}", .{ case.host, port, case.path }) catch fail("oom");
+        const args = std.fmt.allocPrint(arena, "{{\"url\":\"{s}\",\"timeout_ms\":{d}{s}}}", .{ url, budget_ms, policy }) catch fail("oom");
+        const t0 = nowMs();
+        const line = m.callToolTimeout("web_open", args, 60_000);
+        const took = nowMs() - t0;
+        const r = capSc(arena, line, "rd: open", false);
+        const n = navOf(r, "rd: open");
+        std.debug.print("smoke-mcp: rd web_open {s}: {d}ms\n", .{ case.what, took });
+        const reason = n.get("blocked_reason").?;
+        const reason_ok = if (case.reason) |want| reason == .string and std.mem.eql(u8, reason.string, want) else reason == .null;
+        const load_error = r.get("load_error") orelse .null;
+        if (!std.mem.eql(u8, scStr(n, "outcome", "rd: outcome"), case.outcome) or !reason_ok or
+            !std.mem.endsWith(u8, scStr(n, "url", "rd: url"), case.ends) or
+            n.get("redirects").?.array.items.len != case.redirects or
+            r.get("settled").?.bool or r.get("document") != null or r.get("snapshot_error") == null or
+            load_error != .object or capInt(load_error.object, "code") != -20)
+        {
+            say(line);
+            fail("rd: the reply does not state the refusal");
+        }
+        if (took > at_once_ms) fail("rd: a refused document waited out the budget of web_open");
+        _ = capSc(arena, m.callTool("web_close", std.fmt.allocPrint(arena, "{{\"pane\":{d}}}", .{capInt(r, "view")}) catch fail("oom")), "rd: close", false);
+    }
+
+    // What a page embeds is refused without a word about the page.
+    const opened = capSc(arena, m.callToolTimeout("web_open", std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}/embeds\",\"timeout_ms\":{d},\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true}}}}", .{ port, budget_ms }) catch fail("oom"), 60_000), "rd: embeds", false);
+    expectFact(navOf(opened, "rd: embeds"), "outcome", "page", "rd: a refused iframe or image ended the page's load");
+    if (!opened.get("settled").?.bool or opened.get("load_error") != null) fail("rd: a refused iframe or image reads as the page's failure");
+    const pane = capInt(opened, "view");
+
+    // web_navigate: the page before it stands, and answers nothing in the
+    // refused one's name.
+    _ = capSc(arena, m.callTool("web_navigate", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/links\"}}", .{ pane, port }) catch fail("oom")), "rd: links", false);
+    {
+        const args = std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/away\",\"timeout_ms\":{d},\"snapshot\":\"full\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#stands\"}}}}", .{ pane, port, budget_ms }) catch fail("oom");
+        const t0 = nowMs();
+        const line = m.callToolTimeout("web_navigate", args, 60_000);
+        const took = nowMs() - t0;
+        const r = capSc(arena, line, "rd: navigate", false);
+        std.debug.print("smoke-mcp: rd web_navigate a redirect to another host: {d}ms\n", .{took});
+        const n = navOf(r, "rd: navigate");
+        expectFact(n, "outcome", "blocked", "rd: a refused web_navigate is not outcome blocked");
+        expectFact(n, "blocked_reason", "redirect_host", "rd: a refused web_navigate names no redirect_host");
+        if (n.get("redirects").?.array.items.len != 1) fail("rd: a refused web_navigate lost its redirect chain");
+        if (r.get("wait").?.object.get("met").?.bool or r.get("document") != null) {
+            say(line);
+            fail("rd: the page before the refused one answered for it");
+        }
+        if (took > at_once_ms) fail("rd: a refused document waited out the budget of web_navigate");
+    }
+    // The next navigation does not inherit it, however slow its page is.
+    {
+        const r = capSc(arena, m.callToolTimeout("web_navigate", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/hang\"}}", .{ pane, port }) catch fail("oom"), 60_000), "rd: slow page after a refusal", false);
+        expectFact(navOf(r, "rd: slow page after a refusal"), "outcome", "page", "rd: a slow page was answered with the refusal before it");
+        if (r.get("load_error") != null) fail("rd: a loaded page still carries the refusal before it");
+    }
+    // A link the policy refuses: the page it is on did not fail.
+    {
+        _ = capSc(arena, m.callTool("web_navigate", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/links\"}}", .{ pane, port }) catch fail("oom")), "rd: links again", false);
+        const cursor = capInt(capSc(arena, m.callTool("web_network", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"max\":1}}", .{pane}) catch fail("oom")), "rd: log head", false), "next_seq");
+        _ = capSc(arena, m.callTool("web_act", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"name\":\"Leave\",\"action\":\"click\"}}", .{pane}) catch fail("oom")), "rd: click", false);
+        const until = nowMs() + 10_000;
+        while (true) {
+            const net = m.callTool("web_network", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"since\":{d}}}", .{ pane, cursor }) catch fail("oom"));
+            if (std.mem.indexOf(u8, net, "redirect_host") != null) break;
+            if (nowMs() > until) fail("rd: the clicked link never reached the policy");
+            _ = c.usleep(50_000);
+        }
+        const r = capSc(arena, m.callTool("web_wait", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"for\":\"load\",\"timeout_ms\":3000}}", .{pane}) catch fail("oom")), "rd: the page after a refused link", false);
+        if (r.get("load_error") != null) fail("rd: a refused link turned the page it was on into a failed one");
+        expectFact(r, "title", "nav-links", "rd: the page of the refused link is gone");
+    }
+
+    // web_fetch.
+    for ([_]struct { path: []const u8, redirects: usize }{ .{ .path = "/filtered-document", .redirects = 0 }, .{ .path = "/to-filtered", .redirects = 1 } }) |case| {
+        const args = std.fmt.allocPrint(arena, "{{\"urls\":[\"http://127.0.0.1:{d}{s}\"],\"timeout_ms\":{d}}}", .{ port, case.path, budget_ms }) catch fail("oom");
+        const t0 = nowMs();
+        const line = m.callToolTimeout("web_fetch", args, 60_000);
+        const took = nowMs() - t0;
+        std.debug.print("smoke-mcp: rd web_fetch {s}: {d}ms\n", .{ case.path, took });
+        const row = fetchResults(capSc(arena, line, "rd: fetch", false), "rd: fetch")[0].object;
+        const n = navOf(row, "rd: fetch");
+        expectFact(n, "outcome", "blocked", "rd: a filtered fetch is not outcome blocked");
+        expectFact(n, "blocked_reason", "filter_list", "rd: a filtered fetch names no filter_list");
+        if (n.get("redirects").?.array.items.len != case.redirects) fail("rd: a filtered fetch lost its redirect chain");
+        expectFact(row, "status", "failed", "rd: a blocked fetch is not failed");
+        if (took > at_once_ms) fail("rd: a refused document waited out the budget of web_fetch");
+    }
+    if (http.other_host.load(.acquire) != 0) fail("rd: a refused document or embed was requested all the same");
     m.closeStdinWait();
 }
 
@@ -9710,6 +9888,8 @@ fn webOnly(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) u
     say("smoke-mcp: focused shared-browser tab targeting ok");
     webNavStage(allocator, exe, rt);
     say("smoke-mcp: focused navigation results ok");
+    webRefusedStage(allocator, exe, rt);
+    say("smoke-mcp: focused refused documents ok");
     webFetchStage(allocator, exe, rt);
     say("smoke-mcp: focused web_fetch ok");
     webConcStage(allocator, exe);

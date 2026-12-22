@@ -1443,9 +1443,51 @@ Facts that bound the design, each measured:
 - **CEF re-enters `on_before_resource_load` for a server redirect**,
   with the request IDENTIFIER unchanged across the chain (the
   completion callback matches the FIRST ring entry). The ordinary host
-  gate therefore IS the redirect defence — no `on_resource_redirect`
-  handler exists — and "a live ring entry already carries this id" is
-  what names a denial `redirect_host`.
+  gate therefore IS the redirect defence, and "a live ring entry already
+  carries this id" is what names a denial `redirect_host`.
+- **A refused main document is told to the client that asked for it, at
+  once.** CEF ends a cancelled document in `on_load_error` ERR_ABORTED and
+  commits nothing, exactly as for a load that a newer one displaced, so
+  `onLoadError` can report neither; until 2026-12 a `web_open` on a
+  refused host or redirect waited out its whole budget. The gate knows, so
+  the refusal is kept in the view's slot (`recordNavigationRefusal`) and
+  posted as `ev_load_error` ERR_BLOCKED_BY_CLIENT with the refused url and
+  the reason, whoever refused: the filter, the policy, the navigation
+  guard, a spent budget, or a deadline that stops a document still on its
+  way. Five things it has to get right:
+  - *Whose navigation it was.* `navigationAsker` reads it off the request
+    in `on_before_browse`: an address load (`load_url`, a view created at
+    its url) carries `TT_DIRECT_LOAD_FLAG`, on every redirect hop too, and
+    a link, a form or a script never does (traced on CEF 158). Back,
+    forward and reload look the same from a script, so there the client
+    must also be waiting for one. A navigation the PAGE started is refused
+    without a word to the client: its document stands and did not fail.
+    Not so on a view with a navigation guard. Its client reads the refused
+    url (an OAuth callback), so it is told of the page's own refusals too,
+    in the same two events, `ev_load` failed and `ev_load_error`, although
+    the document before it stands there as well.
+  - *News that was not told yet.* The gate records on the IO thread and the
+    next poll iteration posts. A navigation the page starts in between,
+    allowed or refused, does not take the news away
+    (`navigationAllowed`, `navigationRefused`); a newer one of the client's
+    own does. On the way to the client the same mix-up is the client's to
+    avoid: see `navfault.navigationRequested` in `docs/internals/ipc.md`.
+  - *A blank document that commits late.* A fresh view's own about:blank
+    can start after the refusal, and a client drops its failure on
+    load-start, so the refusal is posted again then. Any other document
+    ends it, one the back/forward cache restores included: that one
+    reaches `on_load_start` with no `on_before_browse` before it.
+  - *The semantic layer.* A client navigation leaves it waiting for a
+    load-start; `onLoadError` re-arms it on a refusal, or every read of
+    the page still standing would queue until its 120 s deadline.
+  - *The request log.* A hop refused in `on_before_browse` (guard,
+    budget) never reaches the gate, so `navigationRefused` writes its row,
+    linked to the redirect before it. Without one the reply called such a
+    navigation a `page` with status 302.
+  A redirect a `FLAG_NO_REDIRECT` view does not follow is no refusal to
+  report: it is what its caller asked for, read from the log. An extension
+  that cancels a main document (`webRequest`) is not reported either.
+  Smoke-web and smoke-mcp stages rd.
 - **Response-side ceilings are real:** headers cannot be held
   (`on_resource_response` has no callback) and a body cannot be
   pre-empted, so `max_bytes` is accounted in

@@ -1252,6 +1252,10 @@ pub const WebFace = struct {
     /// watching `loading:true` forever. Shared rule: `navfault`.
     cert_rec: ?navfault.CertRec = null,
     load_error_rec: ?navfault.LoadErrRec = null,
+    /// Where the helper's stream stood when this page was last asked for a
+    /// document (`Client.arrivedEnd`): a failure served up to there is the
+    /// one of the navigation before it.
+    asked_at: ?u64 = null,
     /// Permission prompts the helper is holding for this view, oldest
     /// first; the banner shows `[0]`. Bounded by the helper, which holds
     /// at most four per view.
@@ -2795,6 +2799,7 @@ pub const WebFace = struct {
             }
         }
         self.cl = want;
+        self.asked_at = null; // A place in the old helper's stream.
         // Button callbacks resolve by view id. Rebind surviving rows to this view.
         if (!self.widgets_dead) for (self.downloads.items) |d| {
             c.gtk_box_remove(@ptrCast(self.dl_strip), d.row);
@@ -3179,8 +3184,11 @@ pub const WebFace = struct {
     }
 
     pub fn onLoadError(self: *WebFace, ev: proto.EvLoadError) void {
-        if (self.load_error_rec) |*old| old.free(self.allocator);
-        self.load_error_rec = navfault.LoadErrRec.init(self.allocator, ev) catch null;
+        const older = if (self.asked_at) |at| self.cl.served <= at else false;
+        if (!older) {
+            if (self.load_error_rec) |*old| old.free(self.allocator);
+            self.load_error_rec = navfault.LoadErrRec.init(self.allocator, ev) catch null;
+        }
         // A request this face is asking about, or just cancelled from
         // the interstitial, fails by design: the interstitial is the
         // explanation, and the generic overlay on top of it would only
@@ -3190,6 +3198,7 @@ pub const WebFace = struct {
             self.cert_cancelled = false;
             return;
         }
+        if (older) return;
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "Could not load {s}: {s} ({d})", .{ ev.url, ev.msg, ev.code }) catch "Could not load this page.";
         self.setStatus(msg, true);
@@ -3481,6 +3490,7 @@ pub const WebFace = struct {
         self.pending_url = self.allocator.dupe(u8, url) catch null;
         self.crashed = false;
         self.clearStatus();
+        self.navigationRequested();
         const cl = self.cl;
         if (cl.state == .unavailable) {
             cl.restart();
@@ -3499,10 +3509,18 @@ pub const WebFace = struct {
         cl.post(proto.Navigate{ .view = self.view, .url = url });
     }
 
+    /// This page is asked for another document.
+    fn navigationRequested(self: *WebFace) void {
+        navfault.navigationRequested(self.allocator, &self.cert_rec, &self.load_error_rec, null);
+        self.asked_at = self.cl.arrivedEnd();
+    }
+
     pub fn navAction(self: *WebFace, action: proto.NavAct) void {
         if (!self.view_live) return;
         // Same as a navigation: `nav_action` revives helper-side.
         self.noteRevived();
+        if (navfault.actionNavigates(action, self.can_back, self.can_fwd))
+            self.navigationRequested();
         self.cl.post(proto.NavAction{ .view = self.view, .action = @intFromEnum(action) });
         if (action == .stop) self.invalidateReaderGuards();
     }
@@ -4414,6 +4432,10 @@ test "normalizeUrl percent-encodes searches on the configured engine" {
 
 test "handshake rejection and remote idle release connection storage" {
     try wf_client.testDisconnectBuffers();
+}
+
+test "a failure already on its way when the page is asked for another document is not that one's" {
+    try wf_client.testOlderFailure();
 }
 
 test "only detached observers can change identity" {

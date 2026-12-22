@@ -89,6 +89,12 @@ pub const Client = struct {
     /// because clients are never freed.
     reason_buf: [384]u8 = undefined,
     in: std.ArrayList(u8) = .empty,
+    /// Positions in the helper's stream, over every connection: what was
+    /// read off the socket, and the end of the frame being served (or
+    /// served last). With `arrivedEnd` they tell a frame that was already
+    /// on its way when a page was asked for something from the answer to it.
+    read_total: u64 = 0,
+    served: u64 = 0,
     read_depth: usize = 0,
     out: proto.Outbox = undefined,
     /// Descriptors received through SCM_RIGHTS, in arrival order. A
@@ -394,6 +400,8 @@ pub const Client = struct {
             _ = c.g_source_remove(self.connect_timer);
             self.connect_timer = 0;
         }
+        // What nobody will read any more is behind the next connection too.
+        self.read_total = self.arrivedEnd();
         if (self.fd >= 0) {
             _ = c.close(self.fd);
             self.fd = -1;
@@ -854,6 +862,16 @@ pub const Client = struct {
         );
     }
 
+    /// Where what the helper has sent by now ends. The read watch has a
+    /// low priority (`READ_PRIORITY`), so frames can sit in the socket
+    /// while a command is served. The command cannot serve them first: one
+    /// of them may close the page, or the window, it is about.
+    pub fn arrivedEnd(self: *const Client) u64 {
+        var unread: c_int = 0;
+        if (self.fd < 0 or c.ioctl(self.fd, c.FIONREAD, &unread) != 0) return self.read_total;
+        return self.read_total + @as(u64, @intCast(@max(unread, 0)));
+    }
+
     fn onReadable(_: c_int, cond: c.GIOCondition, user: ?*anyopaque) callconv(.c) c.gboolean {
         const self = cast.userData(Client, user);
         if (cond & (c.G_IO_HUP | c.G_IO_ERR) != 0) {
@@ -881,7 +899,10 @@ pub const Client = struct {
     /// Drain the socket into `in`, collecting passed descriptors, then
     /// dispatch every complete frame. False = the connection is done.
     fn readIn(self: *Client, watch: c.guint) bool {
-        switch (scmrights.drain(self.fd, self.gpa, &self.in, &self.fds)) {
+        const had = self.in.items.len;
+        const drained = scmrights.drain(self.fd, self.gpa, &self.in, &self.fds);
+        self.read_total += self.in.items.len - had;
+        switch (drained) {
             .open => {},
             .eof, .failed => return false,
         }
@@ -896,6 +917,7 @@ pub const Client = struct {
         var reader = proto.Reader.init(input.items);
         while (true) {
             const frame = (reader.next() catch return false) orelse break;
+            self.served = self.read_total - (input.items.len - reader.consumed());
             self.dispatch(frame);
             if (self.read_watch != watch) return false;
         }
@@ -1374,4 +1396,64 @@ pub fn testDisconnectBuffers() !void {
     _ = Client.onRemoteIdle(&cl);
     try t.expect(cl.state == .idle and cl.in.capacity == 0 and cl.out.queue.capacity == 0);
     try t.expectEqualStrings("x", cl.hostSlice());
+}
+
+pub fn testOlderFailure() !void {
+    const t = std.testing;
+    var cl: Client = .{ .state = .ready };
+    cl.prepare(t.allocator);
+    var peer: c_int = -1;
+    const connect = struct {
+        fn connect(to: *Client, other: *c_int) !void {
+            var pair: [2]c_int = undefined;
+            try t.expectEqual(0, platform.socketpairCloexec(&pair));
+            _ = c.fcntl(pair[0], c.F_SETFL, c.O_NONBLOCK);
+            if (other.* >= 0) _ = c.close(other.*);
+            to.fd = pair[0];
+            to.state = .ready;
+            other.* = pair[1];
+        }
+    }.connect;
+    try connect(&cl, &peer);
+    defer _ = c.close(peer);
+    defer cl.out.deinit();
+    defer cl.teardownConnection();
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true, .view = 7, .view_live = true, .can_back = true };
+    defer if (face.load_error_rec) |*rec| rec.free(t.allocator);
+    defer if (face.pending_url) |u| t.allocator.free(u);
+    try cl.faces.append(t.allocator, &face);
+    defer cl.faces.deinit(t.allocator);
+    const fails = struct {
+        fn fails(from: c_int, url: []const u8) !void {
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(t.allocator);
+            try proto.encode(t.allocator, &frame, proto.EvLoadError{ .view = 7, .code = -20, .url = url, .msg = "refused" });
+            try t.expectEqual(@as(isize, @intCast(frame.items.len)), c.write(from, frame.items.ptr, frame.items.len));
+        }
+    }.fails;
+
+    for ([_]?proto.NavAct{ null, .reload, .back }) |action| {
+        try fails(peer, "https://refused.test/");
+        if (action) |a| face.navAction(a) else face.navigate("https://slow.test/");
+        try t.expect(cl.readIn(0));
+        try t.expect(face.load_error_rec == null);
+        // How the new one ends is told.
+        try fails(peer, "https://slow.test/");
+        try t.expect(cl.readIn(0));
+        try t.expectEqualStrings("https://slow.test/", face.load_error_rec.?.url);
+    }
+    // An action that asks for no document leaves the failure where it is.
+    try fails(peer, "https://refused.test/");
+    face.navAction(.stop);
+    try t.expect(cl.readIn(0));
+    try t.expectEqualStrings("https://refused.test/", face.load_error_rec.?.url);
+
+    // What a lost helper left unread hides nothing of the next one's.
+    try fails(peer, "https://refused.test/");
+    face.navAction(.reload);
+    cl.teardownConnection();
+    try connect(&cl, &peer);
+    try fails(peer, "https://slow.test/");
+    try t.expect(cl.readIn(0));
+    try t.expectEqualStrings("https://slow.test/", face.load_error_rec.?.url);
 }

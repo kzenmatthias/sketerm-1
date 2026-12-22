@@ -699,54 +699,116 @@ pub fn guardedView(view: u32) bool {
     return false;
 }
 
-pub fn clearNavigationRefusal(view: u32) void {
-    g_int.acquire();
-    defer g_int.release();
-    for (&g_int.slots) |*slot| if (slot.used and slot.view_id == view) {
-        slot.refused_main = false;
-        slot.refused_pending = false;
-        return;
+/// A main-frame or subframe navigation before the engine makes a request
+/// for it, as `Host.refuseNavigation` judges it.
+pub const Navigation = struct {
+    /// "" for back and forward, whose target only the engine knows.
+    url: []const u8,
+    by: Asker,
+    method: []const u8 = "GET",
+    /// It continues a server redirect.
+    is_redirect: bool = false,
+
+    pub const Asker = enum {
+        /// `navigate`, `nav_action`, a view created at its url: the client
+        /// waits for this document.
+        client,
+        /// A link, a form, a script. The document that started it stands
+        /// until another one commits.
+        page,
+        subframe,
     };
+};
+
+/// A main-frame navigation may go ahead: what an earlier one was refused
+/// no longer describes the view. A client that has yet to hear of a refusal
+/// (the gate records it on the IO thread) still waits for that document,
+/// so only a newer navigation of its own takes the news away.
+pub fn navigationAllowed(self: *Host, view: u32, by: Navigation.Asker) void {
+    {
+        g_int.acquire();
+        defer g_int.release();
+        const slot = g_int.slotByView(view) orelse return;
+        slot.refused_main = false;
+        if (by == .client) slot.refused_pending = false;
+        slot.client_nav = by == .client;
+    }
+    flushNavigationRefusals(self);
 }
 
 pub fn hasNavigationRefusal(view: u32) bool {
     g_int.acquire();
     defer g_int.release();
-    for (&g_int.slots) |*slot| if (slot.used and slot.view_id == view) return slot.refused_main;
-    return false;
+    const slot = g_int.slotByView(view) orelse return false;
+    return slot.refused_main;
 }
 
-fn recordNavigationRefusal(slot: *ISlot, url: []const u8) void {
-    if (slot.pol == null or slot.pol.?.navigation_guard == null) return;
+/// Under the lock. A main document was refused: keep what the client is
+/// owed in its place (`ev_load_error`, posted by the main thread). The
+/// engine itself says only ERR_ABORTED, exactly as for a load that a newer
+/// one displaced, so nobody else can tell the client that no document is
+/// coming.
+///
+/// Only for a navigation the client asked for: one the page started leaves
+/// its document standing, and that document did not fail. On a guarded view
+/// the client is told of the page's own too, as a failed load like the
+/// others, because it reads the refused url (an OAuth callback).
+fn recordNavigationRefusal(slot: *ISlot, url: []const u8, reason: proto.NetReason) void {
+    const guarded = if (slot.pol) |pol| pol.navigation_guard != null else false;
+    if (!slot.client_nav and !guarded) return;
     slot.refused_main = true;
     slot.refused_pending = true;
+    slot.refused_reason = reason;
     // Never return a prefix as an authorization credential. Overlong targets
     // stay blocked and produce an empty URL with an explicit refusal message.
-    slot.refused_url_len = if (url.len <= slot.refused_url.len) @intCast(url.len) else 0;
+    slot.refused_url_cut = url.len > slot.refused_url.len;
+    slot.refused_url_len = if (slot.refused_url_cut) 0 else @intCast(url.len);
     @memcpy(slot.refused_url[0..slot.refused_url_len], url[0..slot.refused_url_len]);
 }
 
-pub fn recordMainNavigationRefusal(view: u32, url: []const u8) void {
-    g_int.acquire();
-    defer g_int.release();
-    for (&g_int.slots) |*slot| if (slot.used and slot.view_id == view) {
-        recordNavigationRefusal(slot, url);
-        return;
+/// A main-frame navigation refused before the engine made a request for
+/// it. The gate never sees that request, so its log row is written here.
+/// Returns whether the client is told (`recordNavigationRefusal`).
+pub fn navigationRefused(self: *Host, view: u32, nav: Navigation, reason: proto.NetReason) bool {
+    const told = blk: {
+        g_int.acquire();
+        defer g_int.release();
+        const slot = g_int.slotByView(view) orelse return false;
+        slot.client_nav = nav.by == .client;
+        if (nav.url.len > 0) {
+            const hop: ?*LogEntry = if (nav.is_redirect) if (slot.ring) |ring| openRedirect(ring) else null else null;
+            slot.total +%= 1;
+            slot.blocked +%= 1;
+            slot.dirty = true;
+            logRequest(slot, if (hop) |e| e.req_id else 0, nowMs(), .document, reason, nav.method, nav.url);
+        }
+        slot.refused_main = false;
+        // As in `navigationAllowed`: the page's own takes no news away.
+        if (nav.by == .client) slot.refused_pending = false;
+        recordNavigationRefusal(slot, nav.url, reason);
+        break :blk slot.refused_main;
     };
+    flushNavigationRefusals(self);
+    return told;
 }
 
-/// CEF may commit the initial about:blank (or an error document) AFTER a
-/// navigation was refused. Clients clear their previous error on load-start;
-/// republish the retained refusal immediately after that event. An allowed
-/// navigation's preflight clears the latch, so it cannot inherit this error.
-pub fn navigationLoadStarted(self: *Host, view: u32) void {
+/// A main-frame document started. CEF may commit a fresh view's own
+/// about:blank AFTER the navigation it was created for was refused, and a
+/// client drops its previous error on load-start: tell it again then. Any
+/// other document is what the view shows now, also one the back/forward
+/// cache restored without asking `refuseNavigation`.
+pub fn navigationLoadStarted(self: *Host, view: u32, is_blank: bool) void {
     {
         g_int.acquire();
         defer g_int.release();
-        for (&g_int.slots) |*slot| if (slot.used and slot.view_id == view) {
+        const slot = g_int.slotByView(view) orelse return;
+        if (is_blank) {
             slot.refused_pending = slot.refused_main;
-            break;
-        };
+        } else {
+            slot.refused_main = false;
+            slot.refused_pending = false;
+            slot.client_nav = false;
+        }
     }
     flushNavigationRefusals(self);
 }
@@ -756,6 +818,8 @@ fn flushNavigationRefusals(self: *Host) void {
         var url: [proto.UNTRUSTED_URL_CAP]u8 = undefined;
         var len: usize = 0;
         var view: u32 = 0;
+        var cut = false;
+        var reason: proto.NetReason = .none;
         {
             g_int.acquire();
             defer g_int.release();
@@ -763,15 +827,24 @@ fn flushNavigationRefusals(self: *Host) void {
             if (slot.used and slot.refused_pending) {
                 slot.refused_pending = false;
                 view = slot.view_id;
+                cut = slot.refused_url_cut;
+                reason = slot.refused_reason;
                 len = slot.refused_url_len;
                 @memcpy(url[0..len], slot.refused_url[0..len]);
             }
         }
-        if (view != 0) self.post(proto.EvLoadError{
+        if (view == 0) continue;
+        var buf: [128]u8 = undefined;
+        self.post(proto.EvLoadError{
             .view = view,
             .code = cef.ERR_BLOCKED_BY_CLIENT,
             .url = url[0..len],
-            .msg = if (len > 0) "main-frame destination refused by navigation guard" else "navigation refusal URL too long",
+            .msg = if (cut)
+                "navigation refusal URL too long"
+            else if (reason == .filter_list)
+                "navigation refused by the content-blocking filter"
+            else
+                std.fmt.bufPrint(&buf, "navigation refused by network policy: {s}", .{proto.reasonName(reason)}) catch "navigation refused by network policy",
         });
     }
 }
@@ -887,6 +960,10 @@ pub fn flushNetPolicy(self: *Host) void {
                 if (s.pc.exhausted == .none) s.pc.exhausted = .deadline;
                 s.deadline_stopped = true;
                 s.pol_dirty = true;
+                // `stop_load` ends a document still on its way like any
+                // abort; the client is waiting for it.
+                if (s.client_nav) if (s.ring) |ring| if (openDocument(ring)) |e|
+                    recordNavigationRefusal(s, e.url[0..e.url_len], .deadline);
                 stops[nstops] = s.view_id;
                 nstops += 1;
             }
@@ -1693,11 +1770,42 @@ fn openEntry(ring: *[NLOG]LogEntry, req_id: u64) ?*LogEntry {
     return best;
 }
 
+/// Under the lock. The view's newest main document, while its request is
+/// still open.
+fn openDocument(ring: *[NLOG]LogEntry) ?*LogEntry {
+    const e = newestDocument(ring) orelse return null;
+    return if (e.done) null else e;
+}
+
+/// Under the lock. The view's newest main document, when it ended in a
+/// server redirect whose target has no row yet.
+fn openRedirect(ring: *[NLOG]LogEntry) ?*LogEntry {
+    const e = newestDocument(ring) orelse return null;
+    return if (e.redirect and !e.continued) e else null;
+}
+
+fn newestDocument(ring: *[NLOG]LogEntry) ?*LogEntry {
+    var best: ?*LogEntry = null;
+    for (ring) |*e| {
+        if (e.seq == 0 or e.rtype != @intFromEnum(filter.RType.document)) continue;
+        if (best == null or e.seq > best.?.seq) best = e;
+    }
+    return best;
+}
+
 pub const ISlot = struct {
+    /// The main document refused last, as `recordNavigationRefusal` keeps
+    /// it: until the view moves on, and `pending` until the client is told.
     refused_main: bool = false,
     refused_pending: bool = false,
+    refused_reason: proto.NetReason = .none,
+    refused_url_cut: bool = false,
     refused_url_len: u16 = 0,
     refused_url: [proto.UNTRUSTED_URL_CAP]u8 = undefined,
+    /// The client asked for the main-frame navigation under way, and no
+    /// document has come of it yet. The main thread sets it before the
+    /// engine makes the navigation's request.
+    client_nav: bool = false,
     used: bool = false,
     cef_id: c_int = 0,
     view_id: u32 = 0,
@@ -1780,6 +1888,14 @@ pub const Intercept = struct {
     pub fn slotByCef(self: *Intercept, cef_id: c_int) ?*ISlot {
         for (&self.slots) |*s| {
             if (s.used and s.cef_id == cef_id) return s;
+        }
+        return null;
+    }
+
+    /// The slot of a view. Under the lock.
+    fn slotByView(self: *Intercept, view: u32) ?*ISlot {
+        for (&self.slots) |*s| {
+            if (s.used and s.view_id == view) return s;
         }
         return null;
     }
@@ -2309,6 +2425,7 @@ fn denyRequest(cef_id: c_int, reason: proto.NetReason, req_id: u64, rtype: filte
     s.total +%= 1;
     s.blocked +%= 1;
     s.dirty = true;
+    if (rtype == .document) recordNavigationRefusal(s, url, reason);
     logRequest(s, req_id, now, rtype, reason, method, url);
 }
 
@@ -2542,7 +2659,8 @@ pub fn onBeforeResourceLoad(
                 }
             }
             const reason: proto.NetReason = if (pol_reason != .none) pol_reason else if (verdict) .filter_list else .none;
-            if (verdict and rtype == .document) recordNavigationRefusal(s, url_unf);
+            // An unfollowed redirect is what its caller asked for, no failure.
+            if (verdict and rtype == .document and reason != .redirect_refused) recordNavigationRefusal(s, url_unf, reason);
             logRequest(s, req_id, now, rtype, reason, method, url_unf);
         }
     }
@@ -2703,7 +2821,8 @@ pub fn onResourceRedirect(
     const slot = g_int.slotByCef(get_id(b)) orelse return;
     const policy = slot.pol orelse return;
     const guard = policy.navigation_guard orelse return;
-    if (guard.decide(target.slice(), .document) != .none) recordNavigationRefusal(slot, target.slice());
+    const reason = guard.decide(target.slice(), .document);
+    if (reason != .none) recordNavigationRefusal(slot, target.slice(), reason);
 }
 
 /// The net error a finished load ended with: the response's own code,

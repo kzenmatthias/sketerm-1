@@ -1202,9 +1202,6 @@ pub const View = struct {
     /// Where the tab stands against idle closing.
     idle: webtabs.Idle = .off,
 
-    /// The requested navigation cannot arrive: a certificate the
-    /// caller did not accept, or a load that already failed. Polling
-    /// for a settle past this point only burns the timeout.
     /// The `persistence` fact: `webpersist.derive` over this view.
     pub fn persistence(self: View, arena: std.mem.Allocator, mode: Mode) !webpersist.Persistence {
         return webpersist.derive(arena, .{
@@ -1216,6 +1213,10 @@ pub const View = struct {
         });
     }
 
+    /// The requested navigation cannot arrive: a certificate the caller
+    /// did not accept, or a load that already failed, a document the
+    /// helper itself refused included. Polling for a settle past this
+    /// point only burns the timeout.
     pub fn loadBlocked(self: View) bool {
         if (self.cert) |ce| if (!std.mem.eql(u8, ce.state, "accepted")) return true;
         return self.load_error != null;
@@ -2962,6 +2963,15 @@ pub const WaitReport = struct {
     detail: []const u8,
     elapsed_ms: i64,
 };
+
+/// What a navigating call whose page never came (`View.loadBlocked`) says
+/// instead of waiting and of a snapshot: the view holds the page before
+/// it, the engine's error page or a blank one, and an answer about any of
+/// those reads as one about the page asked for.
+fn notWaited(w: NavWait) WaitReport {
+    return .{ .@"for" = @tagName(w.what), .arg = if (w.arg.len > 0) w.arg else null, .met = false, .detail = "not waited: the requested page did not load", .elapsed_ms = 0 };
+}
+const NOT_SNAPSHOTTED = "skipped: the requested page did not load";
 
 /// A `wait` option: `"load"`, or `{for, arg, timeout_ms}`.
 pub const NavWait = struct { what: webnav.WaitFor, arg: []const u8 = "", budget: i64 = 15_000 };
@@ -5717,7 +5727,7 @@ const OpenRun = struct {
         if (drv == .gui) g_tabs.touch(tabs_alloc, tabKey(.gui, self.v), clock.nowMs()) catch {};
         if (self.nav_wait) |w| {
             if (self.v.loadBlocked()) {
-                self.post.wait = .{ .@"for" = @tagName(w.what), .arg = if (w.arg.len > 0) w.arg else null, .met = false, .detail = "not waited: the requested page did not load", .elapsed_ms = 0 };
+                self.post.wait = notWaited(w);
             } else {
                 self.wait_t0 = drv.now();
                 switch (try WaitProbe.init(drv, arena, self.v, w.what, w.arg, w.budget)) {
@@ -5745,10 +5755,7 @@ const OpenRun = struct {
     fn finish(self: *OpenRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
         // A fresh view's log starts with this navigation: cursor 0.
         if (self.url != null) self.post.nav = try navOf(drv, arena, self.v, 0, self.url, self.nav_started);
-        // Whatever document the view holds is the engine's error page or
-        // the blank one; a tree of it reads as "the page is empty", which
-        // is the wrong conclusion.
-        if (self.v.loadBlocked()) return try self.result(drv, arena, false, null, "skipped: the requested page did not load");
+        if (self.v.loadBlocked()) return try self.result(drv, arena, false, null, NOT_SNAPSHOTTED);
         // `snapshot:"none"` skips the tree for opens that only need a
         // view (a screenshot, a viewport): the full tree of a page the
         // caller will not read is the single most expensive part of this
@@ -5824,7 +5831,9 @@ const NavigateRun = struct {
                     .done => {},
                     .reply => |r| return r,
                 };
-                if (self.nav_wait) |w| {
+                if (self.nav_wait) |w| if (self.navigates and self.settled.loadBlocked()) {
+                    self.post.wait = notWaited(w);
+                } else {
                     self.wait_t0 = drv.now();
                     switch (try WaitProbe.init(drv, arena, self.settled, w.what, w.arg, w.budget)) {
                         .done => |o| self.applyWait(o, drv.now() - self.wait_t0),
@@ -5835,7 +5844,7 @@ const NavigateRun = struct {
                             return null;
                         },
                     }
-                }
+                };
                 return self.finish(drv, arena);
             },
             .wait => {
@@ -5907,6 +5916,7 @@ const NavigateRun = struct {
         if (!(eql(u8, snap_want, "none") or eql(u8, snap_want, "delta") or eql(u8, snap_want, "full")))
             return try mcp.errRes(arena, .invalid_args, "web_navigate 'snapshot' must be none|delta|full");
         if (eql(u8, snap_want, "none")) return try navigateResult(arena, drv.mode(), self.settled, null, "", null, self.post);
+        if (self.navigates and self.settled.loadBlocked()) return try navigateResult(arena, drv.mode(), self.settled, null, "", NOT_SNAPSHOTTED, self.post);
         switch (try OpFlight.start(drv, arena, self.view.pane, .{
             .op = "snapshot",
             .mode = if (eql(u8, snap_want, "full")) "full" else "auto",
@@ -9430,6 +9440,66 @@ test "a refused certificate is a fact and a sentence on every result, and web_op
     const ok = try navigateResult(arena, .headless, v, null, "", null, .{});
     const otext = (try mcp.expectToolResultShape(arena, "web_navigate", ok)).object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, otext, "accepted by fingerprint") != null);
+}
+
+test "web_navigate to a refused document answers at once, and never with the page before it" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = std.testing;
+    // The GUI drives the same steps as the headless engine; what a page
+    // still showing would answer (a met wait, its tree) is never asked for.
+    const refused = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://example.com/\",\"focused\":true,\"load_seq\":1," ++
+        "\"load_error\":{\"code\":-20,\"url\":\"https://refused.test/\",\"msg\":\"navigation refused by the content-blocking filter\"}}]}";
+    const log = "{\"next_seq\":3,\"detail\":true,\"entries\":[" ++
+        "{\"seq\":1,\"blocked\":false,\"type\":\"document\",\"method\":\"GET\",\"url\":\"https://a.test/x\",\"status\":302,\"redirect\":true}," ++
+        "{\"seq\":2,\"blocked\":true,\"type\":\"document\",\"method\":\"GET\",\"url\":\"https://refused.test/\",\"reason\":\"filter_list\",\"prev_seq\":1}]}";
+    const pulled = struct {
+        fn of(ar: std.mem.Allocator, json: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(ar, "{{\"ok\":true,\"done\":true,\"payload\":{f}}}", .{std.json.fmt(json, .{})});
+        }
+    }.of;
+    const Clock = struct {
+        var now: i64 = 0;
+        fn nowMs(_: *anyopaque) i64 {
+            return now;
+        }
+        fn sleepMs(_: *anyopaque, ms: u32) void {
+            now += ms;
+        }
+    };
+    Clock.now = 0;
+    var fake = ScriptedBackend{
+        .allocator = t.allocator,
+        .responses = &.{
+            ONE_VIEW,
+            "{\"ok\":true,\"token\":1}",
+            try pulled(arena, "{\"next_seq\":1,\"detail\":true,\"entries\":[]}"),
+            "{\"ok\":true}",
+            refused,
+            "{\"ok\":true,\"token\":2}",
+            try pulled(arena, log),
+        },
+    };
+    defer fake.deinit();
+    var backend = fake.backend();
+    backend.nowMs = Clock.nowMs;
+    backend.sleepMs = Clock.sleepMs;
+    const out = try webTool(arena, backend, "web_navigate", try jsonArgs(
+        arena,
+        "{\"pane\":7,\"url\":\"https://a.test/x\",\"timeout_ms\":10000,\"snapshot\":\"full\",\"wait\":{\"for\":\"selector\",\"arg\":\"title\"}}",
+    ));
+    try t.expect(Clock.now < 1000);
+    try t.expectEqual(fake.responses.len, fake.requests.items.len);
+    const sc = (try mcp.expectToolResultShape(arena, "web_navigate", out)).object.get("structuredContent").?.object;
+    const nav = sc.get("navigation").?.object;
+    try t.expectEqualStrings("blocked", nav.get("outcome").?.string);
+    try t.expectEqualStrings("filter_list", nav.get("blocked_reason").?.string);
+    try t.expectEqualStrings("https://refused.test/", nav.get("url").?.string);
+    try t.expectEqual(@as(usize, 1), nav.get("redirects").?.array.items.len);
+    try t.expect(!sc.get("wait").?.object.get("met").?.bool);
+    try t.expectEqualStrings(NOT_SNAPSHOTTED, sc.get("snapshot_error").?.string);
+    try t.expect(sc.get("document") == null);
 }
 
 test "a network-change retry is a fact and a sentence, and does not block the load" {

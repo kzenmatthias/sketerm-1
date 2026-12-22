@@ -88,12 +88,14 @@ pub const Drain = enum {
 /// Bytes one `drain` reads at most, so a flooding peer cannot starve its caller's event loop or deadline.
 pub const drain_budget: usize = 4 * 1024 * 1024;
 
-/// Read a non-blocking socket into `in` until it would block, a read comes up short, or `drain_budget` is spent,
-/// appending passed descriptors to `fds`.
+/// Read a non-blocking socket into `in` until it holds nothing more or `drain_budget` is spent, appending
+/// passed descriptors to `fds`. A read that comes up short says the socket is empty, except when it brought
+/// descriptors: the kernel ends a read at the message that carries them, whatever is queued behind it.
 pub fn drain(fd: c_int, allocator: std.mem.Allocator, in: *std.ArrayList(u8), fds: *std.ArrayList(c_int)) Drain {
     var buf: [64 * 1024]u8 = undefined;
     var budget: usize = drain_budget;
     while (budget > 0) {
+        const held = fds.items.len;
         const n = recv(fd, &buf, allocator, fds);
         if (n == 0) return .eof;
         if (n < 0) {
@@ -105,7 +107,7 @@ pub fn drain(fd: c_int, allocator: std.mem.Allocator, in: *std.ArrayList(u8), fd
         const got: usize = @intCast(n);
         in.appendSlice(allocator, buf[0..got]) catch return .failed;
         budget -|= got;
-        if (got < buf.len) return .open;
+        if (got < buf.len and fds.items.len == held) return .open;
     }
     return .open;
 }
@@ -144,7 +146,7 @@ test "pack and recv carry two descriptors across a socketpair" {
     for (list.items) |fd| try t.expect(c.fcntl(fd, c.F_GETFD) & c.FD_CLOEXEC != 0);
 }
 
-test "drain reads to EAGAIN, keeps every descriptor of one message, and reports eof" {
+test "drain reads to EAGAIN past a message with descriptors, keeps them all, and reports eof" {
     const t = std.testing;
     var pair: [2]c_int = undefined;
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) != 0) return error.SkipZigTest;
@@ -168,6 +170,8 @@ test "drain reads to EAGAIN, keeps every descriptor of one message, and reports 
     mh.msg_control = &cbuf;
     mh.msg_controllen = @intCast(pack(&cbuf, &pipe_fds));
     try t.expectEqual(@as(isize, bytes.len), c.sendmsg(pair[0], &mh, 0));
+    // Queued behind the descriptors, before anybody reads.
+    try t.expectEqual(@as(isize, 6), c.write(pair[0], " again", 6));
 
     var in: std.ArrayList(u8) = .empty;
     defer in.deinit(t.allocator);
@@ -178,12 +182,12 @@ test "drain reads to EAGAIN, keeps every descriptor of one message, and reports 
     };
     // 1. Bytes then EAGAIN: the connection stays open, both descriptors arrive close-on-exec.
     try t.expectEqual(Drain.open, drain(pair[1], t.allocator, &in, &fds));
-    try t.expectEqualStrings("hello", in.items);
+    try t.expectEqualStrings("hello again", in.items);
     try t.expectEqual(@as(usize, 2), fds.items.len);
     for (fds.items) |fd| try t.expect(c.fcntl(fd, c.F_GETFD) & c.FD_CLOEXEC != 0);
     // 2. Nothing pending: still open, nothing appended.
     try t.expectEqual(Drain.open, drain(pair[1], t.allocator, &in, &fds));
-    try t.expectEqual(@as(usize, 5), in.items.len);
+    try t.expectEqual(@as(usize, 11), in.items.len);
     // 3. The peer hangs up: eof.
     _ = c.close(pair[0]);
     tx_open = false;

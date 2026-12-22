@@ -3484,28 +3484,27 @@ pub const Host = struct {
     pub const flushDownloadProgress = host_dl.flushDownloadProgress;
     pub const dropDownloadsOf = host_dl.dropDownloadsOf;
 
-    /// Record a refused attempt without changing the view's actual document or resource-gate counts.
-    fn refuseNavigation(self: *Host, v: *View, target: []const u8, main: bool) bool {
-        const guarded = host_icpt.navigationGuardReason(v.id, target, main);
-        const reason = if (guarded != .none) guarded else host_icpt.navigationBudget(v.id, main, netpolicy.schemeOf(target), nowMs());
+    /// Judge a navigation before the engine makes a request for it; true
+    /// when it must not go ahead. The view's document stands then and its
+    /// resource-gate counts stay as they are. The refusal is logged and, as
+    /// `recordNavigationRefusal` decides, told to the client together with a
+    /// failed load: always for a navigation the client asked for, for the
+    /// page's own only on a guarded view.
+    fn refuseNavigation(self: *Host, v: *View, nav: host_icpt.Navigation) bool {
+        const main = nav.by != .subframe;
+        const guarded = host_icpt.navigationGuardReason(v.id, nav.url, main);
+        const reason = if (guarded != .none) guarded else host_icpt.navigationBudget(v.id, main, netpolicy.schemeOf(nav.url), nowMs());
         if (reason == .none) {
-            if (main and target.len > 0) host_icpt.clearNavigationRefusal(v.id);
+            if (main and nav.url.len > 0) host_icpt.navigationAllowed(self, v.id, nav.by);
             return false;
         }
         self.post(host_icpt.netPolicyFrame(v.id));
         // Only the engine path reaches here mid-deferral (client frames are
         // queued behind it): the refused requested document is its terminal.
-        if (main and v.initial_url != null and !bootstrapLoad(v, target)) self.settleInitialNavigation(v, true);
+        if (main and v.initial_url != null and !bootstrapLoad(v, nav.url)) self.settleInitialNavigation(v, true);
         if (main) {
-            host_icpt.recordMainNavigationRefusal(v.id, target);
-            var buf: [128]u8 = undefined;
-            self.post(proto.EvLoadError{
-                .view = v.id,
-                .code = cef.ERR_BLOCKED_BY_CLIENT,
-                .url = target,
-                .msg = std.fmt.bufPrint(&buf, "navigation refused by network policy: {s}", .{proto.reasonName(reason)}) catch "navigation refused by network policy",
-            });
-            self.post(proto.EvLoad{ .view = v.id, .state = @intFromEnum(proto.LoadState.failed), .url = target });
+            if (host_icpt.navigationRefused(self, v.id, nav, reason))
+                self.post(proto.EvLoad{ .view = v.id, .state = @intFromEnum(proto.LoadState.failed), .url = nav.url });
             // No CEF call means no later loading-state callback to restore a
             // client's optimistic requested URL. Publish the retained state.
             self.post(proto.EvNavState{
@@ -3538,7 +3537,7 @@ pub const Host = struct {
             self.postNavState(v);
             return;
         }
-        if (self.refuseNavigation(v, req.url, true)) return;
+        if (self.refuseNavigation(v, .{ .url = req.url, .by = .client })) return;
         // A discarded view is revived straight AT the requested address
         // rather than at the one it was discarded holding: reviving
         // first and navigating after would mint a document nobody asked
@@ -3618,7 +3617,7 @@ pub const Host = struct {
                 // The wire names no back/forward target; don't invent one from
                 // the current URL. CEF supplies the actual URL if it proceeds.
                 const target = if (action == .back or action == .forward) "" else v.url;
-                if (self.refuseNavigation(v, target, true)) return;
+                if (self.refuseNavigation(v, .{ .url = target, .by = .client })) return;
             },
             .stop => if (v.discarded) return,
             else => return,
@@ -5855,7 +5854,9 @@ test "late bootstrap load-start retains a guarded redirect refusal until an allo
         .navigation_guard = "{\"hosts\":[{\"host\":\"auth.openai.com\"}]}",
     });
     const callback = "http://localhost:1455/auth/callback?state=fixture&code=" ++ &@as([1000:0]u8, @splat('x'));
-    host_icpt.recordMainNavigationRefusal(v.id, callback);
+    interceptRegister(host.gpa, v.id, v.cef_id);
+    // The page's own redirect: a guarded view is told of every refusal.
+    try std.testing.expect(RefusalTest.navigate(&.{callback}, cef.TT_LINK));
     host.flushInterceptStatus();
     while (out.front()) |msg| out.advance(msg.bytes.len);
 
@@ -5884,13 +5885,337 @@ test "late bootstrap load-start retains a guarded redirect refusal until an allo
         out.advance(msg.bytes.len);
     }
     try std.testing.expect(started and refused);
-    try std.testing.expect(!host.refuseNavigation(v, "https://auth.openai.com/login", true));
+    try std.testing.expect(!host.refuseNavigation(v, .{ .url = "https://auth.openai.com/login", .by = .client }));
     onLoadStart(null, &CallbackArgTest.browser, &CallbackArgTest.frame, 0);
     host.flushInterceptStatus();
     while (out.front()) |msg| {
         var reader = proto.Reader.init(msg.bytes);
         try std.testing.expect((try reader.next()).?.tag != .ev_load_error);
         out.advance(msg.bytes.len);
+    }
+}
+
+/// A request walked through the callbacks in the engine's own order (traced
+/// on CEF 158, 2026-12-22): for the address and for every redirect hop
+/// `on_before_browse` on the UI thread, then the resource gate, all under
+/// one request id; a refused document ends in `on_load_error` ERR_ABORTED
+/// and leaves the document before it standing.
+const RefusalTest = struct {
+    const address: cef.cef_transition_type_t = cef.TT_EXPLICIT | cef.TT_DIRECT_LOAD_FLAG;
+    var url: []const u8 = "";
+    var transition: cef.cef_transition_type_t = 0;
+    var rtype: cef.cef_resource_type_t = cef.RT_MAIN_FRAME;
+    var id: u64 = 0;
+    var frame_url: []const u8 = "";
+
+    fn str(text: []const u8) cef.cef_string_userfree_t {
+        const out = cef.cef_string_userfree_utf16_alloc();
+        if (out != null) setStr(text, out);
+        return out;
+    }
+    fn getUrl(_: [*c]cef.cef_request_t) callconv(.c) cef.cef_string_userfree_t {
+        return str(url);
+    }
+    fn getMethod(_: [*c]cef.cef_request_t) callconv(.c) cef.cef_string_userfree_t {
+        return str("GET");
+    }
+    fn getTransition(_: [*c]cef.cef_request_t) callconv(.c) cef.cef_transition_type_t {
+        return transition;
+    }
+    fn getType(_: [*c]cef.cef_request_t) callconv(.c) cef.cef_resource_type_t {
+        return rtype;
+    }
+    fn getId(_: [*c]cef.cef_request_t) callconv(.c) u64 {
+        return id;
+    }
+    fn getStatus(_: [*c]cef.cef_response_t) callconv(.c) c_int {
+        return 302;
+    }
+    fn getFrameUrl(_: [*c]cef.cef_frame_t) callconv(.c) cef.cef_string_userfree_t {
+        return str(frame_url);
+    }
+
+    /// Whether the last of `hops` was refused.
+    fn load(hops: []const []const u8, kind: cef.cef_resource_type_t, how: cef.cef_transition_type_t) bool {
+        const browser = &CallbackArgTest.browser;
+        const frame = &CallbackArgTest.frame;
+        var request = std.mem.zeroes(cef.cef_request_t);
+        request.base.release = CallbackArgTest.rel;
+        request.get_url = getUrl;
+        request.get_method = getMethod;
+        request.get_transition_type = getTransition;
+        request.get_resource_type = getType;
+        request.get_identifier = getId;
+        var response = std.mem.zeroes(cef.cef_response_t);
+        response.base.release = CallbackArgTest.rel;
+        response.get_status = getStatus;
+        id += 1;
+        rtype = kind;
+        transition = how;
+        const main = kind == cef.RT_MAIN_FRAME;
+        for (hops, 0..) |hop, i| {
+            url = hop;
+            if ((main and onBeforeBrowse(null, browser, frame, &request, 0, @intFromBool(i > 0)) != 0) or
+                host_icpt.onBeforeResourceLoad(null, browser, frame, &request, null) == cef.RV_CANCEL)
+            {
+                if (main) aborted(hop);
+                return true;
+            }
+            if (i + 1 < hops.len) host_icpt.onResourceRedirect(null, browser, frame, &request, &response, null);
+        }
+        return false;
+    }
+
+    fn navigate(hops: []const []const u8, how: cef.cef_transition_type_t) bool {
+        return load(hops, cef.RT_MAIN_FRAME, how);
+    }
+
+    fn aborted(failed: []const u8) void {
+        var text = std.mem.zeroes(cef.cef_string_t);
+        setStr(failed, &text);
+        defer cef.cef_string_utf16_clear(&text);
+        onLoadError(null, &CallbackArgTest.browser, &CallbackArgTest.frame, cef.ERR_ABORTED, null, &text);
+    }
+
+    fn started(document: []const u8) void {
+        frame_url = document;
+        CallbackArgTest.frame.get_url = getFrameUrl;
+        onLoadStart(null, &CallbackArgTest.browser, &CallbackArgTest.frame, 0);
+    }
+
+    const Told = struct { errors: usize = 0, url: []const u8 = "", msg: []const u8 = "", failed: usize = 0 };
+
+    /// What one poll iteration tells the client about its document.
+    fn told(host: *Host, out: *proto.Outbox, arena: std.mem.Allocator) !Told {
+        host.flushNetPolicy();
+        host.flushInterceptStatus();
+        var t: Told = .{};
+        while (out.front()) |msg| {
+            var reader = proto.Reader.init(msg.bytes);
+            while (try reader.next()) |wire| switch (wire.tag) {
+                .ev_load_error => {
+                    const ev = try proto.decode(proto.EvLoadError, wire.payload);
+                    try std.testing.expectEqual(@as(i32, cef.ERR_BLOCKED_BY_CLIENT), ev.code);
+                    t.errors += 1;
+                    t.url = try arena.dupe(u8, ev.url);
+                    t.msg = try arena.dupe(u8, ev.msg);
+                },
+                .ev_load => if ((try proto.decode(proto.EvLoad, wire.payload)).state == @intFromEnum(proto.LoadState.failed)) {
+                    t.failed += 1;
+                },
+                else => {},
+            };
+            out.advance(msg.bytes.len);
+        }
+        return t;
+    }
+
+    /// A view on https://site.example/healthy whose policy allows that host
+    /// and blocked.example, and a filter that blocks the second's pages.
+    fn begin(host: *Host, engine: *filter.Engine, max_navigations: u32, deadline_ms: u32) !*View {
+        try std.testing.expect(apiHash());
+        CallbackArgTest.reset();
+        g_host = host;
+        const v = try host.registerView(ViewConstructionTest.req(95, 0));
+        v.cef_id = CallbackArgTest.cef_id;
+        interceptRegister(host.gpa, v.id, v.cef_id);
+        host.netPolicySet(.{
+            .view = v.id,
+            .serial = 1,
+            .flags = 0,
+            .block_types = 0,
+            .allow_schemes = netpolicy.default_schemes,
+            .max_requests = 0,
+            .max_bytes = 0,
+            .max_navigations = max_navigations,
+            .deadline_ms = deadline_ms,
+            .allow_top = &.{ "site.example", "blocked.example" },
+            .allow_sub = &.{},
+        });
+        try engine.addList("||blocked.example^$document\n");
+        host_icpt.g_int.engine = engine;
+        started("https://site.example/healthy");
+        host.setUrl(v, "https://site.example/healthy");
+        return v;
+    }
+
+    fn end() void {
+        host_icpt.g_int.engine = null;
+        g_host = null;
+    }
+};
+
+test "a main document the helper refuses is answered to the client that asked for it, and to nobody else" {
+    const site = "https://site.example/r";
+    const other = "https://other.example/t";
+    const blocked = "https://blocked.example/t";
+    const cases = [_]struct {
+        what: []const u8,
+        hops: []const []const u8,
+        how: cef.cef_transition_type_t = RefusalTest.address,
+        kind: cef.cef_resource_type_t = cef.RT_MAIN_FRAME,
+        reason: proto.NetReason,
+        max_navigations: u32 = 0,
+        no_redirect: bool = false,
+        /// The client waits for a reload or a history move.
+        waiting: bool = false,
+        told: ?[]const u8 = null,
+    }{
+        .{ .what = "policy, first request", .hops = &.{other}, .reason = .top_host, .told = "navigation refused by network policy: top_host" },
+        .{ .what = "policy, redirect hop", .hops = &.{ site, other }, .reason = .redirect_host, .told = "navigation refused by network policy: redirect_host" },
+        .{ .what = "policy, third hop", .hops = &.{ site, site, other }, .reason = .redirect_host, .told = "navigation refused by network policy: redirect_host" },
+        .{ .what = "filter, first request", .hops = &.{blocked}, .reason = .filter_list, .told = "navigation refused by the content-blocking filter" },
+        .{ .what = "filter, redirect hop", .hops = &.{ site, blocked }, .reason = .filter_list, .told = "navigation refused by the content-blocking filter" },
+        .{ .what = "budget, redirect hop", .hops = &.{ site, site }, .reason = .nav_cap, .max_navigations = 1, .told = "navigation refused by network policy: nav_cap" },
+        .{ .what = "the client's reload", .hops = &.{ site, other }, .how = cef.TT_RELOAD, .waiting = true, .reason = .redirect_host, .told = "navigation refused by network policy: redirect_host" },
+        .{ .what = "the client's step back", .hops = &.{other}, .how = cef.TT_FORWARD_BACK_FLAG, .waiting = true, .reason = .top_host, .told = "navigation refused by network policy: top_host" },
+        .{ .what = "the page's step back", .hops = &.{other}, .how = cef.TT_FORWARD_BACK_FLAG, .reason = .top_host },
+        .{ .what = "a link", .hops = &.{other}, .how = cef.TT_LINK, .reason = .top_host },
+        .{ .what = "a link that redirects", .hops = &.{ site, other }, .how = cef.TT_LINK, .reason = .redirect_host },
+        .{ .what = "a script's location", .hops = &.{blocked}, .how = cef.TT_CLIENT_REDIRECT_FLAG, .reason = .filter_list },
+        .{ .what = "a link over the budget", .hops = &.{ site, site }, .how = cef.TT_LINK, .max_navigations = 1, .reason = .nav_cap },
+        // A download the client asked for left it waiting for a document.
+        .{ .what = "a link after a download", .hops = &.{other}, .how = cef.TT_LINK, .waiting = true, .reason = .top_host },
+        .{ .what = "an iframe", .hops = &.{other}, .kind = cef.RT_SUB_FRAME, .reason = .sub_host },
+        .{ .what = "an image", .hops = &.{other}, .kind = cef.RT_IMAGE, .reason = .sub_host },
+        .{ .what = "an unfollowed redirect", .hops = &.{ site, other }, .no_redirect = true, .reason = .redirect_refused },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.what});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        var out = proto.Outbox.init(std.testing.allocator);
+        defer out.deinit();
+        var host = Host.init(std.testing.allocator, &out);
+        defer host.deinit();
+        var engine = filter.Engine.init(std.testing.allocator);
+        defer engine.deinit();
+        const v = try RefusalTest.begin(&host, &engine, case.max_navigations, 0);
+        defer RefusalTest.end();
+        const slot = host_icpt.interceptSlotFor(host.gpa, v.id).?;
+        slot.no_redirect = case.no_redirect;
+        _ = try RefusalTest.told(&host, &out, arena_state.allocator());
+        _ = try host.pushPending(v, .{ .req = 1, .kind = .read });
+        if (case.waiting or (case.told != null and case.how == RefusalTest.address)) host.beginClientNavigation(v);
+
+        try std.testing.expect(RefusalTest.load(case.hops, case.kind, case.how));
+        const got = try RefusalTest.told(&host, &out, arena_state.allocator());
+        if (case.told) |msg| {
+            try std.testing.expectEqual(@as(usize, 1), got.errors);
+            try std.testing.expectEqualStrings(case.hops[case.hops.len - 1], got.url);
+            try std.testing.expectEqualStrings(msg, got.msg);
+            // The document before it stands and answers again.
+            try std.testing.expect(!v.sem_nav.loading and !v.sem_nav.waiting_load_start);
+            try std.testing.expect(!v.pending.items[0].rearm);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), got.errors);
+            try std.testing.expectEqual(@as(usize, 0), got.failed);
+        }
+        try std.testing.expectEqualStrings("https://site.example/healthy", v.url);
+        // Told once: a later iteration has nothing to add.
+        try std.testing.expectEqual(@as(usize, 0), (try RefusalTest.told(&host, &out, arena_state.allocator())).errors);
+
+        // The request log names the refusal, and the hop it ended.
+        const ring = slot.ring.?;
+        const last = &ring[slot.widx - 1];
+        try std.testing.expectEqualStrings(case.hops[case.hops.len - 1], last.url[0..last.url_len]);
+        try std.testing.expect(last.blocked and last.done);
+        try std.testing.expectEqual(@intFromEnum(case.reason), last.reason);
+        try std.testing.expectEqual(@as(u32, if (case.hops.len > 1) last.seq - 1 else 0), last.prev_seq);
+        try std.testing.expectEqual(@as(u32, 1), slot.blocked);
+        try std.testing.expectEqual(@as(u32, @intCast(case.hops.len)), slot.total);
+    }
+}
+
+test "a refusal is told again after the view's own blank document, and never about a real one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out = proto.Outbox.init(std.testing.allocator);
+    defer out.deinit();
+    var host = Host.init(std.testing.allocator, &out);
+    defer host.deinit();
+    var engine = filter.Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    const v = try RefusalTest.begin(&host, &engine, 0, 0);
+    defer RefusalTest.end();
+
+    // A fresh view's about:blank may commit late, on either side of it.
+    host.beginClientNavigation(v);
+    RefusalTest.started("about:blank");
+    try std.testing.expect(RefusalTest.navigate(&.{"https://other.example/"}, RefusalTest.address));
+    try std.testing.expectEqual(@as(usize, 1), (try RefusalTest.told(&host, &out, arena)).errors);
+    RefusalTest.started("about:blank");
+    try std.testing.expectEqual(@as(usize, 1), (try RefusalTest.told(&host, &out, arena)).errors);
+
+    // The back/forward cache restores a page without `on_before_browse`.
+    RefusalTest.started("https://site.example/restored");
+    try std.testing.expectEqual(@as(usize, 0), (try RefusalTest.told(&host, &out, arena)).errors);
+    RefusalTest.started("about:blank");
+    try std.testing.expectEqual(@as(usize, 0), (try RefusalTest.told(&host, &out, arena)).errors);
+}
+
+test "what the page does next does not swallow a refusal the client has yet to hear" {
+    const refused_url = "https://other.example/";
+    for ([_]struct { what: []const u8, how: cef.cef_transition_type_t, url: []const u8 = "https://site.example/next", spent: bool = false, told: bool }{
+        .{ .what = "a link", .how = cef.TT_LINK, .told = true },
+        .{ .what = "a script's location", .how = cef.TT_CLIENT_REDIRECT_FLAG, .told = true },
+        .{ .what = "a link that is refused", .how = cef.TT_LINK, .spent = true, .told = true },
+        // A newer navigation of the client's own replaces it.
+        .{ .what = "the client's next address", .how = RefusalTest.address, .told = false },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.what});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var out = proto.Outbox.init(std.testing.allocator);
+        defer out.deinit();
+        var host = Host.init(std.testing.allocator, &out);
+        defer host.deinit();
+        var engine = filter.Engine.init(std.testing.allocator);
+        defer engine.deinit();
+        const v = try RefusalTest.begin(&host, &engine, 0, 0);
+        defer RefusalTest.end();
+        _ = try RefusalTest.told(&host, &out, arena);
+
+        // Refused at the gate, on the engine's IO thread. No poll iteration
+        // passes before the next navigation.
+        host.beginClientNavigation(v);
+        try std.testing.expect(RefusalTest.navigate(&.{refused_url}, RefusalTest.address));
+        if (case.spent) host_icpt.interceptSlotFor(host.gpa, v.id).?.pc.exhausted = .nav_cap;
+        try std.testing.expectEqual(case.spent, RefusalTest.navigate(&.{case.url}, case.how));
+        const got = try RefusalTest.told(&host, &out, arena);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.told)), got.errors);
+        if (case.told) try std.testing.expectEqualStrings(refused_url, got.url);
+    }
+}
+
+test "a deadline that stops the document the client waits for is its answer, and nobody else's" {
+    for ([_]struct { how: cef.cef_transition_type_t, arrived: bool, told: bool }{
+        .{ .how = RefusalTest.address, .arrived = false, .told = true },
+        .{ .how = RefusalTest.address, .arrived = true, .told = false },
+        .{ .how = cef.TT_LINK, .arrived = false, .told = false },
+    }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        var out = proto.Outbox.init(std.testing.allocator);
+        defer out.deinit();
+        var host = Host.init(std.testing.allocator, &out);
+        defer host.deinit();
+        var engine = filter.Engine.init(std.testing.allocator);
+        defer engine.deinit();
+        const v = try RefusalTest.begin(&host, &engine, 0, 100_000);
+        defer RefusalTest.end();
+        try std.testing.expect(!RefusalTest.navigate(&.{"https://site.example/slow"}, case.how));
+        if (case.arrived) RefusalTest.started("https://site.example/slow");
+        try std.testing.expectEqual(@as(usize, 0), (try RefusalTest.told(&host, &out, arena_state.allocator())).errors);
+        host_icpt.interceptSlotFor(host.gpa, v.id).?.pc.started_ms -= 100_000;
+        const got = try RefusalTest.told(&host, &out, arena_state.allocator());
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.told)), got.errors);
+        if (case.told) {
+            try std.testing.expectEqualStrings("https://site.example/slow", got.url);
+            try std.testing.expectEqualStrings("navigation refused by network policy: deadline", got.msg);
+        }
     }
 }
 
@@ -5902,6 +6227,10 @@ test "native navigation budget cancellation preserves the document and rearms ex
             if (url != null) setStr("https://site.example/denied", url);
             return url;
         }
+        var transition: cef.cef_transition_type_t = 0;
+        fn getTransition(_: [*c]cef.cef_request_t) callconv(.c) cef.cef_transition_type_t {
+            return transition;
+        }
     };
     for ([_]bool{ false, true }) |untrusted_policy| {
         for ([_]proto.NetReason{ .nav_cap, .request_cap, .byte_cap, .deadline }) |reason| {
@@ -5910,6 +6239,8 @@ test "native navigation budget cancellation preserves the document and rearms ex
                 var request = std.mem.zeroes(cef.cef_request_t);
                 request.base.release = CallbackArgTest.rel;
                 request.get_url = Fake.getUrl;
+                request.get_transition_type = Fake.getTransition;
+                Fake.transition = if (explicit) cef.TT_EXPLICIT | cef.TT_DIRECT_LOAD_FLAG else cef.TT_LINK;
                 var out = proto.Outbox.init(std.testing.allocator);
                 defer out.deinit();
                 var host = Host.init(std.testing.allocator, &out);
@@ -6013,7 +6344,8 @@ test "native navigation budget cancellation preserves the document and rearms ex
                     out.advance(msg.bytes.len);
                 }
                 try std.testing.expectEqual(@as(usize, 1), policy_events);
-                try std.testing.expectEqual(@as(usize, 1), errors);
+                // A link the page followed leaves its document healthy.
+                try std.testing.expectEqual(@as(usize, @intFromBool(explicit)), errors);
                 var failed_url = std.mem.zeroes(cef.cef_string_t);
                 setStr("https://site.example/denied", &failed_url);
                 defer cef.cef_string_utf16_clear(&failed_url);
@@ -8186,6 +8518,19 @@ fn onPdfPrintFinished(
     host.onPrintDone(s.slice(), ok != 0);
 }
 
+/// Who started a main-frame navigation the engine announces. An address
+/// load (`load_url`, a view created at its url) is the client's, and its
+/// transition says so on every redirect hop. Back, forward and reload look
+/// alike whether the client or a script asked, so there it counts whether
+/// the client still waits for one.
+fn navigationAsker(v: *const View, req: *cef.cef_request_t) host_icpt.Navigation.Asker {
+    const get = req.get_transition_type orelse return .page;
+    const transition = get(req);
+    if (transition & cef.TT_DIRECT_LOAD_FLAG != 0) return .client;
+    const again = transition & cef.TT_FORWARD_BACK_FLAG != 0 or transition & cef.TT_SOURCE_MASK == cef.TT_RELOAD;
+    return if (again and v.sem_nav.waiting_load_start) .client else .page;
+}
+
 /// Cancel budget-refused request navigations and settle a deferred first navigation the engine has taken over.
 ///
 /// A back/forward-cache restore never reaches this throttle; only the untrusted helper disables that cache (`untrusted.chromium_features`).
@@ -8195,7 +8540,7 @@ fn onBeforeBrowse(
     frame: [*c]cef.cef_frame_t,
     request: [*c]cef.cef_request_t,
     user_gesture: c_int,
-    _: c_int,
+    is_redirect: c_int,
 ) callconv(.c) c_int {
     defer releaseArg(browser);
     defer releaseArg(frame);
@@ -8213,7 +8558,13 @@ fn onBeforeBrowse(
     // now; every outcome from here, including a refusal below, is CEF's.
     // A refusal settles it terminally inside `refuseNavigation`.
     const settles = main and v.initial_url != null and !Host.bootstrapLoad(v, url.slice());
-    if (!host.refuseNavigation(v, url.slice(), main)) {
+    var method_buf: [8]u8 = undefined;
+    if (!host.refuseNavigation(v, .{
+        .url = url.slice(),
+        .by = if (main) navigationAsker(v, req) else .subframe,
+        .method = if (req.get_method) |get| host_icpt.userfreeInto(get(req), &method_buf) else "",
+        .is_redirect = is_redirect != 0,
+    })) {
         if (untrusted.enabled and browser != null) {
             if (browser.*.get_identifier) |get_id| cef.sk_web_untrusted_navigation(req, frame, get_id(browser), user_gesture);
         }
@@ -8277,16 +8628,13 @@ fn onLoadStart(
     const host = g_host orelse return;
     const v = viewOf(browser) orelse return;
     const main = isMainFrame(frame);
+    // The document that started. `v.url` still names the one before it.
+    const raw_url = if (frame) |f| if (f.*.get_url) |get| get(f) else null else null;
+    defer if (raw_url != null) cef.cef_string_userfree_utf16_free(raw_url);
+    var url = Utf8.init(raw_url);
+    defer url.free();
     if (v.initial_url != null) {
-        if (!main) return;
-        const f: *cef.cef_frame_t = frame orelse return;
-        const get_url = f.get_url orelse return;
-        const raw = get_url(f);
-        defer if (raw != null) cef.cef_string_userfree_utf16_free(raw);
-        if (raw == null) return;
-        var url = Utf8.init(raw);
-        defer url.free();
-        if (url.slice().len == 0) return;
+        if (!main or url.slice().len == 0) return;
         if (Host.bootstrapLoad(v, url.slice())) return;
         host.clearInitialUrl(v);
         host.setUrl(v, url.slice());
@@ -8332,7 +8680,7 @@ fn onLoadStart(
         .state = @intFromEnum(proto.LoadState.started),
         .url = v.url,
     });
-    host_icpt.navigationLoadStarted(host, v.id);
+    host_icpt.navigationLoadStarted(host, v.id, url.slice().len == 0 or std.mem.eql(u8, url.slice(), "about:blank"));
 }
 
 fn onLoadEnd(
@@ -8395,18 +8743,17 @@ fn onLoadError(
     const v = viewOf(browser) orelse return;
     var url = Utf8.init(failed_url);
     defer url.free();
-    // A denied HTTP redirect is reported by CEF against the SOURCE URL (or as
-    // ERR_ABORTED). The IO-thread refusal records the actual destination and
-    // the main-thread flush publishes it; never overwrite it with that source.
-    if (host_icpt.hasNavigationRefusal(v.id)) {
-        if (v.initial_url != null) host.settleInitialNavigation(v, true);
-        host.semRearm(v);
-        return;
-    }
-    if (Host.bootstrapLoad(v, url.slice())) return;
+    // A refused document is reported by CEF as ERR_ABORTED, a denied HTTP
+    // redirect in places against the SOURCE URL. The refusal recorded the
+    // actual destination and the main-thread flush publishes it; never
+    // overwrite it with that source.
+    const refused = host_icpt.hasNavigationRefusal(v.id);
+    if (!refused and Host.bootstrapLoad(v, url.slice())) return;
     // `onBeforeBrowse` normally settled it already. An abort of a URL other
     // than the requested one is a superseded load, not this one's end.
-    if (v.initial_url) |initial| {
+    if (refused) {
+        host.settleInitialNavigation(v, true);
+    } else if (v.initial_url) |initial| {
         if (code != cef.ERR_ABORTED) {
             host.clearInitialUrl(v);
         } else if (v.initial_submitted and std.mem.eql(u8, initial, url.slice())) {
@@ -8445,13 +8792,16 @@ fn onLoadError(
         jsonStr(&ew, netErrorName(&name_buf, @intCast(code))) catch {};
         host.webNavEvent(v, frame, "onErrorOccurred", url.slice(), ebuf[0..ew.end]);
     }
-    if (code != cef.ERR_ABORTED) {
+    if (code != cef.ERR_ABORTED or refused) {
         // The document the queued document_start scripts were for is
         // not coming; their Promises expire through the reply deadline.
         v.exec_nav_pending = false;
         for (v.exec_at_start.items) |js| host.gpa.free(js);
         v.exec_at_start.clearRetainingCapacity();
     }
+    // The document before it, if any, stands: reads queued for the refused
+    // one are answered from that.
+    if (refused) return host.semRearm(v);
     // Chromium reports the document displaced by a redirect or a
     // second navigation as ERR_ABORTED. A newer load is still active;
     // rearming here would send current-generation requests into a

@@ -1432,6 +1432,8 @@ const Client = struct {
     pol_probe_seq: u32 = 0,
     pol_probe_active: u8 = 0xff,
     pol_probe_serial: u32 = 0,
+    /// Requests the probed view was refused, whatever the reason.
+    pol_probe_denied: u32 = 0,
 
     action_seq: u32 = 0,
     action_view: u32 = 0,
@@ -1534,6 +1536,9 @@ const Client = struct {
     /// Failed main-frame loads (`ev_load_error`), which is what a
     /// cancelled certificate decision produces.
     load_err_seq: u32 = 0,
+    /// No document started since the last failed load, which is when a
+    /// client keeps showing the failure (`navfault.loadStarted`).
+    load_failed: bool = false,
     load_err_code: i32 = 0,
     /// The helper's own one-shot reload after ERR_NETWORK_CHANGED
     /// (`ev_load_retry`); `load_retry_code` describes the last.
@@ -2518,6 +2523,8 @@ const Client = struct {
                     self.pol_probe_seq += 1;
                     self.pol_probe_active = p.active;
                     self.pol_probe_serial = p.serial;
+                    self.pol_probe_denied = 0;
+                    for (p.denied) |n| self.pol_probe_denied += n;
                 }
             },
             .ev_popup_request => {
@@ -2601,6 +2608,7 @@ const Client = struct {
             },
             .ev_load => {
                 const l = proto.decode(proto.EvLoad, frame.payload) catch fail("ev_load decode");
+                if (l.state == @intFromEnum(proto.LoadState.started)) self.load_failed = false;
                 if (l.state == @intFromEnum(proto.LoadState.finished)) {
                     self.load_seq += 1;
                     if (std.mem.eql(u8, l.url, "about:blank")) self.blank_load_seq += 1;
@@ -2610,6 +2618,7 @@ const Client = struct {
                 const e = proto.decode(proto.EvLoadError, frame.payload) catch fail("ev_load_error decode");
                 self.load_err_seq += 1;
                 self.load_err_code = e.code;
+                self.load_failed = true;
                 if (g_echo_console) {
                     std.debug.print("  [load-error v{d} code {d}] {s}: {s}\n", .{ e.view, e.code, e.url, e.msg });
                 }
@@ -4061,6 +4070,94 @@ fn runNetChangeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
         cl.deinit();
         reapHelper(pid, "stage nc (two blinks)");
     }
+}
+
+/// Stage rd: a main document the helper refuses is told to the client that
+/// asked for it, at once, and a refusal the page ran into is not. The views
+/// are made the way the GUI makes them, blank and navigated in the same
+/// breath, so the blank document commits somewhere around the refusal;
+/// smoke-mcp's stage rd drives the headless client's way.
+fn runRefusedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var body_buf: [256]u8 = undefined;
+    var srv = HttpProbe{ .hit_path = "GET /refused " };
+    if (!srv.start()) fail("stage rd: loopback HTTP server would not start");
+    defer srv.shutdown();
+    srv.body = std.fmt.bufPrint(&body_buf, "<!doctype html><title>rd:stands</title><script>setTimeout(() => {{ location.href = 'http://localhost:{d}/refused'; }}, 300);</script>", .{srv.lis.port}) catch unreachable;
+    var refused_buf: [96]u8 = undefined;
+    const refused = std.fmt.bufPrint(&refused_buf, "http://localhost:{d}/refused", .{srv.lis.port}) catch unreachable;
+    var page_buf: [96]u8 = undefined;
+    const page = std.fmt.bufPrint(&page_buf, "http://127.0.0.1:{d}/page", .{srv.lis.port}) catch unreachable;
+    var cache_buf: [4096]u8 = undefined;
+    const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/rd-cache", .{dir}, 0) catch fail("stage rd cache path");
+    mkdirZ(cache_dir);
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/rd.sock", .{dir}, 0) catch fail("stage rd sock");
+    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
+    g_pid = pid;
+    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
+    if (!cl.waitSeq(&cl.ack_proto, 0, 15_000)) fail("stage rd: handshake");
+
+    const Rig = struct {
+        fn open(client: *Client, view: u32, url: []const u8) void {
+            client.pol_probe_view = view;
+            client.pol_probe_denied = 0;
+            client.send(proto.NetPolicySet{
+                .view = view,
+                .serial = 1,
+                .flags = proto.NetPolicySet.flag_allow_private,
+                .block_types = 0,
+                .allow_schemes = @import("web/netpolicy.zig").default_schemes,
+                .max_requests = 0,
+                .max_bytes = 0,
+                .max_navigations = 0,
+                .deadline_ms = 0,
+                .allow_top = &.{"127.0.0.1"},
+                .allow_sub = &.{},
+            });
+            client.send(proto.ViewCreate{ .view = view, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
+            client.send(proto.Navigate{ .view = view, .url = url });
+        }
+    };
+    var slowest: i64 = 0;
+    for (0..6) |i| {
+        const view: u32 = view_id + 1 + @as(u32, @intCast(i));
+        const errs = cl.load_err_seq;
+        const t0 = nowMs();
+        Rig.open(&cl, view, refused);
+        if (!cl.waitSeq(&cl.load_err_seq, errs, 5_000)) fail("stage rd: a refused document was never reported to the client that asked for it");
+        slowest = @max(slowest, nowMs() - t0);
+        // The blank document's own load-start must not have the last word.
+        const settle = nowMs() + 600;
+        while (nowMs() < settle) cl.pump(50);
+        if (!cl.load_failed) fail("stage rd: the blank document that committed late took the refusal back");
+        if (cl.load_err_code != -20) fail("stage rd: a refused document was not reported as blocked by the client");
+        cl.send(proto.ViewDestroy{ .view = view });
+    }
+    std.debug.print("smoke-web: MEASURED stage rd: a refused document reported within {d} ms of asking for the view\n", .{slowest});
+    if (slowest > 2_000) fail("stage rd: a refused document was reported late");
+
+    const errs = cl.load_err_seq;
+    cl.resetTitle();
+    Rig.open(&cl, view_id, page);
+    if (!cl.waitTitle("rd:stands", 20_000)) fail("stage rd: the allowed page never loaded");
+    {
+        const until = nowMs() + 10_000;
+        while (cl.pol_probe_denied == 0) {
+            if (nowMs() > until) fail("stage rd: the page's own navigation never reached the policy");
+            cl.pump(50);
+        }
+        const settle = nowMs() + 600;
+        while (nowMs() < settle) cl.pump(50);
+    }
+    if (cl.load_err_seq != errs or cl.load_failed) fail("stage rd: a navigation the page started turned its own document into a failed one");
+    if (srv.path_hits.load(.acquire) != 0) fail("stage rd: a refused document was requested all the same");
+    pass("stage rd a refused document is told at once to the client that asked for it, and only then");
+
+    cl.send(proto.ViewDestroy{ .view = view_id });
+    cl.pump(500);
+    cl.deinit();
+    reapHelper(pid, "stage rd");
 }
 
 /// Exercise popup policy ownership, engine-close stream retirement and refused-discard recovery against CEF.
@@ -10307,6 +10404,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (c.getenv("SKETERM_SMOKE_WEB_LIFECYCLE_ONLY") != null) {
         runLifecycleStage(gpa, exe, dir);
         runNetChangeStage(gpa, exe, dir);
+        runRefusedStage(gpa, exe, dir);
         cleanup();
         if (gpa_state.deinit() == .leak) return 1;
         say("smoke-web: PASS (lifecycle only)");
@@ -13179,6 +13277,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     runGmStage(gpa, exe, dir);
     runDownloadHoldStage(gpa, exe, dir);
     runNetChangeStage(gpa, exe, dir);
+    runRefusedStage(gpa, exe, dir);
     runLifecycleStage(gpa, exe, dir);
     runCaptureStage(gpa, exe, dir);
     // ── Stage 35: real MV2 extensions ─────────────────────────────

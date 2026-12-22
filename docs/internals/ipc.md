@@ -604,11 +604,20 @@ helper holds the request until SOMEONE answers, and nobody did. Both records now
 face (`WebFace.cert_rec`/`load_error_rec`, reported by `web-list`): `head()` renders `cert
 {state,code,host,msg,subject,issuer,fingerprint}` and `load_error {code,url,msg}` on every
 reply, `web_open`/`web_navigate`/`web_wait for:"load"` stop polling a load that cannot arrive
-(`View.loadBlocked`), and `web_open` skips the snapshot of an error page. Headless FAILS CLOSED
+(`View.loadBlocked`; a main document the helper refused is one, see "A refused main document" in
+`docs/internals/web.md`), and `web_open` and `web_navigate` skip their `wait` and snapshot then:
+the page still showing would answer in the missing one's name. Headless FAILS CLOSED
 (`cert_decision proceed=0` the moment the event lands) unless `web_open accept_cert:"<sha256>"`
 named that exact fingerprint for that view (`Engine.setAcceptCert`, set BEFORE the first pump);
 nothing is remembered beyond the view, and the GUI refuses `accept_cert` as a category error
-(its user answers the interstitial). The one rule for when a record stops describing the view is
+(its user answers the interstitial). Two rules say when a record stops describing the view.
+`navfault.navigationRequested`, when this client asks for the next document: a slow page starts
+long after that, and until it did `web_navigate` answered with the failure before it, in 100 ms.
+No event names its navigation, so an older failure that is already in the socket must be told from
+the new one's: `Engine.navigate` and `navAction` read the socket empty first (`ensure`, and
+`scmrights.drain` goes on past a frame that carries a descriptor), and the GUI, which may not
+serve events inside a command, compares places in the stream (`Client.arrivedEnd`,
+`WebFace.asked_at`). One the helper has not sent yet can still be misread.
 `navfault.loadStarted`: a started load drops the failure and a pending/refused verdict, keeps an
 ACCEPTED one on the same host — and an EMPTY url on that event (a fresh view's `v.url` is filled
 by the address-change callback later) must not read as a different host, which is how the

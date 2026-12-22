@@ -314,6 +314,12 @@ H.264/AAC) while the distro build enables them.
   keeps smoke-web 26s (nothing direct from process start) and 26p (a saved
   profile on a route) green; what they cannot see is in "Cookies and site
   data".
+- **A refused main document must reach `recordNavigationRefusal`.** The
+  engine reports it as ERR_ABORTED, which means nothing by itself, so a
+  new path that cancels one without recording it leaves the client waiting
+  for its whole budget. Never report one the PAGE started, except on a
+  guarded view: its document stands. Detail in "Cookies and site data",
+  under the network policy.
 - **A held security decision must always be answered.** A certificate
   error (`ev_cert_error`) and a permission prompt (`ev_permission`)
   both keep an engine callback alive in `View` until a
