@@ -71,6 +71,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Before CEF/Chromium run: they remove variables on their own, past env.unset.
     @import("../util/env.zig").detachEnviron();
     const argv = init.args.vector;
+    if (cefargs.misusedSwitch(argv)) |name| {
+        std.debug.print("sketerm-web: {s} is misspelt: a value is the next argument, never `=value`, and a flag takes none\n", .{name});
+        return 2;
+    }
     var restricted = c.getenv("SKETERM_WEB_UNTRUSTED") != null;
     var subprocess = false;
     var private_root: ?[*:0]const u8 = null;
@@ -169,15 +173,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             i += 1;
             stream_dir = copyArg(&stream_buf, std.mem.span(argv[i]));
         } else if (std.mem.eql(u8, a, "--proxy") and i + 1 < argv.len) {
-            // This whole helper instance's route (tor / mux egress): the
-            // proxy is applied to the GLOBAL context and to every
-            // container context, so no view here has a direct path.
+            // This whole helper instance's route (proxy / tor / mux
+            // egress): `buildCefArgv` hands it to Chromium at launch, so
+            // neither a view nor the browser itself has a direct path.
             i += 1;
             instance_proxy = copyArg(&proxy_buf, std.mem.span(argv[i])) orelse {
                 std.debug.print("sketerm-web: --proxy value is too long\n", .{});
                 return 2;
             };
-            // Chromium accepts a malformed proxy preference and then
+            // Chromium accepts a malformed proxy setting and then
             // browses DIRECT, so the shape is checked here, once.
             if (webroute.ProxyUrl.parseChromium(instance_proxy) == null) {
                 std.debug.print("sketerm-web: --proxy must be socks5://HOST:PORT or http://HOST:PORT\n", .{});
@@ -272,7 +276,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const disable_features = disable_builder.finish() catch return 1;
 
     var argv_buf: [64][*c]u8 = undefined;
-    const cef_argv = buildCefArgv(argv, disable_features, instance_proxy.len != 0, &argv_buf);
+    var route_buf: cefargs.RouteBuf = undefined;
+    const cef_argv = buildCefArgv(argv, disable_features, instance_proxy, &route_buf, &argv_buf);
 
     // (5) CEF subprocess passthrough (renderer, gpu, zygote, ...).
     if (cefhost.executeProcess(@intCast(cef_argv.len), cef_argv.ptr)) |code| return code;
@@ -419,15 +424,22 @@ fn reexecPreloaded(argv: []const [*:0]const u8) void {
 ///
 /// `--disable-gpu` and an explicit `--ozone-platform=` are passed
 /// through untouched: that is how the smoke rig pins a mode.
-fn buildCefArgv(argv: []const [*:0]const u8, disable_features: [:0]u8, routed: bool, buf: *[64][*c]u8) [][*c]u8 {
+fn buildCefArgv(argv: []const [*:0]const u8, disable_features: [:0]u8, proxy: []const u8, route_buf: *cefargs.RouteBuf, buf: *[64][*c]u8) [][*c]u8 {
     var n = cefargs.withDefaults(argv, disable_features, buf).len;
+    if (proxy.len != 0) {
+        n = (cefargs.appendRoute(buf, n, proxy, route_buf) catch {
+            std.debug.print("sketerm-web: too many arguments to put the engine on its route\n", .{});
+            c._exit(2);
+        }).len;
+        // Smoke seam: drop the last switch, the WebRTC policy, and let
+        // `Host.install` find out from the engine.
+        if (c.getenv("SKETERM_WEB_FAIL_WEBRTC_POLICY") != null) n -= 1;
+    }
     if (untrusted.enabled) {
-        // A routed untrusted helper gets its route's proxy as a
-        // preference (`Host.install`, as every routed instance does),
-        // which `--no-proxy-server` would pin to direct at command-line
-        // precedence and so fail the route closed. Its Chromium opens
+        // `--no-proxy-server` beats a routed helper's `--proxy-server`
+        // and would fail its route closed. An untrusted Chromium opens
         // no Internet socket either way (the seccomp confinement).
-        if (!routed) {
+        if (proxy.len == 0) {
             if (n + 1 > buf.len) c._exit(2);
             buf[n] = @ptrCast(@constCast("--no-proxy-server"));
             n += 1;

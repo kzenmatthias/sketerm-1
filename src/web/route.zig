@@ -9,10 +9,11 @@
 //! `IsSame` and setting proxy B rerouted both (see `docs/internals/web.md`).
 //!
 //! So a route is realized as a whole HELPER INSTANCE: one
-//! `sketerm-webengine` process per route, each with its own profile and its
-//! route's proxy. Routing is then correct by construction rather than by
-//! correlation — a Tor instance has no direct path at all, and no Chromium
-//! internal (connection pooling, proxy-resolution caching) can undermine it.
+//! `sketerm-webengine` process per route, each with its own profile and
+//! started on its route's proxy. Routing is then correct by construction
+//! rather than by correlation — a Tor instance has no direct path at all, and
+//! no Chromium internal (connection pooling, proxy-resolution caching) can
+//! undermine it.
 //! Identity is re-shared across those instances by cookie synchronisation,
 //! which is a deliberate trade: routing failures would be silent and
 //! dangerous, sync failures are visible and recoverable (you get logged out).

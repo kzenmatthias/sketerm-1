@@ -320,8 +320,8 @@ pub const Server = struct {
     /// Root cache dir (the `--cache-dir`), under which per-context caches
     /// are minted; handed to the host before `run`.
     profile_dir: []const u8 = "",
-    /// `--proxy`: this instance's route proxy url ("" = direct). Applied
-    /// to the global context and to every container context.
+    /// `--proxy`: this instance's route proxy url ("" = direct). See
+    /// `Host.instance_proxy`.
     instance_proxy: []const u8 = "",
     /// `--proxy-decides-addresses`: see `Host.proxy_decides_addresses`.
     proxy_decides_addresses: bool = false,

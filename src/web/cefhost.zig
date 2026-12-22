@@ -70,6 +70,7 @@ const SpinLock = @import("../util/spinlock.zig").SpinLock;
 const builtin = @import("builtin");
 const cef = @import("cef");
 const c = @import("cbindings");
+const cefargs = @import("cefargs.zig");
 const proto = @import("protocol.zig");
 const screengeom = @import("screengeom.zig");
 const frameflow = @import("frameflow.zig");
@@ -95,6 +96,7 @@ comptime {
 }
 const filtersub = @import("filtersub.zig");
 const netpolicy = @import("netpolicy.zig");
+const webroute = @import("route.zig");
 const pathz = @import("../util/pathz.zig");
 const atomicwrite = @import("../util/atomicwrite.zig");
 const userscript = @import("userscript.zig");
@@ -1149,9 +1151,9 @@ pub const Host = struct {
     /// context's own cache dir is minted. Set by the server before `run`.
     profile_dir: []const u8 = "",
     /// This instance's route proxy url ("" = direct), from `--proxy`.
-    /// Applied to the global context at `install` and to every container
-    /// context at create, so a routed instance has no direct path at
-    /// all — the route is the process, never a per-view setting.
+    /// The engine was LAUNCHED on it (`cefargs.appendRoute`), so the
+    /// browser itself and every profile have it before they can open a
+    /// socket; `install` checks that the engine agrees.
     instance_proxy: []const u8 = "",
     /// `--proxy-decides-addresses`: the instance proxy is a route the
     /// CALLER runs as its egress policy (`webroute.Kind.proxy`), so the
@@ -1166,14 +1168,19 @@ pub const Host = struct {
     /// with view 0 is free.
     pending_screen: [proto.MAX_POLICY_VIEWS]proto.ViewScreen = @splat(std.mem.zeroes(proto.ViewScreen)),
     next_media_generation: u64 = 0,
-    /// Why this ROUTED instance serves nothing (empty while it serves):
-    /// the engine refused the route's proxy, or the WebRTC policy that
-    /// keeps UDP inside it, on some request context. From then on no
-    /// browser, background page or fetch is created, every view is
-    /// refused with this sentence, and every client is told at its
-    /// handshake (`ev_route_refused`): a routed tab that cannot prove its
-    /// traffic takes the route must not load at all. Static text in
-    /// `route_refusal_buf`.
+    /// Why this instance serves nothing (empty while it serves). Set by
+    /// - `install`, on a ROUTED instance whose engine is not on the
+    ///   route's proxy, or not on the WebRTC policy that keeps UDP inside
+    ///   it: a routed tab that cannot prove its traffic takes the route
+    ///   must not load at all;
+    /// - `contextCreateWith`, on an untrusted helper whose context
+    ///   restrictions did not take effect;
+    /// - `intercept.zig`, on any helper, when a network policy fits
+    ///   neither its table nor the list of refused views.
+    /// From then on no context, browser, background page or fetch is
+    /// created, every new view is refused with this sentence, and every
+    /// client is told at its handshake (`ev_route_refused`). A view that
+    /// is already open keeps running. Static text or `route_refusal_buf`.
     route_refusal: []const u8 = "",
     route_refusal_buf: [256]u8 = undefined,
     /// The Wayland presenter (capability "presenter"): every presentable
@@ -1529,18 +1536,22 @@ pub const Host = struct {
         if (self.lookupContext(v.context) == null) return error.ContextGone;
     }
 
-    /// Mint a per-tab identity context (its own cookie jar / cache),
-    /// optionally routed through a proxy exactly as the spike proved:
-    /// `set_preference("proxy", {mode:"fixed_servers", server:<url>})`
-    /// on the context's base preference manager. An ephemeral context
-    /// gets an EMPTY cache path — CEF's in-memory incognito store, wiped
-    /// with the context, so nothing has to be scrubbed off disk.
+    /// Mint a per-tab identity context (its own cookie jar / cache). It
+    /// needs no routing: every profile takes the instance's route from
+    /// the engine's command line, a saved one that opens later too. An
+    /// ephemeral context gets an EMPTY cache path — CEF's in-memory
+    /// incognito store, wiped with the context, so nothing has to be
+    /// scrubbed off disk.
     pub fn contextCreate(self: *Host, req: proto.ContextCreate) void {
         return self.contextCreateWith(req, &system_context_create_ops);
     }
 
     fn contextCreateWith(self: *Host, req: proto.ContextCreate, ops: *const ContextCreateOps) void {
         if (req.id == 0 or self.lookupContext(req.id) != null) return;
+        // A refused helper opens no context, whatever refused it
+        // (`route_refusal`): a profile can load by itself (a service
+        // worker), and every view asked for in it is refused anyway.
+        if (self.route_refusal.len != 0) return;
         if (untrusted.enabled and req.ephemeral == 0) return;
 
         var settings = std.mem.zeroes(cef.cef_request_context_settings_t);
@@ -1570,23 +1581,6 @@ pub const Host = struct {
             release(&rc.base.base);
             self.refuseRoute("untrusted context restrictions were not effective");
             return;
-        }
-
-        // A proxied context is all-or-nothing. Registering an rc whose
-        // preference was refused would make its views use direct traffic,
-        // and an engine that refused the route once has no business
-        // serving it at all (`route_refusal`). The proxy is the
-        // INSTANCE's route; a direct instance leaves it empty and every
-        // context is direct.
-        if (self.instance_proxy.len != 0) {
-            if (routeContext(rc, self.instance_proxy)) |why| {
-                release(&rc.base.base);
-                self.refuseRoute(why);
-                // The client minting the context learns now; any other
-                // connection at its next view, which is refused.
-                self.post(proto.EvRouteRefused{ .reason = self.route_refusal });
-                return;
-            }
         }
 
         // The global registration does not reach this context.
@@ -1654,14 +1648,12 @@ pub const Host = struct {
     pub fn install(self: *Host) void {
         g_host = self;
         installHandlers();
-        // The global context serves context-0 (default-jar) views,
-        // background pages and filter fetches; a routed instance must
-        // route it too, or an un-containered tab would leak direct.
         if (self.instance_proxy.len != 0) {
-            const global_c: ?*cef.cef_request_context_t = cef.cef_request_context_get_global_context();
-            const global = global_c orelse return self.refuseRoute("the engine has no global request context to route");
-            defer release(&global.base.base);
-            if (routeContext(global, self.instance_proxy)) |why| self.refuseRoute(why);
+            const browser: ?*cef.cef_preference_manager_t = cef.cef_preference_manager_get_global();
+            defer if (browser) |b| release(&b.base);
+            const global: ?*cef.cef_request_context_t = cef.cef_request_context_get_global_context();
+            defer if (global) |g| release(&g.base.base);
+            if (routeMismatch(browser, if (global) |g| &g.base else null, self.instance_proxy)) |why| self.refuseRoute(why);
         }
     }
 
@@ -6260,6 +6252,7 @@ test "a background page replacing its document drops its ports and returns every
 const ContextCreateTest = struct {
     var rc: cef.cef_request_context_t = undefined;
     var released: usize = 0;
+    var created: usize = 0;
 
     fn rel(_: [*c]cef.cef_base_ref_counted_t) callconv(.c) c_int {
         released += 1;
@@ -6267,6 +6260,7 @@ const ContextCreateTest = struct {
     }
 
     fn create(_: ?*anyopaque, _: *const cef.cef_request_context_settings_t) ?*cef.cef_request_context_t {
+        created += 1;
         rc = std.mem.zeroes(cef.cef_request_context_t);
         rc.base.base.release = rel;
         return &rc;
@@ -6278,45 +6272,95 @@ const ContextCreateTest = struct {
     }
 };
 
-test "a context whose proxy is refused registers nothing and releases once" {
-    // The rollback used to release a value graph `set_preference` had
-    // already consumed. Nothing but the request context is ours to drop
-    // here, and it is dropped exactly once. The create path retains no
-    // CEF object at all any more, so this is the whole contract.
+/// The settings an engine reports, as `routeMismatch` reads them.
+const RouteEngine = struct {
+    var mode: []const u8 = "";
+    var server: []const u8 = "";
+    var bypass: []const u8 = "";
+    var pac: []const u8 = "";
+    var webrtc: []const u8 = "";
+
+    fn get(_: [*c]cef.cef_preference_manager_t, key: [*c]const cef.cef_string_t) callconv(.c) [*c]cef.cef_value_t {
+        var name = Utf8.init(key);
+        defer name.free();
+        const val = cef.cef_value_create();
+        if (std.mem.eql(u8, name.slice(), "webrtc.ip_handling_policy")) {
+            var text = std.mem.zeroes(cef.cef_string_t);
+            defer cef.cef_string_utf16_clear(&text);
+            setStr(webrtc, &text);
+            _ = val.*.set_string.?(val, &text);
+        } else if (std.mem.eql(u8, name.slice(), "proxy")) {
+            const dict = cef.cef_dictionary_value_create();
+            for ([_][2][]const u8{ .{ "mode", mode }, .{ "server", server }, .{ "bypass_list", bypass }, .{ "pac_url", pac } }) |field| {
+                if (field[1].len == 0) continue;
+                var k = std.mem.zeroes(cef.cef_string_t);
+                defer cef.cef_string_utf16_clear(&k);
+                setStr(field[0], &k);
+                var v = std.mem.zeroes(cef.cef_string_t);
+                defer cef.cef_string_utf16_clear(&v);
+                setStr(field[1], &v);
+                _ = dict.*.set_string.?(dict, &k, &v);
+            }
+            _ = val.*.set_dictionary.?(val, dict);
+        }
+        return val;
+    }
+};
+
+test "a route is served only on the engine's own word for exactly its proxy and WebRTC policy" {
+    try std.testing.expect(apiHash());
+    const E = RouteEngine;
+    const route = "socks5://127.0.0.1:9050";
+    var pm = std.mem.zeroes(cef.cef_preference_manager_t);
+    pm.get_preference = E.get;
+    const Case = struct {
+        mode: []const u8 = "fixed_servers",
+        server: []const u8 = route,
+        bypass: []const u8 = "<-loopback>",
+        pac: []const u8 = "",
+        webrtc: []const u8 = "disable_non_proxied_udp",
+        refused: ?[]const u8 = "proxy",
+    };
+    for ([_]Case{
+        .{ .mode = "direct", .server = "", .bypass = "" }, // --no-proxy-server, or a policy
+        .{ .mode = "system" },
+        .{ .server = "socks5://127.0.0.1:9051" },
+        .{ .bypass = "" }, // loopback would go direct
+        .{ .bypass = "<-loopback>;*.example" },
+        .{ .pac = "http://policy.example/pac" },
+        .{ .webrtc = "default", .refused = "WebRTC" },
+        .{ .webrtc = "", .refused = "WebRTC" },
+        .{ .refused = null }, // last: the null cases below start from it
+    }) |case| {
+        E.mode = case.mode;
+        E.server = case.server;
+        E.bypass = case.bypass;
+        E.pac = case.pac;
+        E.webrtc = case.webrtc;
+        const why = routeMismatch(&pm, &pm, route);
+        try std.testing.expectEqual(case.refused == null, why == null);
+        if (case.refused) |word| try std.testing.expect(std.mem.indexOf(u8, why.?, word) != null);
+    }
+    // An engine that cannot be asked is not on the route: neither the
+    // browser's settings nor the profile's may be missing.
+    try std.testing.expect(routeMismatch(null, &pm, route) != null);
+    try std.testing.expect(routeMismatch(&pm, null, route) != null);
+}
+
+test "a refused route opens no context, no view and no browser" {
     var out = proto.Outbox.init(std.testing.allocator);
     defer out.deinit();
     var host = Host.init(std.testing.allocator, &out);
     defer host.deinit();
+    host.refuseRoute("the engine's proxy setting is not the route's");
 
     var context_ops = ContextCreateTest.ops();
-    _ = c.setenv("SKETERM_WEB_FAIL_PROXY", "1", 1);
-    defer _ = @import("../util/env.zig").unset("SKETERM_WEB_FAIL_PROXY");
-    // The proxy is the INSTANCE's route; a per-context `proxy` on the
-    // wire is ignored, so the refusal under test is the instance one.
-    host.instance_proxy = "socks5://127.0.0.1:9";
-    host.contextCreateWith(.{
-        .id = 5,
-        .ephemeral = 1,
-        .name = "proxy-refused",
-        .proxy = "",
-    }, &context_ops);
-
-    try std.testing.expectEqual(@as(usize, 1), ContextCreateTest.released);
-    try std.testing.expectEqual(@as(usize, 0), host.contexts.items.len);
+    ContextCreateTest.created = 0;
+    host.contextCreateWith(.{ .id = 5, .ephemeral = 0, .name = "refused", .proxy = "" }, &context_ops);
+    try std.testing.expectEqual(@as(usize, 0), ContextCreateTest.created);
     try std.testing.expect(host.lookupContext(5) == null);
 
-    // Fail CLOSED, instance-wide: the client is told, and no view, not
-    // even an un-containered one on the global context, is ever created.
-    var told = false;
-    while (out.front()) |m| {
-        var reader = proto.Reader.init(m.bytes);
-        while (reader.next() catch null) |frame| {
-            if (frame.tag == .ev_route_refused) told = true;
-        }
-        out.advance(m.bytes.len);
-    }
-    try std.testing.expect(told);
-    try std.testing.expect(host.route_refusal.len != 0);
+    // Not even an un-containered view on the global context.
     var injected: ViewConstructionTest = .{};
     var spawn_ops = injected.ops();
     try host.createViewAtWith(ViewConstructionTest.req(9, 0), "", &spawn_ops);
@@ -6334,9 +6378,8 @@ test "a context whose proxy is refused registers nothing and releases once" {
 }
 
 test "an accepted context is released exactly once, by its destroy" {
-    // The counterpart: a registration that survived holds ONE reference,
-    // and `contextDestroy` is the only thing that drops it. A retained
-    // proxy value graph would show up here as extra releases.
+    // A registration holds ONE reference, and `contextDestroy` is the
+    // only thing that drops it.
     var out = proto.Outbox.init(std.testing.allocator);
     defer out.deinit();
     var host = Host.init(std.testing.allocator, &out);
@@ -6654,116 +6697,68 @@ fn sanitizeContextName(name: []const u8, id: u32, buf: *[256]u8) []const u8 {
     return buf[0 .. n + tail.len];
 }
 
-/// Point a request context at a fixed-server proxy, exactly as the
-/// browser spike proved: `set_preference("proxy", {mode:"fixed_servers",
-/// server:<url>})` on the context's base preference manager. A socks5
-/// url makes the engine resolve DNS at the proxy end — the "browse via
-/// server X" property. False leaves the caller responsible for dropping the
-/// request context before any view can use it.
+/// Why the engine is not on the route `proxy_url`, or null when it is.
 ///
-/// Nothing built here outlives the call. A `cef_*_t*` handed to a CEF
-/// function as a NON-SELF argument is a `refptr_same` transfer: the
-/// receiving side releases one reference at parameter-unwrap time, BEFORE
-/// the method body runs and whether it then succeeds or fails. So each
-/// transfer latch below is set BEFORE its consuming call, and the pointer
-/// is dangling from that point on: storing it, reading it or releasing it
-/// afterwards is a use-after-free. Retaining this value graph past
-/// `set_preference` is not merely unnecessary, it is unexpressible.
-fn applyProxy(rc: *cef.cef_request_context_t, proxy_url: []const u8) bool {
-    // Deterministic smoke seam for the otherwise engine-controlled refusal.
-    if (c.getenv("SKETERM_WEB_FAIL_PROXY") != null) return false;
-
-    const dict: *cef.cef_dictionary_value_t = cef.cef_dictionary_value_create() orelse return false;
-    var dict_transferred = false;
-    defer if (!dict_transferred) release(&dict.base);
-    var mode_key = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&mode_key);
-    var mode_value = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&mode_value);
-    setStr("mode", &mode_key);
-    setStr("fixed_servers", &mode_value);
-    if ((dict.set_string orelse return false)(dict, &mode_key, &mode_value) == 0) return false;
-
-    var server_key = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&server_key);
-    var server_value = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&server_value);
-    setStr("server", &server_key);
-    setStr(proxy_url, &server_value);
-    if ((dict.set_string orelse return false)(dict, &server_key, &server_value) == 0) return false;
-
-    // Chromium otherwise bypasses localhost implicitly. Tor/egress routing is
-    // fail-closed only when loopback destinations traverse the fixed proxy too.
-    var bypass_key = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&bypass_key);
-    var bypass_value = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&bypass_value);
-    setStr("bypass_list", &bypass_key);
-    setStr("<-loopback>", &bypass_value);
-    if ((dict.set_string orelse return false)(dict, &bypass_key, &bypass_value) == 0) return false;
-
-    const val: *cef.cef_value_t = cef.cef_value_create() orelse return false;
-    var value_transferred = false;
-    defer if (!value_transferred) release(&val.base);
-    // `dict` is consumed on receipt here, pass or fail: latch first.
-    const set_dict = val.set_dictionary orelse return false;
-    dict_transferred = true;
-    if (set_dict(val, dict) == 0) return false;
-
-    var pref_key = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&pref_key);
-    setStr("proxy", &pref_key);
-    var err = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&err);
-    // The preference manager is the SELF argument (retrieved with `Get()`,
-    // no refcounting); `val` is not, and is consumed on receipt.
-    const base: *cef.cef_preference_manager_t = &rc.base;
-    const set_pref = base.set_preference orelse return false;
-    value_transferred = true;
-    return set_pref(base, &pref_key, val, &err) != 0;
+/// The route is on the engine's command line, and that is no proof: a
+/// managed policy outranks the command line, and Chromium drops a switch
+/// it cannot use without a word. So what counts is what the engine answers
+/// for the settings in force, on both of their holders: `browser`, which
+/// the engine's own requests follow, and `profile`, the default profile's.
+/// Every other profile is made from the same command line and policies.
+fn routeMismatch(browser: ?*cef.cef_preference_manager_t, profile: ?*cef.cef_preference_manager_t, proxy_url: []const u8) ?[]const u8 {
+    if (!proxyPrefIs(browser, proxy_url) or !proxyPrefIs(profile, proxy_url))
+        return "the engine's proxy setting is not the route's";
+    const policy = readPref(profile, "webrtc.ip_handling_policy") orelse return webrtc_mismatch;
+    defer release(&policy.base);
+    const get = policy.get_string orelse return webrtc_mismatch;
+    var buf: [64]u8 = undefined;
+    const got = userfreeInto(get(policy), &buf);
+    if (std.mem.eql(u8, got, cefargs.route_webrtc_policy)) return null;
+    std.debug.print("sketerm-web: the engine's WebRTC policy is \"{s}\", not \"{s}\"\n", .{ got, cefargs.route_webrtc_policy });
+    return webrtc_mismatch;
 }
 
-/// The Chromium profile preference that decides which network paths
-/// WebRTC may use, and the value that keeps it inside a proxy: with
-/// `disable_non_proxied_udp` WebRTC gathers no host or STUN candidate at
-/// all and uses UDP only through a proxy that supports it (SOCKS5 here
-/// does not), so a page cannot learn this machine's addresses through
-/// ICE on a Tor or `via:` route. smoke-web's route stage proves it by
-/// gathering candidates on a routed and a direct helper.
-pub const WEBRTC_POLICY_PREF = "webrtc.ip_handling_policy";
-pub const WEBRTC_POLICY_ROUTED = "disable_non_proxied_udp";
+const webrtc_mismatch = "the engine's WebRTC policy does not keep UDP inside the route";
 
-/// Put `rc` on this instance's route: the proxy, then the WebRTC policy
-/// that keeps UDP inside it. Null on success, else why not (the caller
-/// refuses the route; nothing here may be half-applied and served).
-fn routeContext(rc: *cef.cef_request_context_t, proxy_url: []const u8) ?[]const u8 {
-    if (!applyProxy(rc, proxy_url)) return "the engine refused the route's proxy setting";
-    if (!setStringPref(rc, WEBRTC_POLICY_PREF, WEBRTC_POLICY_ROUTED))
-        return "the engine refused the WebRTC policy that keeps UDP inside the route";
-    return null;
+/// Whether the proxy setting in force is exactly the fixed proxy
+/// `proxy_url` for every host, loopback included. What it is instead goes
+/// to the helper's log.
+fn proxyPrefIs(pm: ?*cef.cef_preference_manager_t, proxy_url: []const u8) bool {
+    const val = readPref(pm, "proxy") orelse return false;
+    defer release(&val.base);
+    const get_dict = val.get_dictionary orelse return false;
+    const dict: *cef.cef_dictionary_value_t = @as(?*cef.cef_dictionary_value_t, get_dict(val)) orelse return false;
+    defer release(&dict.base);
+    const get = dict.get_string orelse return false;
+    const size = dict.get_size orelse return false;
+    const want = [_][2][]const u8{
+        .{ "mode", "fixed_servers" },
+        .{ "server", proxy_url },
+        .{ "bypass_list", cefargs.route_bypass_list },
+    };
+    var same = size(dict) == want.len;
+    for (want) |field| {
+        var key = std.mem.zeroes(cef.cef_string_t);
+        defer cef.cef_string_utf16_clear(&key);
+        setStr(field[0], &key);
+        var buf: [webroute.MAX_PROXY_URL + 1]u8 = undefined;
+        const got = userfreeInto(get(dict, &key), &buf);
+        if (std.mem.eql(u8, got, field[1])) continue;
+        std.debug.print("sketerm-web: the engine's proxy {s} is \"{s}\", not \"{s}\"\n", .{ field[0], got, field[1] });
+        same = false;
+    }
+    return same;
 }
 
-/// `set_preference(name, <string>)` on a context's preference manager,
-/// with the same consume-on-receipt rule as `applyProxy`: the value is
-/// the callee's the moment it is passed, pass or fail.
-fn setStringPref(rc: *cef.cef_request_context_t, name: []const u8, value: []const u8) bool {
-    if (c.getenv("SKETERM_WEB_FAIL_WEBRTC_POLICY") != null) return false;
-    const val: *cef.cef_value_t = cef.cef_value_create() orelse return false;
-    var transferred = false;
-    defer if (!transferred) release(&val.base);
-    var sval = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&sval);
-    setStr(value, &sval);
-    if ((val.set_string orelse return false)(val, &sval) == 0) return false;
+/// The value in force for a setting, whichever source set it. The caller
+/// releases it.
+fn readPref(pm: ?*cef.cef_preference_manager_t, name: []const u8) ?*cef.cef_value_t {
+    const base = pm orelse return null;
+    const get = base.get_preference orelse return null;
     var key = std.mem.zeroes(cef.cef_string_t);
     defer cef.cef_string_utf16_clear(&key);
     setStr(name, &key);
-    var err = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&err);
-    const base: *cef.cef_preference_manager_t = &rc.base;
-    const set_pref = base.set_preference orelse return false;
-    transferred = true;
-    return set_pref(base, &key, val, &err) != 0;
+    return get(base, &key);
 }
 
 /// Borrowed UTF-8 view of a CEF string; `free` releases it.
@@ -8742,7 +8737,8 @@ fn evalIn(ctx: *cef.cef_v8_context_t, code: *const cef.cef_string_t) ?*cef.cef_v
 }
 
 /// Call `func` in `ctx` with `argv`, every element of which is CONSUMED
-/// (a non-self argument is a reference transfer, see `applyProxy`). The
+/// (a non-self argument is a reference transfer, see "Reference
+/// ownership" in docs/internals/web.md). The
 /// result carries a reference for the caller; null when it threw.
 fn callIn(ctx: *cef.cef_v8_context_t, func: *cef.cef_v8_value_t, argv: []const *cef.cef_v8_value_t) ?*cef.cef_v8_value_t {
     const exec = func.execute_function_with_context orelse {

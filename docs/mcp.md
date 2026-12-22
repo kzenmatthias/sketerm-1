@@ -527,10 +527,13 @@ rest are the semantic layer:
   addresses are reachable (`allow_private_addresses` is not consulted for
   page hosts on that route). `socks5://` is refused (it would resolve
   locally; use `socks5h://`), as are credentials, a path and a missing
-  port; PAC is not supported. An unreachable proxy fails the load, never
-  direct, and views on the same proxy url share one instance. Anything
-  else is refused as `invalid_args`, with the reason for a `proxy:` url;
-  an unparseable route never falls back to direct.
+  port; PAC is not supported. Chromium's own requests (its time check, its
+  component downloads from Google) come to the proxy as well, on every
+  routed kind; a proxy may refuse them, and DRM pages then have no
+  Widevine. An unreachable proxy fails the load, never direct, and views on
+  the same proxy url share one instance. Anything else is refused as
+  `invalid_args`, with the reason for a `proxy:` url; an unparseable route
+  never falls back to direct.
 
   A route is realized as a whole browser INSTANCE: its own
   `sketerm-webengine` process, its own profile directory and its own

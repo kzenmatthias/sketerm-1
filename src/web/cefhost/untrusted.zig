@@ -161,7 +161,12 @@ fn setPref(rc: *cef.cef_request_context_t, name: []const u8, want: PrefValue) bo
     };
     if (ok == 0) return false;
     transferred = true;
-    if (set(base, &key, value, &err) == 0) return false;
+    if (set(base, &key, value, &err) == 0) {
+        var why = host_mod.Utf8.init(&err);
+        defer why.free();
+        std.debug.print("sketerm-web: the engine refused the preference {s}: {s}\n", .{ name, if (why.slice().len != 0) why.slice() else "(no reason given)" });
+        return false;
+    }
     const actual: *cef.cef_value_t = get(base, &key) orelse return false;
     defer host_mod.release(&actual.base);
     const kind = (actual.get_type orelse return false)(actual);

@@ -1289,21 +1289,83 @@ over, and both are measured, not assumed:
   its own helper process with its own profile and a plain fixed-server
   proxy instead. The probe frames that measured this were removed; they
   live on the `spike/cef-routing-experiments` branch.
-- **A routed instance FAILS CLOSED** (`Host.route_refusal`). The proxy
-  and the WebRTC policy that keeps UDP inside it (`webrtc.ip_handling_policy
-  = disable_non_proxied_udp`, set per request context by `routeContext`)
-  are applied to the global context at `install` and to every container
-  context at create; the first refusal ends the instance's service: every
-  `view_create*` is answered `ev_view_create_failed` with the sentence,
-  `requireContext` refuses revivals, popups and background pages, filter
-  fetches never start, and each client is told right after `hello_ack`
-  (`ev_route_refused`, 0x93) — the GUI fails that route's client with
-  the reason, Reload retries with a fresh helper. Before this a refused
-  global proxy only logged a line, and every un-containered tab on a Tor
-  instance browsed direct. `SKETERM_WEB_FAIL_PROXY` /
-  `SKETERM_WEB_FAIL_WEBRTC_POLICY` are the deterministic refusal seams;
-  smoke-web's route stage proves both the refusal and, by gathering ICE
-  candidates on a routed and a direct helper, that the policy holds.
+- **A route is on the engine's command line, so it holds from process
+  start.** `cefargs.appendRoute` turns the helper's `--proxy` into
+  `--proxy-server`, `--proxy-bypass-list=<-loopback>` and
+  `--webrtc-ip-handling-policy=disable_non_proxied_udp`. Chromium's
+  `ChromeCommandLinePrefStore` fills the browser-wide settings (Local
+  State) AND every profile's from those, so the browser's own requests,
+  the default profile, a throwaway context and a saved profile that opens
+  later all have the route before they can open a socket. Do not go back
+  to `set_preference` per context, which is what this replaced:
+  - CEF opens a profile with a cache path asynchronously and refuses every
+    preference until it is open, without a word. Setting the proxy right
+    after `create_context` therefore refused every SAVED profile on every
+    route.
+  - No request context reaches the browser-wide network context. Its time
+    check (`http://clients2.google.com/time/1/current`) and component
+    updater (`https://update.googleapis.com/service/update2/json`) went out
+    directly, DNS lookup included, at every start of a routed helper.
+  A command-line value also outranks a stored one, so `set_preference` on
+  the proxy or the WebRTC policy is refused on a routed helper.
+- **What the browser asks for itself goes through the route; it is not
+  switched off.** The component updater is what brings the Widevine CDM and
+  Chromium's certificate and safety lists (all seen arriving over a route).
+  The price: a fresh cache directory pulled 17 to 39 MB through the proxy in
+  its first 75 s (measured 2026-12-22), and a proxy with an allow-list sees
+  those hosts asked for.
+- **How that was measured, and how to repeat it.** Smoke-web stage 26s
+  sends every host name to a local listener and finds nothing there but the
+  direct control; 26p does the page and service worker of a saved profile.
+  Neither can see a lookup nobody connects on, or UDP. For those, run the
+  helper in a network namespace whose default route is a captured dummy
+  interface, and hide `/run/systemd/resolve`: `nss-resolve` asks
+  systemd-resolved over a unix socket, which crosses namespaces, so the
+  lookups are otherwise invisible. Measured so on 2026-12-22, CEF 158, from
+  process start through 75 s and shutdown, on a page that tries STUN, TURN,
+  WebTransport, DNS prefetch, preconnect, a WebSocket and a service worker:
+  no TCP, UDP or DNS packet off loopback on `proxy:http`, `proxy:socks5h`
+  and `tor`. What remains is an IGMP report for 224.0.0.251 when a page
+  makes an `RTCPeerConnection` (Chromium's mDNS responder joins the group
+  and sends nothing on it); it stays on the local link.
+- **A routed instance FAILS CLOSED** (`Host.route_refusal`). A switch is no
+  proof: a managed policy outranks the command line, and Chromium drops a
+  value it cannot use without a word. So `Host.install`, before any client
+  is served, reads the settings IN FORCE back (`routeMismatch`): the proxy
+  from the browser-wide settings and from the default profile, the WebRTC
+  policy from the profile. Anything but exactly the route's refuses it, and
+  the helper's log says what the engine answered. On a refused instance
+  every `view_create*` is answered `ev_view_create_failed` with the
+  sentence, no context is opened, `requireContext` refuses revivals, popups
+  and background pages, page and filter fetches never start, and each
+  client is told right after `hello_ack` (`ev_route_refused`, 0x93): the
+  GUI fails that route's client with the reason, and Reload retries with a
+  fresh helper. Two limits of a refusal at start:
+  - The client can still work on the DEFAULT jar, context 0:
+    `cookie_dump_req` reads it, `cookie_apply` sets or removes a cookie in
+    it, `cookie_sync_enable` reports its changes and `flush_req` writes it
+    to disk. That leaks nothing. Each works on this route's own store and
+    answers over the local socket to the client that owns the profile, and
+    no page can open to send those cookies anywhere. Requests that name a
+    VIEW (`cookies_req`, `cookie_delete`, `cookies_clear`,
+    `sitedata_clear`) fail, because there is none.
+  - It stops what the helper starts, not what Chromium does by itself. The
+    time check and the component updater follow whatever setting won (a
+    managed policy's, for one), so they can go direct, and they can begin
+    before the read-back, because the engine is up before `install` runs.
+  The same field refuses in two more cases: an untrusted helper whose
+  context restrictions did not take effect, and any helper whose network
+  policy table and list of refused views are both full (`intercept.zig`).
+  A refusal that comes that late stops new contexts, views, revivals and
+  fetches; a view that is already open keeps running. Our own switches are
+  checked before all this: `cefargs.misusedSwitch` ends the start when one
+  that decides egress or confinement is spelled so that the parser would
+  pass over it (`--proxy=URL`, or `--proxy` as the last argument), because
+  such a helper would run direct. Seams: smoke-web passes `--no-proxy-server`,
+  which really takes the engine off the route, and
+  `SKETERM_WEB_FAIL_WEBRTC_POLICY` launches it without the policy. Its route
+  stages also gather ICE candidates on a routed and a direct helper, to
+  prove that the policy holds.
 - **A caller-given proxy is a route of its own (`proxy:<url>`, `Kind.proxy`).**
   `proxy:socks5h://HOST:PORT` or `proxy:http://HOST:PORT`, nothing else:
   `route.ProxyUrl` refuses `socks5://` (local DNS in every client but
@@ -1336,11 +1398,10 @@ over, and both are measured, not assumed:
   host (the native test interposes `getaddrinfo` and counts zero lookups;
   its `SK_OPEN_SOCKET_OBSERVE` seam records every socket curl asked for).
   An unreachable or refusing proxy fails the load as `untrusted_broker`.
-  The Chromium side gets the route's proxy as a preference exactly as any
-  routed instance does (`Host.install`/`routeContext`, fail closed via
-  `route_refusal`), which is why `buildCefArgv` omits `--no-proxy-server`
-  for a routed browser process: it would pin the proxy to direct at
-  command-line precedence. That proxy is defence in depth only: what does
+  The Chromium side gets the route's switches and read-back exactly as any
+  routed instance does (fail closed via `route_refusal`), which is why
+  `buildCefArgv` omits `--no-proxy-server` for a routed browser process: it
+  beats `--proxy-server`. That proxy is defence in depth only: what does
   not go through the broker (websocket, prefetch, preconnect, DNS
   prefetch, service workers) is refused by `restrictedRequest`, the
   context prefs (`network_prediction_options`, `dns_prefetching`) and
@@ -1353,9 +1414,9 @@ over, and both are measured, not assumed:
   a silent fail-OPEN — `set_preference` RETURNS SUCCESS, Chromium logs
   `Proxy settings request PAC script but do not specify its URL. Falling
   back to direct connection.`, and traffic goes DIRECT despite
-  `pac_mandatory:true`. A caller that builds a proxy preference must
-  validate its own shape; a success return from `set_preference` proves
-  nothing about whether the traffic is actually proxied.
+  `pac_mandatory:true`. Nothing builds a proxy preference any more; one
+  that does must validate its own shape, because a success return from
+  `set_preference` proves nothing about whether the traffic is proxied.
 - **The headless MCP client now points `--cache-dir` at a DURABLE
   store**, not at its volatile instance dir: `$XDG_STATE_HOME/sketerm/
   web-profiles/<instance-key>/` (`src/ipc/webprofiles.zig`). No helper

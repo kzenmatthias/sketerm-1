@@ -4680,7 +4680,7 @@ pub const EvViewCreateFailed = struct {
     reason: []const u8,
 };
 
-/// This ROUTED helper instance serves nothing: the engine refused its
+/// This ROUTED helper instance serves nothing: its engine is not on the
 /// route's proxy (or the WebRTC policy that keeps UDP inside it), so it
 /// fails closed. Posted right after `hello_ack` on every connection; a
 /// client that predates the frame skips it and still sees every view it

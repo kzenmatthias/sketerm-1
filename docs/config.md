@@ -466,8 +466,10 @@ gives one profile one proxy, a route is a whole `sketerm-webengine`
 process with its own profile; the same identity is re-shared across
 those processes by cookie synchronisation (you stay logged in), which
 is why a routing failure is loud and a sync failure is only a
-re-login. Tor and egress fail CLOSED: a route that cannot be started
-refuses the tab rather than browsing directly under a routed label.
+re-login. The route holds for that whole process from its start, so what
+Chromium asks for itself (component downloads, for one) takes it too. Tor
+and egress fail CLOSED: a route that cannot be started refuses the tab
+rather than browsing directly under a routed label.
 
 A template that lacks `{q}` or does not start with `http://`/`https://`
 is rejected as a bad line (default kept), so a typo cannot turn every

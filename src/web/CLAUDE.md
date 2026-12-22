@@ -305,6 +305,15 @@ H.264/AAC) while the distro build enables them.
   a client operation id end to end. New clients match that id; with an
   older helper, a timed-out operation kind stays quarantined until its
   one uncorrelated late reply is consumed or the connection resets.
+- **A route belongs to the whole PROCESS, from its first instant.**
+  `--proxy` becomes Chromium's own switches (`cefargs.appendRoute`), and
+  `Host.install` refuses the route unless the engine reads back exactly
+  that proxy and WebRTC policy. Never put a proxy on a context or a
+  profile: a saved profile refuses settings until it has opened, and the
+  browser's own requests belong to no profile. A change that adds traffic
+  keeps smoke-web 26s (nothing direct from process start) and 26p (a saved
+  profile on a route) green; what they cannot see is in "Cookies and site
+  data".
 - **A held security decision must always be answered.** A certificate
   error (`ev_cert_error`) and a permission prompt (`ev_permission`)
   both keep an engine callback alive in `View` until a

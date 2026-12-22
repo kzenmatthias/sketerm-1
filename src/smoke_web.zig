@@ -151,6 +151,8 @@ const webrtc_routed_view: u32 = 15;
 const webrtc_direct_view: u32 = 16;
 /// The negative-control view on a direct instance (stage 27).
 const egress_direct_view: u32 = 14;
+/// The saved-profile view on the SOCKS5 instance (stage 26 route).
+const egress_saved_view: u32 = 17;
 
 /// Stage-37 views. Both are pointed at the SAME loopback origin in two
 /// different containers: origin separation would explain a cookie not
@@ -850,6 +852,113 @@ fn waitProxyLine(probe: *HttpProxyProbe, cl: *Client, timeout_ms: i64) ?[]const 
     }
     return null;
 }
+
+/// The forward proxy of a routed SAVED profile, and the only thing that
+/// serves its pages: the origin they name is a separate listener, so a
+/// request that went direct is counted THERE and never answers the page.
+///
+/// The page puts a cookie in the jar (a second start must find it) and has
+/// a service worker fetch: that request belongs to the profile and to no
+/// view, so it proves the route is on the context itself.
+const ProfileRouteProbe = struct {
+    lis: tcpserver.Listener = .{ .backlog = 16, .poll_ms = 200 },
+    pages: std.atomic.Value(u32) = .init(0),
+    worker_fetches: std.atomic.Value(u32) = .init(0),
+
+    const page =
+        "<html><head><title>wait</title></head><body><script>" ++
+        "var jar=document.cookie.indexOf('sk_route=')>=0?'again':'first';" ++
+        "document.cookie='sk_route=1; path=/; max-age=3600; SameSite=Lax';" ++
+        "navigator.serviceWorker.onmessage=function(e){document.title=jar+':'+e.data};" ++
+        "navigator.serviceWorker.register('/sw.js')" ++
+        ".then(function(){return navigator.serviceWorker.ready})" ++
+        ".then(function(r){r.active.postMessage('go')})" ++
+        ".catch(function(e){document.title='worker-error:'+e});" ++
+        "</script></body></html>";
+    const worker =
+        "self.addEventListener('install',function(){self.skipWaiting()});" ++
+        "self.addEventListener('message',function(e){" ++
+        "e.waitUntil(fetch('/from-worker').then(function(r){return r.text()})" ++
+        ".then(function(t){e.source.postMessage(t)}))});";
+
+    fn start(self: *ProfileRouteProbe) bool {
+        return self.lis.start(self, &onConn);
+    }
+
+    fn onConn(ctx: ?*anyopaque, afd: c_int) bool {
+        const self: *ProfileRouteProbe = @ptrCast(@alignCast(ctx.?));
+        var buf: [4096]u8 = undefined;
+        const n = c.read(afd, &buf, buf.len);
+        const raw = if (n > 0) buf[0..@intCast(n)] else "";
+        const line = raw[0 .. std.mem.indexOf(u8, raw, "\r\n") orelse raw.len];
+        if (std.mem.startsWith(u8, line, "CONNECT ")) {
+            tcpserver.respond(afd, "403 Forbidden", "text/plain", "", "");
+        } else if (std.mem.indexOf(u8, line, "/sw.js ") != null) {
+            tcpserver.respondOk(afd, "text/javascript", worker, "");
+        } else if (std.mem.indexOf(u8, line, "/from-worker ") != null) {
+            _ = self.worker_fetches.fetchAdd(1, .release);
+            tcpserver.respondOk(afd, "text/plain", "via-proxy", "");
+        } else {
+            if (std.mem.indexOf(u8, line, "/page ") != null) _ = self.pages.fetchAdd(1, .release);
+            tcpserver.respondOk(afd, "text/html", page, "");
+        }
+        return false;
+    }
+
+    fn shutdown(self: *ProfileRouteProbe) void {
+        self.lis.deinit();
+    }
+};
+
+/// One listener that counts what connects to it and, apart, what names a
+/// host Chromium itself calls at start for the whole BROWSER, not for a
+/// profile: its time check (plain http) and its component updater (TLS, so
+/// the name is read from the ClientHello). Stage 26s uses one as the route's
+/// proxy and one as everything else on the network.
+const OwnRequestProbe = struct {
+    lis: tcpserver.Listener = .{ .backlog = 16, .poll_ms = 200 },
+    conns: std.atomic.Value(u32) = .init(0),
+    own: std.atomic.Value(u32) = .init(0),
+
+    const hosts = [_][]const u8{ "clients2.google.com", "update.googleapis.com" };
+
+    fn start(self: *OwnRequestProbe) bool {
+        return self.lis.start(self, &onConn);
+    }
+
+    fn onConn(ctx: ?*anyopaque, afd: c_int) bool {
+        const self: *OwnRequestProbe = @ptrCast(@alignCast(ctx.?));
+        _ = self.conns.fetchAdd(1, .release);
+        var buf: [8192]u8 = undefined;
+        var n: usize = 0;
+        const own = read: while (n < buf.len) {
+            var pfd = c.struct_pollfd{ .fd = afd, .events = c.POLLIN, .revents = 0 };
+            if (c.poll(@ptrCast(&pfd), 1, 500) <= 0) break false;
+            const r = c.read(afd, buf[n..].ptr, buf.len - n);
+            if (r <= 0) break false;
+            n += @intCast(r);
+            for (hosts) |h| if (std.mem.indexOf(u8, buf[0..n], h) != null) break :read true;
+            if (std.mem.indexOf(u8, buf[0..n], "\r\n\r\n") != null) break false;
+        } else false;
+        if (own) _ = self.own.fetchAdd(1, .release);
+        tcpserver.respond(afd, "403 Forbidden", "text/plain", "", "");
+        return false;
+    }
+
+    /// Wait for one of the browser's own requests, serving `cl` meanwhile.
+    fn waitOwn(self: *OwnRequestProbe, cl: *Client, timeout_ms: i64) bool {
+        const deadline = nowMs() + timeout_ms;
+        while (self.own.load(.acquire) == 0) {
+            if (nowMs() > deadline) return false;
+            cl.pump(50);
+        }
+        return true;
+    }
+
+    fn shutdown(self: *OwnRequestProbe) void {
+        self.lis.deinit();
+    }
+};
 
 /// A helper started with these arguments must refuse to start (exit 2)
 /// without ever binding its socket: a malformed route never browses.
@@ -7446,8 +7555,11 @@ fn runA11yStages(cl: *Client) void {
     }
 }
 
-/// Stages 26, 26w and 27 plus both route refusals, each on its own helper; run inline and by `SKETERM_SMOKE_WEB_ROUTE_ONLY`.
+/// Stages 26 to 27 with their variants and refusals, each on its own helper; run inline and by `SKETERM_SMOKE_WEB_ROUTE_ONLY`.
 fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    runRouteStartStage(gpa, exe, dir);
+    runRouteProfileStage(gpa, exe, dir);
+
     // The routed half of stage 26w, compared against its direct control
     // in the stage-27 negative-control block.
     var routed_ice: IceCount = .{ .total = 0, .udp = 0 };
@@ -7531,6 +7643,17 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         if (!waitProbeHost(&probe_a, &ec, "cookie-b.example", 20_000))
             fail("stage 26 route: a container view of a routed instance never reached the instance proxy");
         pass("stage 26 route (container view egresses through the instance proxy; a context-level proxy never overrides the route)");
+
+        // The same for a SAVED profile, on the proxy spelling `via:`, tor
+        // and `socks5h` routes all reach a helper in (stage 26p has the
+        // whole story, on an HTTP proxy).
+        ec.send(proto.ContextCreate{ .id = 12, .ephemeral = 0, .name = "egress-saved", .proxy = "" });
+        ec.send(proto.ViewCreateUrl{ .view = egress_saved_view, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 12, .url = "http://cookie-saved.example/" });
+        if (!waitProbeHost(&probe_a, &ec, "cookie-saved.example", 20_000))
+            fail("stage 26 route: a saved profile's view never reached the SOCKS5 instance proxy");
+        if (!probe_a.atyp_domain) fail("stage 26 route: a saved profile's CONNECT did not arrive as atyp=domain (remote DNS lost)");
+        pass("stage 26 route (saved profile egresses through a SOCKS5 instance proxy, atyp=domain)");
+        ec.send(proto.ViewDestroy{ .view = egress_saved_view });
 
         // Stage 26w: WebRTC stays inside the route. A SOCKS5 proxy
         // carries no UDP, so under `disable_non_proxied_udp` a page on a
@@ -7664,22 +7787,19 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         reapHelper(d_pid, "stage 27 negative control");
     }
 
-    // An instance whose route proxy the engine refuses FAILS CLOSED:
-    // the refusal of the GLOBAL context at install ends its service, so
-    // the client is told right after the handshake (`ev_route_refused`),
-    // a container context is rolled back, and every view, the
-    // un-containered one on the global context included, is refused
-    // with the route's sentence and never gets a buffer. Before this a
-    // refused global proxy only logged, and a context-0 tab browsed
-    // direct under a Tor label.
+    // An instance whose engine is not on the route FAILS CLOSED: the
+    // client is told right after the handshake (`ev_route_refused`), no
+    // container context is opened, and every view, the un-containered
+    // one on the global context included, is refused with the route's
+    // sentence and never gets a buffer. The engine is really off it
+    // here: `--no-proxy-server` outranks the route's `--proxy-server`,
+    // as a managed policy would.
     {
         var sock_fail_buf: [96]u8 = undefined;
         const sock_fail = std.fmt.bufPrintSentinel(&sock_fail_buf, "{s}/xf.sock", .{dir}, 0) catch fail("socket path");
         var cache_fail_buf: [128]u8 = undefined;
         const cache_fail = std.fmt.bufPrintSentinel(&cache_fail_buf, "{s}/cache-egress-fail", .{dir}, 0) catch fail("cache path");
-        _ = c.setenv("SKETERM_WEB_FAIL_PROXY", "1", 1);
-        const fail_pid = spawnHelperArgs(exe, sock_fail.ptr, cache_fail.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy", "socks5://127.0.0.1:9" });
-        _ = unsetEnv("SKETERM_WEB_FAIL_PROXY");
+        const fail_pid = spawnHelperArgs(exe, sock_fail.ptr, cache_fail.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--no-proxy-server", "--proxy", "socks5://127.0.0.1:9" });
         g_pid = fail_pid;
         var fc = Client{ .gpa = gpa, .fd = connectWithRetry(sock_fail.ptr, sock_fail.len) };
         fc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-egress-fail" });
@@ -7725,8 +7845,8 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     }
 
     // The WebRTC half of the route is as load-bearing as the proxy: an
-    // instance whose engine accepts the proxy but refuses the policy
-    // that keeps UDP inside it fails closed the same way, and says why.
+    // instance whose engine has the proxy but not the policy that keeps
+    // UDP inside it fails closed the same way, and says why.
     {
         var sock_w_buf: [96]u8 = undefined;
         const sock_w = std.fmt.bufPrintSentinel(&sock_w_buf, "{s}/xw.sock", .{dir}, 0) catch fail("socket path");
@@ -7821,8 +7941,10 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
 
     // A route the helper cannot honour exactly is refused at startup:
     // `socks5h` is the route grammar's word, not Chromium's (which would
-    // read it as an invalid proxy and browse direct), and an address
-    // authority without a proxy names nothing.
+    // read it as an invalid proxy and browse direct), an address authority
+    // without a proxy names nothing, and a switch the parser would pass
+    // over (`cefargs.misusedSwitch` has the whole table) names a route or
+    // a confinement the helper would then run without.
     {
         var sock_buf: [96]u8 = undefined;
         const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/xr.sock", .{dir}, 0) catch fail("socket path");
@@ -7831,8 +7953,121 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         expectHelperRefuses(exe, sock.ptr, cache.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy", "socks5h://127.0.0.1:9" }, "stage 26r proxy spelling");
         expectHelperRefuses(exe, sock.ptr, cache.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy", "http://u@127.0.0.1:9" }, "stage 26r proxy credentials");
         expectHelperRefuses(exe, sock.ptr, cache.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy-decides-addresses" }, "stage 26r authority without proxy");
-        pass("stage 26r route refusal at startup (a --proxy outside Chromium's spelling, credentials, or an authority without a proxy never serve)");
+        expectHelperRefuses(exe, sock.ptr, cache.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy=socks5://127.0.0.1:9" }, "stage 26r --proxy=URL");
+        expectHelperRefuses(exe, sock.ptr, cache.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy" }, "stage 26r --proxy without a value");
+        expectHelperRefuses(exe, sock.ptr, cache.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--untrusted=1" }, "stage 26r --untrusted=value");
+        pass("stage 26r route refusal at startup (a --proxy outside Chromium's spelling, credentials, an authority without a proxy, or a switch the parser would pass over never serve)");
     }
+}
+
+/// Stage 26s: what Chromium asks for ITSELF at start, before any view and
+/// from no profile, takes the route too. Every host name but the proxy's
+/// address resolves to one local listener, so a request that leaves the
+/// route lands there and none needs the Internet.
+///
+/// Not covered, because the resolver rule answers every name: a lookup
+/// nobody connects on, and UDP. Only a network namespace shows those.
+fn runRouteStartStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var elsewhere = OwnRequestProbe{};
+    var control = OwnRequestProbe{};
+    var proxy = OwnRequestProbe{};
+    if (!elsewhere.start() or !control.start() or !proxy.start()) fail("stage 26s own requests: could not start the probes");
+    defer elsewhere.shutdown();
+    defer control.shutdown();
+    defer proxy.shutdown();
+    var proxy_buf: [64:0]u8 = undefined;
+    const proxy_url = std.fmt.bufPrintSentinel(&proxy_buf, "http://127.0.0.1:{d}", .{proxy.lis.port}, 0) catch unreachable;
+
+    // The control first: a direct helper does make these requests and the
+    // listener does see them. The routed helper's must then be SEEN at the
+    // proxy: only after that does the zero elsewhere mean anything.
+    for ([_]*OwnRequestProbe{ &control, &elsewhere }, [_]bool{ false, true }) |net, routed| {
+        var rules_buf: [96:0]u8 = undefined;
+        const rules = std.fmt.bufPrintSentinel(&rules_buf, "--host-resolver-rules=MAP * 127.0.0.1:{d}, EXCLUDE 127.0.0.1", .{net.lis.port}, 0) catch unreachable;
+        var sock_buf: [96]u8 = undefined;
+        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/xs{d}.sock", .{ dir, @intFromBool(routed) }, 0) catch fail("socket path");
+        var cache_buf: [128]u8 = undefined;
+        const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cache-route-start-{d}", .{ dir, @intFromBool(routed) }, 0) catch fail("cache path");
+        const tail = [_][*:0]const u8{ "--ozone-platform=headless", rules.ptr, "--proxy", proxy_url.ptr };
+        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, if (routed) &tail else tail[0..2]);
+        g_pid = pid;
+        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-route-start" });
+        const seen = (if (routed) &proxy else net).waitOwn(&cl, 20_000);
+        if (routed) {
+            cl.pump(500);
+            std.debug.print("smoke-web: MEASURED own requests of a routed helper: {d} at the proxy, {d} connections elsewhere\n", .{ proxy.own.load(.acquire), net.conns.load(.acquire) });
+        }
+        cl.teardown_allow_close = true;
+        cl.deinit();
+        reapHelper(pid, "stage 26s own requests");
+        if (routed and net.conns.load(.acquire) != 0) {
+            std.debug.print("smoke-web: {d} connections left the route, {d} of them the browser's own requests\n", .{ net.conns.load(.acquire), net.own.load(.acquire) });
+            fail("stage 26s own requests: a routed helper connected DIRECT, outside its proxy");
+        }
+        if (!seen and routed) fail("stage 26s own requests: none of a routed helper's reached the proxy, so nothing is proven");
+        if (!seen) fail("stage 26s own requests: the direct control made none, so the routed result would prove nothing");
+    }
+    pass("stage 26s own requests (what the browser asks for itself from process start to exit never leaves the route)");
+}
+
+/// Stage 26p: a SAVED profile on a routed instance. The engine opens a
+/// profile on disk asynchronously and takes no setting for it until then, so
+/// this is where a route that is put on a profile, and not on the process,
+/// fails. The view is asked for in the same breath as its context, as every
+/// client does it.
+fn runRouteProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var origin = HttpProbe{ .body = "<html><head><title>DIRECT</title></head></html>" };
+    if (!origin.start()) fail("stage 26p saved profile: could not start the origin");
+    defer origin.shutdown();
+    var probe = ProfileRouteProbe{};
+    if (!probe.start()) fail("stage 26p saved profile: could not start the proxy");
+    defer probe.shutdown();
+    var url_buf: [64]u8 = undefined;
+    const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/page", .{origin.lis.port}) catch unreachable;
+    var proxy_buf: [64:0]u8 = undefined;
+    const proxy = std.fmt.bufPrintSentinel(&proxy_buf, "http://127.0.0.1:{d}", .{probe.lis.port}, 0) catch unreachable;
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/xp.sock", .{dir}, 0) catch fail("socket path");
+    var cache_buf: [128]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cache-route-profile", .{dir}, 0) catch fail("cache path");
+    const tail = [_][*:0]const u8{ "--ozone-platform=headless", "--proxy", proxy.ptr, "--proxy-decides-addresses" };
+    const profile = proto.ContextCreate{ .id = 5, .ephemeral = 0, .name = "route-saved", .proxy = "" };
+    const view = proto.ViewCreateUrl{ .view = egress_view_a, .w = 320, .h = 240, .scale_x1000 = 1000, .context = profile.id, .url = url };
+
+    // Fresh, then as the first start left it on disk.
+    for ([_][]const u8{ "first:via-proxy", "again:via-proxy" }, 1..) |want, start| {
+        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &tail);
+        g_pid = pid;
+        var pc = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+        pc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-route-profile" });
+        const asked = nowMs();
+        pc.send(profile);
+        pc.send(view);
+        const deadline = nowMs() + 20_000;
+        while (!std.mem.startsWith(u8, pc.titleSlice(), want)) {
+            if (pc.route_refused_seq != 0 or pc.view_create_fail_seq != 0) {
+                std.debug.print("smoke-web: start {d}: \"{s}\" / \"{s}\"\n", .{ start, pc.route_refused_reason[0..pc.route_refused_len], pc.view_create_fail_reason[0..pc.view_create_fail_reason_len] });
+                fail("stage 26p saved profile: a routed instance refused its saved profile");
+            }
+            if (nowMs() > deadline) {
+                std.debug.print("smoke-web: start {d}: title \"{s}\", {d} page and {d} worker requests at the proxy, {d} at the origin\n", .{ start, pc.titleSlice(), probe.pages.load(.acquire), probe.worker_fetches.load(.acquire), origin.served.load(.acquire) });
+                fail("stage 26p saved profile: the page never came back through the proxy with its jar and its worker");
+            }
+            pc.pump(50);
+        }
+        std.debug.print("smoke-web: MEASURED saved profile on a route, start {d}: page and worker answered {d} ms after the asking\n", .{ start, nowMs() - asked });
+        if (probe.pages.load(.acquire) != start or probe.worker_fetches.load(.acquire) != start)
+            fail("stage 26p saved profile: the proxy did not see exactly one page and one worker request per start");
+        if (origin.served.load(.acquire) != 0) fail("stage 26p saved profile: a request reached the origin DIRECT");
+        const flushed = pc.flushed_seq;
+        pc.send(proto.FlushReq{ .token = 26 });
+        if (!pc.waitSeq(&pc.flushed_seq, flushed, 15_000)) fail("stage 26p saved profile: the jar was never flushed");
+        pc.teardown_allow_close = true;
+        pc.deinit();
+        reapHelperTimeout(pid, "stage 26p saved profile", 30_000);
+    }
+    pass("stage 26p saved profile (fresh and from disk: page and service worker through the proxy, nothing direct)");
 }
 
 fn runGlobalsStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {

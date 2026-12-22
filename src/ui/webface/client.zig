@@ -218,9 +218,9 @@ pub const Client = struct {
             self.fail("No usable state directory for this route's browser profile.");
             return;
         };
-        // The route's proxy, applied by the helper to its GLOBAL request
-        // context and to every container context it mints, so no view of
-        // this instance has a direct path. Null for a direct instance.
+        // The route's proxy, which the helper starts its engine on, so
+        // nothing in this instance has a direct path. Null for a direct
+        // instance.
         var proxy_z: [webroute.MAX_PROXY_URL:0]u8 = undefined;
         const proxy: ?[:0]const u8 = blk: {
             var pbuf: [webroute.MAX_PROXY_URL]u8 = undefined;
