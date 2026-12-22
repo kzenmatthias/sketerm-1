@@ -18,17 +18,34 @@ pub const FakeBackend = struct {
     /// Optional direct-transport failures aligned with `responses`.
     talk_failures: []const ?DirectTalkFailure = &.{},
     idx: usize = 0,
-    /// What every exchange past the script fails with.
+    /// What the window goes on answering past the script, by command.
+    after: []const Answer = &.{},
+    /// What every other exchange past the script fails with. A Timeout
+    /// costs the exchange all the time it was given, as a window that
+    /// hangs does.
     then: anyerror = error.NoResponse,
     clock_ms: i64 = 0,
     /// False scripts a server with no GUI socket.
     gui_attached: bool = true,
     allocator: std.mem.Allocator,
 
+    pub const Answer = struct { cmd: []const u8, reply: []const u8 };
+
+    /// The answer to `line` past the script.
+    fn past(self: *FakeBackend, allocator: std.mem.Allocator, line: []const u8, timeout_ms: i64) anyerror![]u8 {
+        if (self.after.len > 0) {
+            const req = try std.json.parseFromSlice(struct { cmd: []const u8 }, self.allocator, line, .{ .ignore_unknown_fields = true });
+            defer req.deinit();
+            for (self.after) |a| if (std.mem.eql(u8, a.cmd, req.value.cmd)) return allocator.dupe(u8, a.reply);
+        }
+        if (self.then == error.Timeout) self.clock_ms += timeout_ms;
+        return self.then;
+    }
+
     pub fn talk(ctx: *anyopaque, allocator: std.mem.Allocator, line: []const u8) anyerror![]u8 {
         const self: *FakeBackend = @ptrCast(@alignCast(ctx));
         try self.requests.append(self.allocator, try self.allocator.dupe(u8, line));
-        if (self.idx >= self.responses.len) return self.then;
+        if (self.idx >= self.responses.len) return self.past(allocator, line, Backend.TALK_TIMEOUT_MS);
         const r = self.responses[self.idx];
         self.idx += 1;
         return allocator.dupe(u8, r);
@@ -53,8 +70,11 @@ pub const FakeBackend = struct {
                 return .{ .failure = failure };
             }
         }
-        if (self.idx >= self.responses.len)
-            return .{ .failure = .{ .err = self.then, .delivery = .pre_delivery } };
+        if (self.idx >= self.responses.len) {
+            const reply = self.past(allocator, line, timeout_ms) catch |err|
+                return .{ .failure = .{ .err = err, .delivery = .pre_delivery } };
+            return .{ .reply = reply };
+        }
         const response = self.responses[self.idx];
         self.idx += 1;
         const owned = allocator.dupe(u8, response) catch

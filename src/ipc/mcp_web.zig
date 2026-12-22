@@ -1226,6 +1226,11 @@ pub const View = struct {
         if (self.cert) |ce| if (!std.mem.eql(u8, ce.state, "accepted")) return true;
         return self.load_error != null;
     }
+
+    /// A fresh view in which its first navigation has not shown yet.
+    pub fn untouched(self: View) bool {
+        return !self.loading and !self.loadBlocked() and isBlankDoc(self.url);
+    }
 };
 
 /// The JSON shapes both backends report (`navfault`), parsed from the
@@ -1386,6 +1391,23 @@ fn argU32(arena: std.mem.Allocator, args: std.json.Value, name: []const u8) !U32
 /// A GUI control-socket round trip that did not happen at all.
 fn guiUnreachable(arena: std.mem.Allocator, e: anyerror) !Fail {
     return fail(.unavailable, try std.fmt.allocPrint(arena, "the sketerm GUI did not answer ({s})", .{@errorName(e)}));
+}
+
+/// The GUI never got the request: nothing listens on the window's socket
+/// any more, its path is too long for a socket, or our own client left.
+fn neverSent(e: anyerror) bool {
+    return switch (e) {
+        error.ConnectFailed, error.BadPath, error.PathTooLong, error.CallerGone, error.NoGuiSocket => true,
+        else => false,
+    };
+}
+
+/// No answer to a request that changes something. Once it was sent, the GUI
+/// may still carry it out: `what` says what nobody knows then.
+fn guiChangeUnknown(arena: std.mem.Allocator, e: anyerror, what: []const u8) !Fail {
+    const f = try guiUnreachable(arena, e);
+    if (neverSent(e)) return f;
+    return fail(f.code, try std.fmt.allocPrint(arena, "{s}; whether {s} is unknown", .{ f.text, what }));
 }
 
 pub const OpResult = union(enum) { done: OpReply, err: Fail };
@@ -1687,6 +1709,34 @@ pub const Driver = union(enum) {
         };
     }
 
+    /// This driver for the questions of a call, or a part of one, that is
+    /// over at `deadline`: a window that hangs takes no more than what is
+    /// left. The headless waits carry their budget to the helper themselves.
+    pub fn endingAt(self: Driver, deadline: i64) Driver {
+        return switch (self) {
+            .gui => |b| .{ .gui = b.endingAt(deadline) },
+            .headless => self,
+        };
+    }
+
+    /// When a wait of `budget` that starts now is over: with the call it is
+    /// a part of, if that ends sooner.
+    pub fn waitUntil(self: Driver, budget: i64) i64 {
+        const by = self.now() + budget;
+        return switch (self) {
+            .gui => |b| @min(b.ends_at orelse by, by),
+            .headless => by,
+        };
+    }
+
+    /// This driver for the tab `handle`: headless, the engine that holds it.
+    fn forView(self: Driver, handle: u32) Driver {
+        return switch (self) {
+            .gui => self,
+            .headless => |e| .{ .headless = engineForView(handle) orelse e },
+        };
+    }
+
     /// GUI mode sleeps (the GUI's main loop makes the progress);
     /// headless mode pumps the helper socket for the same duration, or
     /// nothing would ever arrive.
@@ -1747,12 +1797,9 @@ fn listViews(drv: Driver, arena: std.mem.Allocator) !Listing {
             const resp = mcp.ipc(arena, backend, .{ .cmd = "web-list" }) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.NoGuiSocket => .{ .gone = fail(.unavailable, NO_WEB_BACKEND) },
-                // Nothing listens on the window's socket any more, its path
-                // is too long for a socket, or our own client left.
-                error.ConnectFailed, error.BadPath, error.PathTooLong, error.CallerGone => .{ .gone = try guiUnreachable(arena, err) },
-                // Everything else can pass. A window that died under the
-                // request refuses the next connection.
-                else => .{ .missed = try guiUnreachable(arena, err) },
+                // Everything but `neverSent` can pass. A window that died
+                // under the request refuses the next connection.
+                else => if (neverSent(err)) .{ .gone = try guiUnreachable(arena, err) } else .{ .missed = try guiUnreachable(arena, err) },
             };
             const parsed = std.json.parseFromSliceLeaky(struct {
                 ok: bool,
@@ -2179,7 +2226,9 @@ pub const OpFlight = struct {
 
     pub fn start(drv: Driver, arena: std.mem.Allocator, handle: u32, op: Op, budget: i64) !union(enum) { flight: OpFlight, err: Fail } {
         switch (drv) {
-            .gui => |backend| {
+            .gui => |unbounded| {
+                const deadline = unbounded.nowMs(unbounded.ctx) + budget;
+                const backend = unbounded.endingAt(deadline);
                 const started = mcp.ipcParsed(arena, backend, .{
                     .cmd = "web-request",
                     .pane = handle,
@@ -2194,14 +2243,16 @@ pub const OpFlight = struct {
                     .await_promise = op.await_promise,
                     .timeout_ms = if (op.timeout_ms) |t| @intCast(t) else null,
                     .max_chars = if (op.max_chars != 0) op.max_chars else null,
-                }) catch |e|
-                    return .{ .err = try guiUnreachable(arena, e) };
+                }) catch |e| return .{ .err = if (std.mem.eql(u8, op.op, "act"))
+                    try guiChangeUnknown(arena, e, "the action was done")
+                else
+                    try guiUnreachable(arena, e) };
                 if (!started.ok) return .{ .err = fail(.failed, started.err) };
                 const tok_v = started.value.object.get("token") orelse return .{ .err = fail(.io_failed, "the GUI returned no token") };
                 if (tok_v != .integer) return .{ .err = fail(.io_failed, "the GUI returned a malformed token") };
                 const token: u32 = boundedU32(tok_v.integer) orelse
                     return .{ .err = fail(.io_failed, "the GUI returned a malformed token") };
-                return .{ .flight = .{ .drv = drv, .pane = handle, .at = .{ .gui = .{ .token = token, .deadline = backend.nowMs(backend.ctx) + budget } } } };
+                return .{ .flight = .{ .drv = .{ .gui = backend }, .pane = handle, .at = .{ .gui = .{ .token = token, .deadline = deadline } } } };
             },
             .headless => |e| {
                 const eql = std.mem.eql;
@@ -2501,11 +2552,7 @@ fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, w
                 .data = url,
                 .target = where,
                 .route = route,
-            }) catch |e| return .{ .err = fail(.unavailable, try std.fmt.allocPrint(
-                arena,
-                "could not reach the sketerm GUI to open a web tab ({s})",
-                .{@errorName(e)},
-            )) };
+            }) catch |e| return .{ .err = try guiChangeUnknown(arena, e, "a web tab opened (web_tabs lists it if one did)") };
             if (!opened.ok) return .{ .err = fail(.failed, opened.err) };
             const pv = opened.value.object.get("pane") orelse return .{ .err = fail(.io_failed, "the GUI returned no pane id") };
             const pane_id = boundedU32(if (pv == .integer) pv.integer else -1) orelse
@@ -2586,6 +2633,16 @@ fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, w
     }
 }
 
+/// The wire form of `web_navigate`'s `action`; null for an unknown one.
+fn navActOf(action: []const u8) ?web_proto.NavAct {
+    const eql = std.mem.eql;
+    if (eql(u8, action, "back")) return .back;
+    if (eql(u8, action, "forward")) return .forward;
+    if (eql(u8, action, "reload")) return .reload;
+    if (eql(u8, action, "stop")) return .stop;
+    return null;
+}
+
 fn navigateView(drv: Driver, arena: std.mem.Allocator, handle: u32, url: ?[]const u8, action: ?[]const u8) !?Fail {
     switch (drv) {
         .gui => |backend| {
@@ -2594,7 +2651,7 @@ fn navigateView(drv: Driver, arena: std.mem.Allocator, handle: u32, url: ?[]cons
                 .pane = handle,
                 .data = url,
                 .action = action,
-            }) catch |e| return try guiUnreachable(arena, e);
+            }) catch |e| return try guiChangeUnknown(arena, e, "the navigation started");
             if (!reply.ok) return fail(.failed, reply.err);
             return null;
         },
@@ -2606,17 +2663,7 @@ fn navigateView(drv: Driver, arena: std.mem.Allocator, handle: u32, url: ?[]cons
                 }
             }
             const act = action orelse return fail(.invalid_args, "web_navigate needs 'url' or 'action' (back|forward|reload|stop)");
-            const eql = std.mem.eql;
-            const nav: web_proto.NavAct = if (eql(u8, act, "back"))
-                .back
-            else if (eql(u8, act, "forward"))
-                .forward
-            else if (eql(u8, act, "reload"))
-                .reload
-            else if (eql(u8, act, "stop"))
-                .stop
-            else
-                return fail(.invalid_args, "unknown navigation action");
+            const nav = navActOf(act) orelse return fail(.invalid_args, "unknown navigation action");
             e.navAction(handle, nav) catch |err| return try headlessFail(arena, e, err);
             return null;
         },
@@ -3027,6 +3074,9 @@ const Snap = struct { document: i64, revision: i64, tree: []const u8 };
 const NavPost = struct {
     nav: ?NavOutcome = null,
     wait: ?WaitReport = null,
+    /// Nothing showed that the navigation got to the view: what the reply
+    /// describes is the page from before it.
+    unseen: bool = false,
 };
 
 pub const NavOutcome = union(enum) {
@@ -3044,14 +3094,18 @@ pub const WaitReport = struct {
     elapsed_ms: i64,
 };
 
-/// What a navigating call whose page never came (`View.loadBlocked`) says
-/// instead of waiting and of a snapshot: the view holds the page before
-/// it, the engine's error page or a blank one, and an answer about any of
-/// those reads as one about the page asked for.
-fn notWaited(w: NavWait) WaitReport {
-    return .{ .@"for" = @tagName(w.what), .arg = if (w.arg.len > 0) w.arg else null, .met = false, .detail = "not waited: the requested page did not load", .elapsed_ms = 0 };
+/// What a navigating call says instead of waiting on, or snapshotting, a
+/// page that is not the one asked for: it was refused (`View.loadBlocked`),
+/// or nothing of it showed. The view then holds the page before it, the
+/// engine's error page or a blank one, and an answer about any of those
+/// reads as one about the page asked for.
+fn notWaited(w: NavWait, comptime why: []const u8, elapsed_ms: i64) WaitReport {
+    return .{ .@"for" = @tagName(w.what), .arg = if (w.arg.len > 0) w.arg else null, .met = false, .detail = "not waited: " ++ why, .elapsed_ms = elapsed_ms };
 }
-const NOT_SNAPSHOTTED = "skipped: the requested page did not load";
+const NO_PAGE = "the requested page did not load";
+const NOT_COME = "nothing showed that the requested page had come";
+const STILL_BEFORE = "this is still the page from before the navigation";
+const NOT_SNAPSHOTTED = "skipped: " ++ NO_PAGE;
 
 /// A `wait` option: `"load"`, or `{for, arg, timeout_ms}`.
 pub const NavWait = struct { what: webnav.WaitFor, arg: []const u8 = "", budget: i64 = 15_000 };
@@ -3134,8 +3188,9 @@ fn navCursor(drv: Driver, arena: std.mem.Allocator, handle: u32) !?u32 {
 }
 
 /// What the navigation produced, from the view's request log since
-/// `cursor` (the `web_network` records; no second log exists).
-pub fn navOf(drv: Driver, arena: std.mem.Allocator, v: View, cursor: u32, requested: ?[]const u8, started_ms: i64) !NavOutcome {
+/// `cursor` (the `web_network` records; no second log exists). `not_shown`:
+/// nothing of it showed in `v` yet.
+pub fn navOf(drv: Driver, arena: std.mem.Allocator, v: View, cursor: u32, requested: ?[]const u8, started_ms: i64, not_shown: bool) !NavOutcome {
     const json = switch (try netLog(drv, arena, v.pane, cursor, 128, 5000)) {
         .err => |f| return .{ .unavailable = f.text },
         .json => |j| j,
@@ -3154,7 +3209,17 @@ pub fn navOf(drv: Driver, arena: std.mem.Allocator, v: View, cursor: u32, reques
         .load_error = if (v.load_error) |le| .{ .code = le.code, .msg = le.msg } else null,
         .loading = v.loading,
         .download_path = dl,
+        .unseen = not_shown,
     }) };
+}
+
+/// Whether the newest document this tab asked for has had no answer yet.
+/// False also when the request log cannot say.
+fn documentPending(drv: Driver, arena: std.mem.Allocator, pane: u32) !bool {
+    return switch (try netLog(drv, arena, pane, 0, 128, 3000)) {
+        .err => false,
+        .json => |j| webnav.documentPending(webnav.parseLog(arena, j) catch return false),
+    };
 }
 
 /// The engine offered a download for `view` since `since_ms` (headless,
@@ -3422,8 +3487,18 @@ fn navigateResult(
     try navFacts(&res, arena, post);
     try res.fact("can_back", v.can_back);
     try res.fact("can_fwd", v.can_fwd);
-    try res.fact("settled", !v.loading);
-    try res.textf("settled: {}, can_back: {}, can_fwd: {}", .{ !v.loading, v.can_back, v.can_fwd });
+    const settled = !v.loading and !post.unseen;
+    try res.fact("settled", settled);
+    try res.textf("settled: {}, can_back: {}, can_fwd: {}", .{ settled, v.can_back, v.can_fwd });
+    if (post.unseen)
+        try res.textf("the navigation was sent, {s} when the timeout ended: url, title and page are still the ones from before it, so do not take them for its result. Wait for something only the new page has (web_wait for a selector, text or title); for:\"load\" can already hold for the old page", .{
+            if (post.nav) |n| switch (n) {
+                .nav => |nav| if (nav.started) "but its page had not come" else "but it had not started",
+                .unavailable => "and whether it had started is unknown",
+            } else "but it had not started",
+        })
+    else if (v.loading) if (post.nav) |n| if (n == .nav and n.nav.outcome == .pending)
+        try res.text("the page had not come when the timeout ended, so url, title and page can still be the ones from before the navigation; web_wait for:\"load\" waits for the rest");
     if (snap_err) |e| {
         try res.fact("snapshot_error", e);
         try res.textf("snapshot_error: {s}", .{e});
@@ -3554,6 +3629,8 @@ fn settleAndDelta(drv: Driver, arena: std.mem.Allocator, view: View, args: std.j
     var nav_hard = false;
     var nav_soft = false;
     var waited: u32 = 0;
+    // Another document was on its way when the page's own load ended.
+    var under_way = false;
     // 300ms for a navigation to show. Then, while the tree is still
     // churning (rows arriving over XHR after a tab click), up to 1.5s
     // more for it to hold still: the delta below was otherwise a
@@ -3604,7 +3681,11 @@ fn settleAndDelta(drv: Driver, arena: std.mem.Allocator, view: View, args: std.j
                 .gone => break,
             };
             const cur = viewFor(vs1, view.pane) orelse break;
-            if (!cur.loading and cur.load_seq != pre_seq) break;
+            if (cur.loading or cur.load_seq == pre_seq) continue;
+            // A page that was still loading at the act ends that load by
+            // itself, also while the document the act asked for is awaited.
+            under_way = view.loading and try documentPending(drv, arena, view.pane);
+            if (!under_way) break;
         }
     } else if (nav_soft) {
         drv.sleep(900);
@@ -3636,7 +3717,7 @@ fn settleAndDelta(drv: Driver, arena: std.mem.Allocator, view: View, args: std.j
     switch (try listViews(drv, arena)) {
         .views => |vs2| if (viewFor(vs2, view.pane)) |a| {
             if (!std.mem.eql(u8, a.url, view.url)) after.navigated_to = a.url;
-            after.loading_after = a.loading;
+            after.loading_after = a.loading or under_way;
         },
         // No `navigated_to` reads as "it stayed", which nobody saw.
         .missed, .gone => |f| after.note = try std.fmt.allocPrint(arena, "{s}{s}{s}; whether the page moved to another url is unknown", .{
@@ -4827,6 +4908,17 @@ pub fn timeoutOf(args: std.json.Value, fallback: i64) i64 {
     return @min(@max(t, 100), mcp.WAIT_CAP_MS);
 }
 
+/// How long a call that names a timeout may take in all: the `wait` of a
+/// navigating call has a budget of its own after it.
+fn ownTime(args: std.json.Value) ?i64 {
+    if (mcp.argInt(args, "timeout_ms") == null) return null;
+    const wait: i64 = switch (parseNavWait(args)) {
+        .wait => |w| w.budget,
+        .none, .err => 0,
+    };
+    return timeoutOf(args, 0) + wait;
+}
+
 /// A web call under --shared with no GUI, or a server without a headless
 /// browser.
 const NO_WEB_BACKEND = "the web backends are unavailable: no sketerm GUI control socket is attached and this server has no headless browser configured. In the DEFAULT isolated mode web tools run headlessly without any GUI; under --shared they need the GUI running (or pass --socket), and under the web_gui grant they find or start one.";
@@ -4977,6 +5069,7 @@ fn webBody(
     };
 
     var drv = pick(backend, handle_u) catch return webGuiUnavailable(arena);
+    if (ownTime(args)) |ms| drv = drv.endingAt(drv.now() + ms);
     const listing = try listViews(drv, arena);
 
     if (eql(u8, name, "web_tabs")) return switch (listing) {
@@ -5094,7 +5187,7 @@ fn webBody(
         // A routed open lands in that route's OWN helper instance, so
         // the rest of this call must address that engine, not the one
         // the call was picked with.
-        drv = pick(backend, new_handle) catch return webGuiUnavailable(arena);
+        drv = drv.forView(new_handle);
         if (drv == .headless) drv.headless.writePresence();
         const tab_label = mcp.argStr(args, "label");
         // Headless: the handle IS the page, so the label lands now. GUI:
@@ -5137,12 +5230,12 @@ fn webBody(
                 .where = where,
                 .tab_label = tab_label,
                 .drift_on = drift_on,
-                .nav_wait = nav_wait,
+                .page_wait = if (nav_wait) |w| .{ .ask = w } else null,
                 .nav_started = nav_started,
                 .policy = policy,
                 .policy_source = policy_source,
                 .cap = cap,
-                .deadline = drv.now() + timeoutOf(args, 20_000),
+                .deadline = drv.waitUntil(timeoutOf(args, 20_000)),
                 .wanted_blank = if (url) |u| isBlankDoc(u) else true,
                 .v = .{ .pane = new_handle },
                 .settled = url == null,
@@ -5181,14 +5274,14 @@ fn webBody(
     // which one this call talks to: a handle-less call that fell
     // through to another route's tab would otherwise drive the wrong
     // helper and read as "no view with that id".
-    drv = pick(backend, view.pane) catch return webGuiUnavailable(arena);
+    drv = drv.forView(view.pane);
     // Whatever a call addresses becomes what the NEXT handle-less call
     // means. GUI mode takes focus from the GUI, which owns it.
     if (drv == .headless) drv.headless.setCurrent(view.pane);
 
     if (eql(u8, name, "web_navigate")) {
         if (try policyGate(arena, view)) |f| return failRes(arena, f);
-        const url = mcp.argStr(args, "url");
+        const url = if (mcp.argStr(args, "url")) |u| (if (u.len > 0) u else null) else null;
         const action = mcp.argStr(args, "action");
         if (url == null and action == null)
             return mcp.errRes(arena, .invalid_args, "web_navigate needs 'url' or 'action' (back|forward|reload|stop)");
@@ -5203,6 +5296,10 @@ fn webBody(
         const nav_started = clock.nowMs();
         if (try navigateView(drv, arena, view.pane, url, action)) |e|
             return failRes(arena, e);
+        const asks = if (url) |u|
+            view.loadBlocked() or !webnav.staysPut(view.url, u)
+        else
+            navfault.actionNavigates(navActOf(action.?) orelse .stop, view.can_back, view.can_fwd);
         // Settle, the `wait` and the snapshot run in `NavigateRun`.
         return deferTo(pend, drv, view.pane, .{
             .navigate = .{
@@ -5212,14 +5309,16 @@ fn webBody(
                 .navigates = navigates,
                 .cursor = cursor,
                 .nav_started = nav_started,
-                .nav_wait = nav_wait,
-                .deadline = drv.now() + timeoutOf(args, 15_000),
+                .page_wait = if (nav_wait) |w| .{ .ask = w } else null,
+                .deadline = drv.waitUntil(timeoutOf(args, 15_000)),
                 .base_seq = view.load_seq,
                 .wanted_blank = if (url) |u| isBlankDoc(u) else true,
                 .settled = view,
+                .asks = asks,
+                .seen = !asks,
                 // The first look comes after the navigation had a moment to
                 // start; a stop/back is usually instant, a url is not.
-                .due = drv.now() + 100,
+                .due = drv.now() + LOOK_MS,
             },
         });
     }
@@ -5696,6 +5795,9 @@ pub const Pending = struct {
     }
 };
 
+/// How long between two looks at a view that is to settle.
+const LOOK_MS = 100;
+
 /// One look of a call that settles on a page; `missed`: the window did not
 /// answer it.
 const SettleStep = union(enum) {
@@ -5717,6 +5819,62 @@ const SettleStep = union(enum) {
     }
 };
 
+/// The `wait` of a navigating call. Asked of the page before the navigation a
+/// condition can hold for the wrong page, so when the settle budget ends and
+/// the page asked for is not there, this budget goes to that first.
+const PageWait = struct {
+    ask: NavWait,
+    /// When its budget began to run, and when that is over.
+    since: ?i64 = null,
+    until: i64 = 0,
+    probe: ?WaitProbe = null,
+
+    fn begin(self: *PageWait, drv: Driver) void {
+        if (self.since != null) return;
+        self.since = drv.now();
+        self.until = drv.waitUntil(self.ask.budget);
+    }
+
+    /// Until when to go on looking for the page; null once that was tried.
+    fn awaitPage(self: *PageWait, drv: Driver) ?i64 {
+        if (self.since != null) return null;
+        self.begin(drv);
+        return self.until;
+    }
+
+    /// One check of the condition, first asked of `v`; null while it can
+    /// still come to hold.
+    fn step(self: *PageWait, drv: Driver, arena: std.mem.Allocator, v: View) !?WaitOutcome {
+        if (self.probe == null) {
+            self.begin(drv);
+            switch (try WaitProbe.init(drv, arena, v, self.ask.what, self.ask.arg, @max(self.until - drv.now(), 1))) {
+                .done => |o| return o,
+                .probe => |p| self.probe = p,
+            }
+        }
+        const p = &self.probe.?;
+        const o = (try p.step(arena)) orelse blk: {
+            if (drv.now() < p.deadline) return null;
+            break :blk try p.expired(arena);
+        };
+        self.probe = null;
+        return o;
+    }
+
+    fn pollMs(self: *const PageWait) u32 {
+        return if (self.probe) |p| p.pollMs() else 0;
+    }
+
+    fn elapsed(self: *const PageWait, drv: Driver) i64 {
+        return drv.now() - (self.since orelse drv.now());
+    }
+
+    fn abandon(self: *PageWait) void {
+        if (self.probe) |*p| p.abandon();
+        self.probe = null;
+    }
+};
+
 /// `web_open` once its tab exists: settle on the navigation it asked
 /// for, the optional `wait`, the navigation fact, the first snapshot.
 const OpenRun = struct {
@@ -5727,7 +5885,7 @@ const OpenRun = struct {
     where: []const u8,
     tab_label: ?[]const u8,
     drift_on: bool,
-    nav_wait: ?NavWait,
+    page_wait: ?PageWait,
     nav_started: i64,
     policy: ?webdrive.NetPolicy,
     policy_source: []const u8,
@@ -5740,33 +5898,37 @@ const OpenRun = struct {
     post: NavPost = .{},
     phase: enum { settle, wait, snapshot } = .settle,
     due: i64 = 0,
-    wait_t0: i64 = 0,
-    probe: ?WaitProbe = null,
     flight: ?OpFlight = null,
 
     fn step(self: *OpenRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
         if (drv.now() < self.due) return null;
         switch (self.phase) {
-            .settle => switch (try (try self.settleOnce(drv, arena)).next(arena, drv.now() < self.deadline)) {
-                .again => {
-                    self.due = drv.now() + 100;
-                    return null;
-                },
-                .settled => return self.afterSettle(drv, arena),
-                .reply => |r| return r,
+            .settle => {
+                const look = try self.settleOnce(drv.endingAt(self.deadline), arena);
+                const in_time = drv.now() < self.deadline;
+                const late = if (self.page_wait) |w| w.since != null else false;
+                if (!(late and look == .more and self.here())) switch (try look.next(arena, in_time)) {
+                    .again => return self.lookAgain(drv),
+                    .settled => if (look == .more and !self.here()) if (self.page_wait) |*w| if (w.awaitPage(drv)) |until| {
+                        self.deadline = until;
+                        return self.lookAgain(drv);
+                    },
+                    .reply => |r| return r,
+                };
+                return self.afterSettle(drv, arena);
             },
             .wait => {
-                const p = &self.probe.?;
-                const o = (try p.step(arena)) orelse blk: {
-                    if (drv.now() < p.deadline) {
-                        self.due = drv.now() + p.pollMs();
-                        return null;
-                    }
-                    break :blk try p.expired(arena);
+                const w = &self.page_wait.?;
+                const o = (try w.step(drv, arena, self.v)) orelse {
+                    self.due = drv.now() + w.pollMs();
+                    return null;
                 };
-                self.probe = null;
                 if (o == .gone) return try failRes(arena, o.gone);
-                self.applyWait(o, drv.now() - self.wait_t0);
+                const r = navWaitReport(w.ask, o, self.v, w.elapsed(drv));
+                self.post.wait = r.report;
+                self.v = r.view;
+                if (self.tab_label) |l| self.v.label = l;
+                self.v.idle_drift = self.drift_on;
                 return self.finish(drv, arena);
             },
             .snapshot => {
@@ -5789,6 +5951,16 @@ const OpenRun = struct {
                 }
             },
         }
+    }
+
+    fn lookAgain(self: *OpenRun, drv: Driver) ?[]const u8 {
+        self.due = drv.now() + LOOK_MS;
+        return null;
+    }
+
+    /// The view shows a page, and not the blank document before the first.
+    fn here(self: *const OpenRun) bool {
+        return self.settled or self.wanted_blank or !isBlankDoc(self.v.url);
     }
 
     /// One look at the new view. A fresh view needs the helper handshake
@@ -5862,36 +6034,26 @@ const OpenRun = struct {
         }
         self.v.idle_drift = self.drift_on;
         if (drv == .gui) g_tabs.touch(tabs_alloc, tabKey(.gui, self.v), clock.nowMs()) catch {};
-        if (self.nav_wait) |w| {
+        if (self.page_wait) |*w| {
             if (self.v.loadBlocked()) {
-                self.post.wait = notWaited(w);
+                self.post.wait = notWaited(w.ask, NO_PAGE, 0);
+            } else if (!self.here()) {
+                self.post.wait = notWaited(w.ask, NOT_COME, w.elapsed(drv));
             } else {
-                self.wait_t0 = drv.now();
-                switch (try WaitProbe.init(drv, arena, self.v, w.what, w.arg, w.budget)) {
-                    .done => |o| self.applyWait(o, drv.now() - self.wait_t0),
-                    .probe => |p| {
-                        self.probe = p;
-                        self.phase = .wait;
-                        self.due = 0;
-                        return null;
-                    },
-                }
+                self.phase = .wait;
+                self.due = 0;
+                return null;
             }
         }
         return self.finish(drv, arena);
     }
 
-    fn applyWait(self: *OpenRun, o: WaitOutcome, elapsed_ms: i64) void {
-        const r = navWaitReport(self.nav_wait.?, o, self.v, elapsed_ms);
-        self.post.wait = r.report;
-        self.v = r.view;
-        if (self.tab_label) |l| self.v.label = l;
-        self.v.idle_drift = self.drift_on;
-    }
-
     fn finish(self: *OpenRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
         // A fresh view's log starts with this navigation: cursor 0.
-        if (self.url != null) self.post.nav = try navOf(drv, arena, self.v, 0, self.url, self.nav_started);
+        if (self.url != null) {
+            const not_shown = !self.settled and !self.wanted_blank and self.v.untouched();
+            self.post.nav = try navOf(drv, arena, self.v, 0, self.url, self.nav_started, not_shown);
+        }
         if (self.v.loadBlocked()) return try self.result(drv, arena, false, null, NOT_SNAPSHOTTED);
         // `snapshot:"none"` skips the tree for opens that only need a
         // view (a screenshot, a viewport): the full tree of a page the
@@ -5929,7 +6091,7 @@ const OpenRun = struct {
 
     /// Cancelled: the caller never learns the new tab, so it goes.
     fn abandon(self: *OpenRun, drv: Driver) void {
-        if (self.probe) |*p| p.abandon();
+        if (self.page_wait) |*w| w.abandon();
         if (self.flight) |*f| f.abandon();
         if (drv == .headless) drv.headless.closeView(self.new_handle);
     }
@@ -5939,63 +6101,75 @@ const OpenRun = struct {
 /// navigation fact, the optional snapshot.
 const NavigateRun = struct {
     args: std.json.Value,
+    /// The view as it was before the navigation.
     view: View,
     url: ?[]const u8,
     navigates: bool,
     cursor: ?u32,
     nav_started: i64,
-    nav_wait: ?NavWait,
+    page_wait: ?PageWait,
     deadline: i64,
     base_seq: u32,
     wanted_blank: bool,
+    /// The view at the newest look.
     settled: View,
+    /// Something has to show for it: false for a stop, a step with nowhere
+    /// to go, or the address on show.
+    asks: bool,
+    /// The navigation showed in the view, or nothing has to. While false, an
+    /// idle view is the page from before it.
+    seen: bool,
+    /// When `landed` first saw an answer that the url cannot show.
+    answered_at: ?i64 = null,
     due: i64,
     post: NavPost = .{},
     phase: enum { settle, wait, snapshot } = .settle,
-    wait_t0: i64 = 0,
-    probe: ?WaitProbe = null,
     flight: ?OpFlight = null,
 
     fn step(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
         if (drv.now() < self.due) return null;
         switch (self.phase) {
             .settle => {
-                switch (try (try self.settleOnce(drv, arena)).next(arena, drv.now() < self.deadline)) {
-                    .again => {
-                        self.due = drv.now() + 100;
-                        return null;
+                const at = drv.endingAt(self.deadline);
+                const look = try self.settleOnce(at, arena);
+                const in_time = drv.now() < self.deadline;
+                const late = if (self.page_wait) |w| w.since != null else false;
+                // The page on show is the one the navigation brings.
+                var here = look == .done;
+                if (look == .more and (late or !in_time) and (!self.seen or self.page_wait != null))
+                    here = try self.arrived(at, arena);
+                if (here) self.seen = true;
+                if (!(late and here)) switch (try look.next(arena, in_time)) {
+                    .again => return self.lookAgain(drv),
+                    .settled => if (!here) if (self.page_wait) |*w| if (w.awaitPage(drv)) |until| {
+                        self.deadline = until;
+                        return self.lookAgain(drv);
                     },
-                    .settled => {},
                     .reply => |r| return r,
-                }
-                if (self.nav_wait) |w| if (self.navigates and self.settled.loadBlocked()) {
-                    self.post.wait = notWaited(w);
-                } else {
-                    self.wait_t0 = drv.now();
-                    switch (try WaitProbe.init(drv, arena, self.settled, w.what, w.arg, w.budget)) {
-                        .done => |o| self.applyWait(o, drv.now() - self.wait_t0),
-                        .probe => |p| {
-                            self.probe = p;
-                            self.phase = .wait;
-                            self.due = 0;
-                            return null;
-                        },
-                    }
                 };
+                if (self.page_wait) |*w| {
+                    if (self.navigates and self.settled.loadBlocked()) {
+                        self.post.wait = notWaited(w.ask, NO_PAGE, 0);
+                    } else if (!here) {
+                        self.post.wait = notWaited(w.ask, NOT_COME, w.elapsed(drv));
+                    } else {
+                        self.phase = .wait;
+                        self.due = 0;
+                        return null;
+                    }
+                }
                 return self.finish(drv, arena);
             },
             .wait => {
-                const p = &self.probe.?;
-                const o = (try p.step(arena)) orelse blk: {
-                    if (drv.now() < p.deadline) {
-                        self.due = drv.now() + p.pollMs();
-                        return null;
-                    }
-                    break :blk try p.expired(arena);
+                const w = &self.page_wait.?;
+                const o = (try w.step(drv, arena, self.settled)) orelse {
+                    self.due = drv.now() + w.pollMs();
+                    return null;
                 };
-                self.probe = null;
                 if (o == .gone) return try failRes(arena, o.gone);
-                self.applyWait(o, drv.now() - self.wait_t0);
+                const r = navWaitReport(w.ask, o, self.settled, w.elapsed(drv));
+                self.post.wait = r.report;
+                self.settled = r.view;
                 return self.finish(drv, arena);
             },
             .snapshot => {
@@ -6015,11 +6189,19 @@ const NavigateRun = struct {
         }
     }
 
+    fn lookAgain(self: *NavigateRun, drv: Driver) ?[]const u8 {
+        self.due = drv.now() + LOOK_MS;
+        return null;
+    }
+
     /// One look at the view. It settles exactly as web_open does
     /// (`navSettled`): a load finished since the call, none in flight.
     /// "Was loading, now is not" missed a load that finished between two
     /// polls, and a navigation to the url the view already showed then
     /// waited out the whole budget.
+    ///
+    /// An idle view that shows nothing of the navigation (`seen`) is the
+    /// page from before it, never a settled one.
     fn settleOnce(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator) !SettleStep {
         const found = switch (try lookAt(drv, arena, try listViews(drv, arena), self.view.pane)) {
             .view => |v| v,
@@ -6029,26 +6211,80 @@ const NavigateRun = struct {
         self.settled = found;
         if (found.loadBlocked()) return .done;
         if (drv == .headless and downloadSince(drv.headless, self.view.pane, self.nav_started)) return .done;
+        if (!self.seen) self.seen = if (self.view.loading)
+            // The load that was running at the call moves the view just as
+            // this navigation's does, and can end before it.
+            !found.loading and try self.landed(drv, arena)
+        else
+            found.loading or found.load_seq != self.base_seq or self.moved();
+        if (!self.seen or found.loading) return .more;
         if (navSettled(found, self.base_seq, self.wanted_blank)) return .done;
-        if (found.loading) return .more;
         // back/forward/stop may be served from the page cache with no
         // load at all; a same-document navigation moves only the url.
-        if (self.url == null) return .done;
-        if (found.load_seq == self.base_seq and !std.mem.eql(u8, found.url, self.view.url)) return .done;
+        const url = self.url orelse return .done;
+        if (found.load_seq == self.base_seq and (self.moved() or std.mem.eql(u8, found.url, url))) return .done;
         return .more;
     }
 
-    fn applyWait(self: *NavigateRun, o: WaitOutcome, elapsed_ms: i64) void {
-        const r = navWaitReport(self.nav_wait.?, o, self.settled, elapsed_ms);
-        self.post.wait = r.report;
-        self.settled = r.view;
+    /// The view shows another history entry than before the navigation. One
+    /// step back or forward can keep the url.
+    fn moved(self: *const NavigateRun) bool {
+        const was = self.view;
+        const is = self.settled;
+        return !std.mem.eql(u8, was.url, is.url) or
+            (self.url == null and (was.can_back != is.can_back or was.can_fwd != is.can_fwd));
+    }
+
+    /// Whether the page on show is the one the navigation brings, while the
+    /// view does not say that it ended.
+    fn arrived(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator) !bool {
+        if (!self.asks) return true;
+        if (!self.view.loading and (self.moved() or self.settled.load_seq != self.base_seq)) return true;
+        return self.landed(drv, arena);
+    }
+
+    /// `arrived` from the request log, which names each document that was
+    /// asked for since the call: for a view whose own state does not tell,
+    /// because it was loading at the call or shows no sign of the navigation.
+    fn landed(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator) !bool {
+        const nav = switch (try self.navFact(drv, arena)) {
+            .nav => |n| n,
+            .unavailable => return self.moved() and self.reached(),
+        };
+        if (nav.leftNoPage()) return true;
+        if (self.moved()) return nav.answered() or self.reached();
+        if (!nav.answered() or !webnav.sameAddress(nav.url, self.view.url)) return false;
+        // The same address again: nothing in the view tells the old page
+        // from the new one, which replaces it a moment after the answer.
+        const since = self.answered_at orelse {
+            self.answered_at = drv.now();
+            return false;
+        };
+        return drv.now() - since >= LOOK_MS;
+    }
+
+    /// A view that moved is where the navigation was to take it. The load
+    /// that ran at the call can have moved it as well, to a page of its own;
+    /// that leaves nothing to go forward to, which a step back always does.
+    fn reached(self: *const NavigateRun) bool {
+        const is = self.settled;
+        const url = self.url orelse return switch (navActOf(mcp.argStr(self.args, "action") orelse "") orelse .stop) {
+            .back => is.can_fwd,
+            .forward => is.can_back,
+            else => false,
+        };
+        return std.mem.eql(u8, url, is.url) or !(webnav.isHttp(url) or webnav.isHttp(is.url));
+    }
+
+    /// What the request log says about the navigation so far.
+    fn navFact(self: *const NavigateRun, drv: Driver, arena: std.mem.Allocator) !NavOutcome {
+        const since = self.cursor orelse return .{ .unavailable = "the request log was unreadable before the navigation" };
+        return navOf(drv, arena, self.settled, since, self.url, self.nav_started, !self.seen);
     }
 
     fn finish(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
-        if (self.navigates) self.post.nav = if (self.cursor) |c0|
-            try navOf(drv, arena, self.settled, c0, self.url, self.nav_started)
-        else
-            .{ .unavailable = "the request log was unreadable before the navigation" };
+        if (self.navigates) self.post.nav = try self.navFact(drv, arena);
+        self.post.unseen = !self.seen;
         // `snapshot:"delta"|"full"` folds the follow-up tree the caller
         // was about to ask for into THIS reply; the default stays "none"
         // (the historical shape).
@@ -6058,6 +6294,7 @@ const NavigateRun = struct {
             return try mcp.errRes(arena, .invalid_args, "web_navigate 'snapshot' must be none|delta|full");
         if (eql(u8, snap_want, "none")) return try navigateResult(arena, drv.mode(), self.settled, null, "", null, self.post);
         if (self.navigates and self.settled.loadBlocked()) return try navigateResult(arena, drv.mode(), self.settled, null, "", NOT_SNAPSHOTTED, self.post);
+        if (self.post.unseen) return try navigateResult(arena, drv.mode(), self.settled, null, "", "skipped: " ++ STILL_BEFORE, self.post);
         switch (try OpFlight.start(drv, arena, self.view.pane, .{
             .op = "snapshot",
             .mode = if (eql(u8, snap_want, "full")) "full" else "auto",
@@ -6074,7 +6311,7 @@ const NavigateRun = struct {
     }
 
     fn abandon(self: *NavigateRun, _: Driver) void {
-        if (self.probe) |*p| p.abandon();
+        if (self.page_wait) |*w| w.abandon();
         if (self.flight) |*f| f.abandon();
     }
 };
@@ -6354,20 +6591,18 @@ fn closeTool(drv: Driver, arena: std.mem.Allocator, vs: Views, handle: ?u32) ![]
 /// those: how a caller that labelled its tabs cleans up after itself
 /// without touching a sibling's.
 fn closeByLabelTool(drv: Driver, arena: std.mem.Allocator, vs: Views, label: []const u8) ![]const u8 {
-    var closed: std.ArrayList(View) = .empty;
+    var labelled: std.ArrayList(View) = .empty;
+    for (vs.views) |v| if (std.mem.eql(u8, v.label, label)) try labelled.append(arena, v);
+    const tabs = labelled.items;
     var panes_closed: usize = 0;
-    for (vs.views) |v| {
-        if (!std.mem.eql(u8, v.label, label)) continue;
-        // A GUI pane's pages share one handle; each labelled page is its
-        // own close (`web-close` names the page).
-        switch (try closeOne(drv, arena, v)) {
-            .err => |f| return failRes(arena, f),
-            .closed => |pane_closed| {
-                try closed.append(arena, v);
-                if (pane_closed) panes_closed += 1;
-            },
-        }
-    }
+    // A GUI pane's pages share one handle; each labelled page is its own
+    // close (`web-close` names the page).
+    for (tabs, 0..) |v, i| switch (try closeOne(drv, arena, v)) {
+        .err => |f| return closeStopped(arena, drv.mode(), label, tabs, i, f),
+        .closed => |pane_closed| if (pane_closed) {
+            panes_closed += 1;
+        },
+    };
     const left = switch (drv) {
         // Counted, not listed again: a pane that is closing can still be
         // in a new listing.
@@ -6377,26 +6612,56 @@ fn closeByLabelTool(drv: Driver, arena: std.mem.Allocator, vs: Views, label: []c
     var res = mcp.Res.init(arena);
     try res.fact("backend", @tagName(drv.mode()));
     try res.fact("label", label);
-    try res.fact("count", closed.items.len);
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    try aw.writer.writeAll("[");
-    for (closed.items, 0..) |v, i| {
-        if (i != 0) try aw.writer.writeAll(",");
-        try aw.writer.print("{{\"{s}\":{d},\"url\":", .{ handleKey(drv.mode()), v.pane });
-        try std.json.Stringify.value(v.url, .{}, &aw.writer);
-        try aw.writer.writeAll("}");
-    }
-    try aw.writer.writeAll("]");
-    try res.raw("closed_tabs", aw.written());
+    try res.fact("count", tabs.len);
+    try res.raw("closed_tabs", try std.json.Stringify.valueAlloc(arena, try labelledTabs(arena, drv.mode(), tabs), .{ .emit_null_optional_fields = false }));
     try res.fact("remaining", left);
     try res.fact("current", if (drv == .headless) soleHeadlessView() else 0);
-    if (closed.items.len == 0)
+    if (tabs.len == 0)
         try res.textf("no open tab is labelled '{s}'; nothing was closed", .{label})
     else
-        try res.textf("closed {d} tab(s) labelled '{s}'; {d} left", .{ closed.items.len, label, left });
-    for (closed.items) |v| try res.textf("closed {s} {d}: {s}", .{ handleKey(drv.mode()), v.pane, if (v.url.len > 0) try clip(arena, v.url, URL_MAX) else "(blank)" });
+        try res.textf("closed {d} tab(s) labelled '{s}'; {d} left", .{ tabs.len, label, left });
+    for (tabs) |v| try res.textf("closed {s}", .{try tabName(arena, drv.mode(), v)});
     return res.finish();
 }
+
+/// One tab in a close by label. Only the handle key of the answering
+/// backend is present.
+const LabelledTab = struct { view: ?u32 = null, pane: ?u32 = null, url: []const u8 };
+
+fn labelledTabs(arena: std.mem.Allocator, mode: Mode, tabs: []const View) ![]const LabelledTab {
+    const out = try arena.alloc(LabelledTab, tabs.len);
+    for (tabs, out) |v, *o| o.* = switch (mode) {
+        .headless => .{ .view = v.pane, .url = v.url },
+        .gui => .{ .pane = v.pane, .url = v.url },
+    };
+    return out;
+}
+
+/// A tab in a sentence: its handle and its url.
+fn tabName(arena: std.mem.Allocator, mode: Mode, v: View) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} {d}: {s}", .{ handleKey(mode), v.pane, if (v.url.len > 0) try clip(arena, v.url, URL_MAX) else "(blank)" });
+}
+
+/// A close by label that failed at `tabs[at]`: the caller must learn what
+/// is gone already, besides why the rest is not.
+fn closeStopped(arena: std.mem.Allocator, mode: Mode, label: []const u8, tabs: []const View, at: usize, why: Fail) ![]const u8 {
+    var msg: std.Io.Writer.Allocating = .init(arena);
+    const w = &msg.writer;
+    try w.print("closed {d} of the {d} tab(s) labelled '{s}'", .{ at, tabs.len, label });
+    for (tabs[0..at], 0..) |v, i| try w.print("{s}{s}", .{ if (i == 0) " (" else "; ", try tabName(arena, mode, v) });
+    try w.print("{s}, then {s} failed: {s}", .{ if (at > 0) ")" else "", try tabName(arena, mode, tabs[at]), why.text });
+    for (tabs[at + 1 ..], 0..) |v, i| try w.print("{s}{s}", .{ if (i == 0) ". Not tried: " else "; ", try tabName(arena, mode, v) });
+    const refs = try labelledTabs(arena, mode, tabs);
+    return mcp.errResDetails(arena, why.code, msg.written(), @as(?struct {
+        label: []const u8,
+        count: usize,
+        closed_tabs: []const LabelledTab,
+        failed_tab: LabelledTab,
+        not_tried: []const LabelledTab,
+    }, .{ .label = label, .count = at, .closed_tabs = refs[0..at], .failed_tab = refs[at], .not_tried = refs[at + 1 ..] }));
+}
+
+const CLOSED = "the tab closed";
 
 /// Close one tab, on whichever backend holds it.
 fn closeOne(drv: Driver, arena: std.mem.Allocator, view: View) !union(enum) { closed: bool, err: Fail } {
@@ -6406,12 +6671,12 @@ fn closeOne(drv: Driver, arena: std.mem.Allocator, view: View) !union(enum) { cl
                 .cmd = "web-close",
                 .pane = view.pane,
                 .view = view.view,
-            }) catch |e| return .{ .err = try guiUnreachable(arena, e) };
+            }) catch |e| return .{ .err = try guiChangeUnknown(arena, e, CLOSED) };
             if (!reply.ok and std.mem.eql(u8, reply.err, "unknown command")) {
                 const pane = mcp.ipcParsed(arena, backend, .{
                     .cmd = "close-pane",
                     .pane = view.pane,
-                }) catch |e| return .{ .err = try guiUnreachable(arena, e) };
+                }) catch |e| return .{ .err = try guiChangeUnknown(arena, e, CLOSED) };
                 if (!pane.ok) return .{ .err = fail(.failed, pane.err) };
                 return .{ .closed = true };
             }
@@ -8374,7 +8639,9 @@ fn netToggle(drv: Driver, arena: std.mem.Allocator, handle: u32, action: []const
 /// Pull the recent request log as a JSON object string.
 fn netLog(drv: Driver, arena: std.mem.Allocator, handle: u32, since: u32, max: u16, budget: i64) !union(enum) { json: []const u8, err: Fail } {
     switch (drv) {
-        .gui => |backend| {
+        .gui => |unbounded| {
+            const deadline = unbounded.nowMs(unbounded.ctx) + budget;
+            const backend = unbounded.endingAt(deadline);
             const started = mcp.ipcParsed(arena, backend, .{
                 .cmd = "web-network",
                 .pane = handle,
@@ -8386,7 +8653,6 @@ fn netLog(drv: Driver, arena: std.mem.Allocator, handle: u32, since: u32, max: u
             if (tok_v != .integer) return .{ .err = fail(.io_failed, "the GUI returned a malformed token") };
             const token: u32 = boundedU32(tok_v.integer) orelse
                 return .{ .err = fail(.io_failed, "the GUI returned a malformed token") };
-            const deadline = backend.nowMs(backend.ctx) + budget;
             while (true) {
                 const r = mcp.ipcParsed(arena, backend, .{ .cmd = "web-result", .pane = handle, .token = token }) catch |e|
                     return .{ .err = try guiUnreachable(arena, e) };
@@ -9099,8 +9365,10 @@ pub const WaitProbe = struct {
         self.flight = null;
     }
 
-    pub fn init(drv: Driver, arena: std.mem.Allocator, view: View, what: webnav.WaitFor, arg: []const u8, budget: i64) !union(enum) { probe: WaitProbe, done: WaitOutcome } {
-        const now = drv.now();
+    pub fn init(call: Driver, arena: std.mem.Allocator, view: View, what: webnav.WaitFor, arg: []const u8, budget: i64) !union(enum) { probe: WaitProbe, done: WaitOutcome } {
+        const now = call.now();
+        const deadline = call.waitUntil(budget);
+        const drv = call.endingAt(deadline);
         // `text` and `idle` are answered from the semantic tree, which the
         // helper only keeps updated once a snapshot has been asked for.
         // PEEK, never auto: a wait that consumed the base would silently
@@ -9120,7 +9388,7 @@ pub const WaitProbe = struct {
             .view = view,
             .what = what,
             .arg = arg,
-            .deadline = now + budget,
+            .deadline = deadline,
             .started = now,
             .selector_expr = if (what == .selector)
                 try std.fmt.allocPrint(arena, SELECTOR_PROBE, .{std.json.fmt(arg, .{})})
@@ -9732,11 +10000,62 @@ test "a waiting call whose helper died answers at once, also when another call a
     try t.expect(std.mem.indexOf(u8, closed, TAB_CLOSED) != null);
 }
 
+/// One web call against a scripted window, on the window's own clock.
+const GuiCase = struct {
+    tool: []const u8,
+    args: []const u8,
+    responses: []const []const u8,
+    /// What the window goes on answering after those.
+    after: []const FakeBackend.Answer = &.{},
+    /// How it fails after both; null: it is not asked again.
+    then: ?anyerror = null,
+    /// The error's code; null: the call succeeds.
+    code: ?[]const u8 = "unavailable",
+    says: []const u8,
+    /// How long the call takes; null: its last look answered it, at once.
+    waits: ?i64 = null,
+    settled: ?bool = null,
+    /// `navigation.started`.
+    started: ?bool = null,
+
+    const FakeBackend = @import("mcp_testkit.zig").FakeBackend;
+    const t = std.testing;
+
+    fn check(case: GuiCase, ar: std.mem.Allocator) !void {
+        var fake = FakeBackend{ .allocator = t.allocator, .responses = case.responses, .after = case.after, .then = case.then orelse error.NoResponse };
+        defer fake.deinit();
+        const out = try webTool(ar, fake.backend(), case.tool, try jsonArgs(ar, case.args));
+        const r = (try mcp.expectToolResultShape(ar, case.tool, out)).object;
+        const failed = if (r.get("isError")) |v| v.bool else false;
+        const said = r.get("content").?.array.items[0].object.get("text").?.string;
+        errdefer std.debug.print("  {d} ms, {d} requests: {s}\n", .{ fake.clock_ms, fake.requests.items.len, said });
+        try t.expectEqual(case.code != null, failed);
+        const facts = r.get("structuredContent").?.object;
+        if (case.code) |code|
+            try t.expectEqualStrings(code, facts.get("error").?.object.get("code").?.string);
+        try t.expect(std.mem.indexOf(u8, said, case.says) != null);
+        if (case.settled) |want| try t.expectEqual(want, facts.get("settled").?.bool);
+        if (case.started) |want| try t.expectEqual(want, (facts.get("navigation") orelse return error.NoNavigation).object.get("started").?.bool);
+        if (case.waits) |ms| return t.expect(fake.clock_ms >= ms and fake.clock_ms < ms + 500);
+        // The look that showed it was the last one.
+        if (case.after.len == 0) try t.expectEqual(case.responses.len + @intFromBool(case.then != null), fake.requests.items.len);
+        try t.expect(fake.clock_ms < 1000);
+    }
+
+    fn checkAll(cases: []const GuiCase, ar: std.mem.Allocator) !void {
+        var failures: usize = 0;
+        for (cases, 0..) |case, i| case.check(ar) catch |err| {
+            std.debug.print("row {d}, {s} {s}: {s}\n", .{ i, case.tool, case.args, @errorName(err) });
+            failures += 1;
+        };
+        try t.expectEqual(@as(usize, 0), failures);
+    }
+};
+
 test "a GUI page that is gone, or a window that stops answering, ends the call that waits on it" {
     var arena_state = testArena();
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const t = std.testing;
     const opened = "{\"ok\":true,\"pane\":7,\"view\":7}";
     const loading = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://slow.test/\",\"loading\":true}]}";
     const lost = "{\"ok\":true,\"helper\":\"unavailable\",\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://slow.test/\",\"loading\":true,\"helper_lost\":\"The browser helper stopped.\"}]}";
@@ -9749,39 +10068,9 @@ test "a GUI page that is gone, or a window that stops answering, ends the call t
     const done = "{\"ok\":true}";
     const token = "{\"ok\":true,\"token\":1}";
     const acted = "{\"ok\":true,\"done\":true,\"result_ok\":true,\"payload\":\"clicked\"}";
+    const empty = "{\"ok\":true,\"done\":true,\"payload\":\"{\\\"next_seq\\\":1,\\\"entries\\\":[]}\"}";
     const NAVIGATE = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":2000}";
-    const Case = struct {
-        tool: []const u8,
-        args: []const u8,
-        responses: []const []const u8,
-        /// What the window does after those; null: it is not asked again.
-        then: ?anyerror = null,
-        /// The error's code; null: the call succeeds.
-        code: ?[]const u8 = "unavailable",
-        says: []const u8,
-        /// The answer may still come, so the call waits out its 2 s.
-        waits: bool = false,
-
-        fn check(case: @This(), ar: std.mem.Allocator) !void {
-            var fake = @import("mcp_testkit.zig").FakeBackend{ .allocator = t.allocator, .responses = case.responses, .then = case.then orelse error.NoResponse };
-            defer fake.deinit();
-            const out = try webTool(ar, fake.backend(), case.tool, try jsonArgs(ar, case.args));
-            const r = (try mcp.expectToolResultShape(ar, case.tool, out)).object;
-            const failed = if (r.get("isError")) |v| v.bool else false;
-            const said = r.get("content").?.array.items[0].object.get("text").?.string;
-            errdefer std.debug.print("  {d} ms, {d} requests: {s}\n", .{ fake.clock_ms, fake.requests.items.len, said });
-            try t.expectEqual(case.code != null, failed);
-            if (case.code) |code|
-                try t.expectEqualStrings(code, r.get("structuredContent").?.object.get("error").?.object.get("code").?.string);
-            try t.expect(std.mem.indexOf(u8, said, case.says) != null);
-            if (case.waits) return t.expect(fake.clock_ms >= 2000 and fake.clock_ms < 2500);
-            // The look that showed it was the last one.
-            try t.expectEqual(case.responses.len + @intFromBool(case.then != null), fake.requests.items.len);
-            try t.expect(fake.clock_ms < 1000);
-        }
-    };
-    var failures: usize = 0;
-    for ([_]Case{
+    try GuiCase.checkAll(&.{
         .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\"}", .responses = &.{ gone, opened, loading, lost }, .says = "The browser helper stopped." },
         .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\"}", .responses = &.{ gone, opened, loading, gone }, .code = "not_found", .says = TAB_CLOSED },
         .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"reload\"}", .responses = &.{ loading, no_log, done, loading, lost }, .says = "The browser helper stopped." },
@@ -9797,9 +10086,22 @@ test "a GUI page that is gone, or a window that stops answering, ends the call t
         .{ .tool = "web_open", .args = "{\"url\":\"https://after.test/\",\"wait\":{\"for\":\"title\",\"arg\":\"never\"}}", .responses = &.{ gone, opened, after }, .then = error.ConnectFailed, .says = "did not answer (ConnectFailed); what became of pane 7" },
         .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"wait\":{\"for\":\"title\",\"arg\":\"never\"}}", .responses = &.{ before, no_log, done, after, lost }, .says = "The browser helper stopped." },
         // Slow answers only: the call waits, and never answers from a view it saw earlier.
-        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\",\"timeout_ms\":2000}", .responses = &.{ gone, opened, loading }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = true },
-        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = true },
-        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"load\",\"timeout_ms\":2000}", .responses = &.{ loading, loading }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = true },
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\",\"timeout_ms\":2000}", .responses = &.{ gone, opened, loading }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = 2000 },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"load\",\"timeout_ms\":2000}", .responses = &.{ loading, loading }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = 2000 },
+        // A window that hangs takes what is left of the call's time, wherever the call was.
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{}, .then = error.Timeout, .says = "did not answer (Timeout)", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{before}, .then = error.Timeout, .says = "whether the navigation started is unknown", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, token, empty, done, after }, .then = error.Timeout, .code = null, .says = "the request log could not be read", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":2000,\"snapshot\":\"full\"}", .responses = &.{ before, no_log, done, after }, .then = error.Timeout, .code = null, .says = "snapshot_error: the sketerm GUI did not answer (Timeout)", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":2000,\"wait\":{\"for\":\"title\",\"arg\":\"never\",\"timeout_ms\":1000}}", .responses = &.{ before, no_log, done, after }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = 1000 },
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\",\"timeout_ms\":2000}", .responses = &.{gone}, .then = error.Timeout, .says = "whether a web tab opened", .waits = 2000 },
+        .{ .tool = "web_snapshot", .args = "{\"pane\":7,\"timeout_ms\":2000}", .responses = &.{ before, token }, .then = error.Timeout, .says = "did not answer (Timeout)", .waits = 2000 },
+        .{ .tool = "web_act", .args = "{\"pane\":7,\"id\":3,\"timeout_ms\":2000}", .responses = &.{before}, .then = error.Timeout, .says = "whether the action was done is unknown", .waits = 2000 },
+        .{ .tool = "web_act", .args = "{\"pane\":7,\"id\":3,\"timeout_ms\":2000,\"snapshot\":\"none\"}", .responses = &.{ before, token, acted }, .then = error.Timeout, .code = null, .says = "whether the page moved to another url is unknown", .waits = 2000 },
+        // Without a timeout in the call the settle budget still counts, and a call that takes none has the whole limit.
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\"}", .responses = &.{ before, no_log, done }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = 15_000 },
+        .{ .tool = "web_tabs", .args = "{}", .responses = &.{}, .then = error.Timeout, .says = "did not answer (Timeout)", .waits = mcp.Backend.TALK_TIMEOUT_MS },
         // One answer cut short, then good ones: the call goes on.
         .{ .tool = "web_open", .args = "{\"url\":\"https://after.test/\",\"snapshot\":\"none\"}", .responses = &.{ gone, opened, cut, after, no_log }, .code = null, .says = "https://after.test/" },
         .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done, cut, after }, .code = null, .says = "https://after.test/" },
@@ -9810,11 +10112,96 @@ test "a GUI page that is gone, or a window that stops answering, ends the call t
         .{ .tool = "web_act", .args = "{\"pane\":7,\"id\":3}", .responses = &.{ before, token, acted, cut, loading, cut, after, token, acted }, .then = error.ConnectFailed, .code = null, .says = "whether the page moved to another url is unknown" },
         // A window that is attached and silent is not "no window attached".
         .{ .tool = "web_tabs", .args = "{}", .responses = &.{}, .then = error.ConnectFailed, .says = "did not answer (ConnectFailed)" },
-    }, 0..) |case, i| case.check(arena) catch |err| {
-        std.debug.print("row {d}, {s} {s}: {s}\n", .{ i, case.tool, case.args, @errorName(err) });
-        failures += 1;
-    };
-    try t.expectEqual(@as(usize, 0), failures);
+    }, arena);
+}
+
+test "web_navigate settles on what the navigation brought, never on the page from before it" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const list = struct {
+        fn of(comptime view: []const u8) []const u8 {
+            return "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":7," ++ view ++ "}]}";
+        }
+    }.of;
+    const log = struct {
+        fn of(comptime entries: []const u8) []const u8 {
+            return comptimeLog("{\"next_seq\":9,\"detail\":true,\"entries\":[" ++ entries ++ "]}");
+        }
+        /// The log as the string `web-result` carries it in.
+        fn comptimeLog(comptime json: []const u8) []const u8 {
+            comptime {
+                @setEvalBranchQuota(10_000);
+                var out: []const u8 = "";
+                for (json) |ch| out = out ++ (if (ch == '"') "\\\"" else &[_]u8{ch});
+                return "{\"ok\":true,\"done\":true,\"payload\":\"" ++ out ++ "\"}";
+            }
+        }
+    }.of;
+    const row = "{\"seq\":8,\"blocked\":false,\"type\":\"document\",\"method\":\"GET\",\"url\":\"https://after.test/\"";
+    const token = "{\"ok\":true,\"token\":1}";
+    const done = "{\"ok\":true}";
+    const no_log = "{\"ok\":false,\"error\":\"no log\"}";
+    const acted = "{\"ok\":true,\"done\":true,\"result_ok\":true,\"payload\":\"clicked\"}";
+    const nothing = comptime log("");
+    const pending = comptime log(row ++ ",\"pending\":true}");
+    const arrived = comptime log(row ++ ",\"status\":200,\"size\":5,\"mime\":\"text/html\"}");
+    const file = comptime log(row ++ ",\"status\":200,\"size\":5,\"mime\":\"application/zip\"}");
+
+    const before = comptime list("\"url\":\"https://before.test/\",\"title\":\"Before\",\"load_seq\":1");
+    const busy = comptime list("\"url\":\"https://before.test/\",\"title\":\"Before\",\"load_seq\":1,\"loading\":true");
+    // The load that ran at the call ended; nothing of the navigation shows.
+    const ended = comptime list("\"url\":\"https://before.test/\",\"title\":\"Before\",\"load_seq\":2");
+    const reached = comptime list("\"url\":\"https://after.test/\",\"load_seq\":2,\"loading\":true");
+    const after = comptime list("\"url\":\"https://after.test/\",\"title\":\"After\",\"load_seq\":3");
+    const anchored = comptime list("\"url\":\"https://before.test/#a\",\"title\":\"Before\",\"load_seq\":1");
+    const can_back = comptime list("\"url\":\"https://before.test/\",\"load_seq\":1,\"can_back\":true");
+    const busy_can_back = comptime list("\"url\":\"https://before.test/\",\"load_seq\":1,\"can_back\":true,\"loading\":true");
+    const other = comptime list("\"url\":\"https://other.test/\",\"load_seq\":2,\"can_back\":true");
+    const went_back = comptime list("\"url\":\"https://earlier.test/\",\"load_seq\":1,\"can_fwd\":true");
+    const blank = comptime list("\"url\":\"\"");
+
+    const idle = [_]GuiCase.FakeBackend.Answer{ .{ .cmd = "web-list", .reply = before }, .{ .cmd = "web-network", .reply = token }, .{ .cmd = "web-result", .reply = nothing } };
+    const NAVIGATE = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":2000}";
+    try GuiCase.checkAll(&.{
+        // Nothing of it shows before the timeout: the view is idle, and holds the page before.
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, token, nothing, done }, .after = &idle, .code = null, .settled = false, .started = false, .says = "but it had not started when the timeout ended", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, token, nothing, done }, .after = &.{ idle[0], idle[1], .{ .cmd = "web-result", .reply = pending } }, .code = null, .settled = false, .started = true, .says = "but its page had not come when the timeout ended", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done }, .after = &.{idle[0]}, .code = null, .settled = false, .says = "whether it had started is unknown when the timeout ended", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":2000,\"snapshot\":\"full\"}", .responses = &.{ before, token, nothing, done }, .after = &idle, .code = null, .settled = false, .says = "snapshot_error: skipped: " ++ STILL_BEFORE, .waits = 2000 },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"reload\",\"timeout_ms\":2000}", .responses = &.{ before, token, nothing, done }, .after = &idle, .code = null, .settled = false, .started = false, .says = "but it had not started", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"back\",\"timeout_ms\":2000}", .responses = &.{ can_back, token, nothing, done }, .after = &.{ .{ .cmd = "web-list", .reply = can_back }, idle[1], idle[2] }, .code = null, .settled = false, .started = false, .says = "but it had not started", .waits = 2000 },
+        // The load that ran at the call ends first, and the engine then reports nothing in flight.
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ busy, token, nothing, done, busy }, .after = &.{ .{ .cmd = "web-list", .reply = ended }, idle[1], idle[2] }, .code = null, .settled = false, .started = false, .says = "but it had not started", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ busy, token, nothing, done, busy }, .after = &.{ .{ .cmd = "web-list", .reply = ended }, idle[1], .{ .cmd = "web-result", .reply = pending } }, .code = null, .settled = false, .started = true, .says = "but its page had not come", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ busy, token, nothing, done, ended, token, pending, reached, after, token, arrived, token, arrived }, .code = null, .settled = true, .says = "https://after.test/" },
+        // That load can even bring its own page first, where nothing names the one asked for.
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ busy, no_log, done }, .after = &.{.{ .cmd = "web-list", .reply = other }}, .code = null, .settled = false, .says = "whether it had started is unknown", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ busy, no_log, done, after }, .code = null, .settled = true, .says = "https://after.test/" },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"back\",\"timeout_ms\":2000}", .responses = &.{ busy_can_back, token, nothing, done }, .after = &.{ .{ .cmd = "web-list", .reply = other }, idle[1], idle[2] }, .code = null, .settled = false, .started = false, .says = "but it had not started", .waits = 2000 },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"back\"}", .responses = &.{ busy_can_back, token, nothing, done, went_back, token, nothing, token, nothing }, .code = null, .settled = true, .says = "https://earlier.test/" },
+        // A `wait` is asked of the page the navigation brings, not of the one before it.
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":100,\"wait\":{\"for\":\"title\",\"arg\":\"After\"}}", .responses = &.{ before, token, nothing, done, before, token, nothing, before, token, nothing, after, after, token, arrived }, .code = null, .settled = true, .says = "wait for title After: met" },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":100,\"wait\":{\"for\":\"title\",\"arg\":\"Before\",\"timeout_ms\":2000}}", .responses = &.{ before, token, nothing, done }, .after = &idle, .code = null, .settled = false, .says = "not waited: " ++ NOT_COME, .waits = 2000 },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":100,\"wait\":{\"for\":\"title\",\"arg\":\"Before\",\"timeout_ms\":2000}}", .responses = &.{ before, token, nothing, done }, .after = &.{ .{ .cmd = "web-list", .reply = busy }, idle[1], .{ .cmd = "web-result", .reply = pending } }, .code = null, .settled = false, .started = true, .says = "not waited: " ++ NOT_COME, .waits = 2000 },
+        .{ .tool = "web_open", .args = "{\"url\":\"https://after.test/\",\"snapshot\":\"none\",\"timeout_ms\":100,\"wait\":{\"for\":\"network_idle\",\"timeout_ms\":2000}}", .responses = &.{ before, "{\"ok\":true,\"pane\":7,\"view\":7}" }, .after = &.{ .{ .cmd = "web-list", .reply = blank }, idle[1], idle[2] }, .code = null, .settled = false, .started = false, .says = "not waited: " ++ NOT_COME, .waits = 2000 },
+        // Seen late, but seen.
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"reload\"}", .responses = &.{ before, token, nothing, done, before, busy, ended, token, arrived }, .code = null, .settled = true, .started = true, .says = "HTTP 200" },
+        // Where nothing has to load, the first look answers.
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"back\"}", .responses = &.{ can_back, token, nothing, done, went_back, token, nothing }, .code = null, .settled = true, .says = "back/forward-cache" },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"back\"}", .responses = &.{ before, token, nothing, done, before, token, nothing }, .code = null, .settled = true, .says = "https://before.test/" },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"stop\"}", .responses = &.{ busy, done, before }, .code = null, .settled = true, .says = "https://before.test/" },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://before.test/#a\"}", .responses = &.{ before, token, nothing, done, anchored, token, nothing }, .code = null, .settled = true, .says = "same-document" },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://before.test/#a\"}", .responses = &.{ anchored, token, nothing, done, anchored, token, nothing }, .code = null, .settled = true, .says = "same-document" },
+        // The url on show, loaded again between two looks.
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://before.test/\"}", .responses = &.{ before, token, nothing, done, ended, token, arrived }, .code = null, .settled = true, .says = "HTTP 200" },
+        // A download leaves the page before it for good, and only the log shows it here.
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, token, nothing, done }, .after = &.{ idle[0], idle[1], .{ .cmd = "web-result", .reply = file } }, .code = null, .settled = true, .started = true, .says = "navigation: DOWNLOAD", .waits = 2000 },
+        // web_open: a tab that is still blank has not been to a "same document".
+        .{ .tool = "web_open", .args = "{\"url\":\"https://after.test/\",\"snapshot\":\"none\",\"timeout_ms\":2000}", .responses = &.{ before, "{\"ok\":true,\"pane\":7,\"view\":7}" }, .after = &.{ .{ .cmd = "web-list", .reply = blank }, idle[1], idle[2] }, .code = null, .settled = false, .started = false, .says = "it had not started inside the budget", .waits = 2000 },
+        // web_act on a page still loading: that load ends, the document the click asked for is on its way.
+        .{ .tool = "web_act", .args = "{\"pane\":7,\"id\":3,\"timeout_ms\":2000,\"snapshot\":\"none\"}", .responses = &.{ busy, token, acted, busy }, .after = &.{ .{ .cmd = "web-list", .reply = ended }, idle[1], .{ .cmd = "web-result", .reply = pending } }, .code = null, .says = "the page was still loading after the act", .waits = 2000 },
+    }, arena);
 }
 
 test "a network-change retry is a fact and a sentence, and does not block the load" {
@@ -11844,6 +12231,26 @@ test "web_close with a GUI closes one PAGE of the pane, and falls back to the pa
     const lparsed = try mcp.expectToolResultShape(arena, "web_close", try webTool(arena, labelled.backend(), "web_close", try jsonArgs(arena, "{\"label\":\"scan\"}")));
     try t.expectEqual(@as(i64, 1), lparsed.object.get("structuredContent").?.object.get("count").?.integer);
     try t.expectEqual(@as(i64, 1), lparsed.object.get("structuredContent").?.object.get("remaining").?.integer);
+
+    // The window stops answering halfway: what is gone already is told
+    // with the failure, in the text as in the facts.
+    const LABELLED = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":11,\"url\":\"https://a.example/\",\"active\":true},{\"pane\":8,\"view\":12,\"url\":\"https://b.example/\",\"active\":true},{\"pane\":9,\"view\":13,\"url\":\"https://c.example/\",\"active\":true},{\"pane\":10,\"view\":14,\"url\":\"https://d.example/\",\"active\":true}]}";
+    for ([_]View{ .{ .pane = 7, .view = 11 }, .{ .pane = 8, .view = 12 }, .{ .pane = 9, .view = 13 } }) |v|
+        try g_tabs.setLabel(tabs_alloc, tabKey(.gui, v), "scan", 0);
+    var halfway = @import("mcp_testkit.zig").FakeBackend{ .allocator = t.allocator, .responses = &.{ LABELLED, "{\"ok\":true,\"view\":11,\"pane_closed\":true}" }, .then = error.Timeout };
+    defer halfway.deinit();
+    const stopped = (try mcp.expectToolResultShape(arena, "web_close", try webTool(arena, halfway.backend(), "web_close", try jsonArgs(arena, "{\"label\":\"scan\"}")))).object;
+    try t.expect(stopped.get("isError").?.bool);
+    try t.expectEqual(@as(usize, 3), halfway.requests.items.len);
+    try t.expectEqualStrings(
+        "closed 1 of the 3 tab(s) labelled 'scan' (pane 7: https://a.example/), then pane 8: https://b.example/ failed: the sketerm GUI did not answer (Timeout); whether the tab closed is unknown. Not tried: pane 9: https://c.example/",
+        stopped.get("content").?.array.items[0].object.get("text").?.string,
+    );
+    const details = stopped.get("structuredContent").?.object.get("error").?.object.get("details").?.object;
+    try t.expectEqual(@as(i64, 1), details.get("count").?.integer);
+    try t.expectEqual(@as(i64, 7), details.get("closed_tabs").?.array.items[0].object.get("pane").?.integer);
+    try t.expectEqual(@as(i64, 8), details.get("failed_tab").?.object.get("pane").?.integer);
+    try t.expectEqual(@as(i64, 9), details.get("not_tried").?.array.items[0].object.get("pane").?.integer);
 }
 
 test "a GUI's Watch viewer is not one of this server's tabs" {

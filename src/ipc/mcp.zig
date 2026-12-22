@@ -250,6 +250,35 @@ pub const Backend = struct {
     /// server without a GUI socket runs with: pane tools then address
     /// headless terminals instead.
     gui_attached: bool = true,
+    /// When the call that asks is over, on `nowMs`' clock. Null for a call
+    /// without a timeout of its own.
+    ends_at: ?i64 = null,
+
+    /// Bound on one exchange: a wedged GUI must cost a described error,
+    /// never a hung tool call.
+    pub const TALK_TIMEOUT_MS: i64 = 30_000;
+    /// What a question gets when its call is all but over. A waiting call
+    /// looks once more at the end of its budget, and reads the request log
+    /// after it; a window that works answers those within milliseconds.
+    pub const LAST_ASK_MS: i64 = 250;
+
+    /// This backend for the questions of a call, or a part of one, that is
+    /// over at `deadline`. The nearest end counts.
+    pub fn endingAt(self: Backend, deadline: i64) Backend {
+        var out = self;
+        out.ends_at = @min(self.ends_at orelse deadline, deadline);
+        return out;
+    }
+
+    /// One exchange, for at most what is left of the call's time.
+    pub fn ask(self: Backend, allocator: std.mem.Allocator, line: []const u8) anyerror![]u8 {
+        const end = self.ends_at orelse return self.talk(self.ctx, allocator, line);
+        const left = std.math.clamp(end - self.nowMs(self.ctx), LAST_ASK_MS, TALK_TIMEOUT_MS);
+        return switch (self.talkFor(self.ctx, allocator, line, left)) {
+            .reply => |reply| reply,
+            .failure => |f| f.err,
+        };
+    }
 };
 
 /// A control-socket exchange's outcome, as `ctlclient` classifies it.
@@ -1353,12 +1382,8 @@ pub const RealBackend = struct {
         };
     }
 
-    /// Bound on one untimed exchange: a wedged GUI must cost a described
-    /// error, never a hung tool call.
-    const TALK_TIMEOUT_MS: i64 = 30_000;
-
     fn talk(ctx: *anyopaque, allocator: std.mem.Allocator, line: []const u8) anyerror![]u8 {
-        return switch (talkFor(ctx, allocator, line, TALK_TIMEOUT_MS)) {
+        return switch (talkFor(ctx, allocator, line, Backend.TALK_TIMEOUT_MS)) {
             .reply => |reply| reply,
             .failure => |f| f.err,
         };
@@ -2216,7 +2241,7 @@ pub fn reqLine(arena: std.mem.Allocator, req: protocol.Request) ![]const u8 {
 /// Issue one IPC request; returns the raw JSON response line.
 pub fn ipc(arena: std.mem.Allocator, backend: Backend, req: protocol.Request) ![]u8 {
     const line = try reqLine(arena, req);
-    return backend.talk(backend.ctx, arena, line);
+    return backend.ask(arena, line);
 }
 
 pub const IpcDelivery = enum { ordinary, pre_delivery, uncertain_delivery };

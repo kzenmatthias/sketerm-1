@@ -411,7 +411,7 @@ fn step(job: *Job, it: *Item, e: *webdrive.Engine, scratch: std.mem.Allocator) !
             // than after the whole per-url timeout.
             if (!job.opts.follow and now >= it.next_poll_ms) {
                 it.next_poll_ms = now + @as(i64, web.WaitProbe.POLL_MS);
-                switch (try web.navOf(.{ .headless = e }, scratch, rec, 0, it.row.url, it.started_ms)) {
+                switch (try web.navOf(.{ .headless = e }, scratch, rec, 0, it.row.url, it.started_ms, rec.untouched())) {
                     .nav => |n| if (n.outcome == .redirect) return finish(job, it, e),
                     .unavailable => {},
                 }
@@ -500,7 +500,7 @@ fn finish(job: *Job, it: *Item, e: *webdrive.Engine) !void {
     const drv: web.Driver = .{ .headless = e };
     const v = e.findView(it.tab.view) orelse return tabGone(job, it, e);
     const rec = try web.viewRecord(ar, e, v, false);
-    switch (try web.navOf(drv, ar, rec, 0, it.row.url, it.started_ms)) {
+    switch (try web.navOf(drv, ar, rec, 0, it.row.url, it.started_ms, rec.untouched())) {
         .nav => |n| it.row.navigation = n,
         .unavailable => |why| it.row.@"error" = why,
     }
@@ -633,7 +633,7 @@ fn fileDone(job: *Job, it: *Item, e: *webdrive.Engine, d: *const webdrive.Downlo
     if (it.row.navigation == null) {
         if (e.findView(it.tab.view)) |v| {
             const rec = try web.viewRecord(ar, e, v, false);
-            switch (try web.navOf(.{ .headless = e }, ar, rec, 0, it.row.url, it.started_ms)) {
+            switch (try web.navOf(.{ .headless = e }, ar, rec, 0, it.row.url, it.started_ms, rec.untouched())) {
                 .nav => |n| it.row.navigation = n,
                 .unavailable => {},
             }

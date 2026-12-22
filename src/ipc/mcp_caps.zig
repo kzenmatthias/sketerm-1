@@ -368,6 +368,9 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
         // web_eval's timeout_ms bounds the whole call, a blocked page
         // included, and an await past it is code `timeout`.
         try res.fact("web_eval_timeout_exact", true);
+        // web_navigate never calls the page from before the navigation
+        // settled.
+        try res.fact("web_navigate_settled_exact", true);
         // Closing stdin ends this server at once, a call in flight too:
         // a caller needs no short-slice polling to bound an orphan.
         try res.fact("stdin_eof_ends_session", true);

@@ -165,6 +165,19 @@ pub fn pendingCount(log: Log) usize {
     return n;
 }
 
+/// A document was asked for and no answer to it has come yet, so the page on
+/// show is not the last one asked for. Unknown reads as false: an older
+/// helper's log leaves a redirected request open for good.
+pub fn documentPending(log: Log) bool {
+    if (!log.detail) return false;
+    var newest: ?*const Entry = null;
+    for (log.entries) |*e| {
+        if (e.document and (newest == null or e.seq > newest.?.seq)) newest = e;
+    }
+    const e = newest orelse return false;
+    return !e.done and e.mime.len == 0;
+}
+
 /// A content type the engine shows as a page rather than handing to
 /// the download manager.
 pub fn renderable(mime: []const u8) bool {
@@ -184,9 +197,27 @@ pub fn schemeOf(url: []const u8) []const u8 {
     return url[0..colon];
 }
 
-fn isHttp(url: []const u8) bool {
+pub fn isHttp(url: []const u8) bool {
     const s = schemeOf(url);
     return std.ascii.eqlIgnoreCase(s, "http") or std.ascii.eqlIgnoreCase(s, "https");
+}
+
+/// Two urls name the same document: a fragment does not count, and the
+/// request log leaves it out.
+pub fn sameAddress(a: []const u8, b: []const u8) bool {
+    const cut = struct {
+        fn of(url: []const u8) []const u8 {
+            return url[0 .. std.mem.indexOfScalar(u8, url, '#') orelse url.len];
+        }
+    }.of;
+    return std.mem.eql(u8, cut(a), cut(b));
+}
+
+/// Asking a view that shows `shown` for `url` loads nothing and changes
+/// nothing: the same address, and its fragment keeps the engine inside the
+/// document. (Without a fragment the engine loads the page again.)
+pub fn staysPut(shown: []const u8, url: []const u8) bool {
+    return std.mem.eql(u8, shown, url) and std.mem.indexOfScalar(u8, url, '#') != null;
 }
 
 pub const Hop = struct { url: []const u8, status: u16, url_truncated: bool = false };
@@ -204,10 +235,16 @@ pub const Input = struct {
     loading: bool = false,
     /// A download the engine started for this navigation (headless).
     download_path: ?[]const u8 = null,
+    /// The view showed nothing of the navigation yet, so what it holds is
+    /// from before it.
+    unseen: bool = false,
 };
 
 pub const Nav = struct {
     outcome: Outcome,
+    /// False: neither the view nor the log shows that it began, although it
+    /// was asked for.
+    started: bool = true,
     url: []const u8,
     requested_url: ?[]const u8 = null,
     status: ?u16 = null,
@@ -232,6 +269,19 @@ pub const Nav = struct {
     /// `net-log-detail` was available: redirects, content type, status
     /// text and net errors are measured; false = they are unknown.
     detail: bool = false,
+
+    /// A response, or its failure, came for the newest document request.
+    pub fn answered(self: Nav) bool {
+        return self.size != null or self.content_type != null;
+    }
+
+    /// It ended and brought no page, so the view keeps the one it had.
+    pub fn leftNoPage(self: Nav) bool {
+        return switch (self.outcome) {
+            .aborted, .download, .blocked => true,
+            else => self.status == 204 or self.status == 205,
+        };
+    }
 };
 
 /// The `reason` a refused redirect hop is logged with
@@ -263,19 +313,24 @@ pub fn derive(arena: std.mem.Allocator, log: Log, in: Input) !Nav {
     var docs: std.ArrayList(Entry) = .empty;
     for (log.entries) |e| if (e.document) try docs.append(arena, e);
 
-    var nav: Nav = .{ .outcome = .no_request, .url = in.view_url, .requested_url = in.requested, .detail = log.detail };
+    // The address of the page before is nothing this navigation reached.
+    const view_url = if (in.unseen) in.requested orelse "" else in.view_url;
+    var nav: Nav = .{ .outcome = .no_request, .url = view_url, .requested_url = in.requested, .detail = log.detail };
     if (in.load_error) |le| {
         nav.error_code = le.code;
         nav.@"error" = le.msg;
     }
     if (docs.items.len == 0) {
-        const where = if (in.view_url.len > 0) in.view_url else in.requested orelse "";
+        const where = if (view_url.len > 0) view_url else in.requested orelse "";
         nav.scheme = schemeOf(where);
         nav.outcome = if (in.download_path != null)
             .download
         else if (in.load_error != null)
             .network_error
-        else if (where.len > 0 and !isHttp(where))
+        else if (in.unseen) blk: {
+            nav.started = false;
+            break :blk .pending;
+        } else if (where.len > 0 and !isHttp(where))
             .non_http
         else if (in.loading)
             .pending
@@ -312,8 +367,8 @@ pub fn derive(arena: std.mem.Allocator, log: Log, in: Input) !Nav {
     for (chain[0 .. chain.len - 1]) |h| try hops.append(arena, .{ .url = h.url, .status = h.status, .url_truncated = h.url_truncated });
     nav.redirects = hops.items;
     // A log url past the helper's bound is cut; the view knows the whole one.
-    const view_whole = (!log.detail and in.view_url.len > 0) or (in.view_url.len > last.url.len and std.mem.startsWith(u8, in.view_url, last.url));
-    nav.url = if (view_whole) in.view_url else last.url;
+    const view_whole = (!log.detail and view_url.len > 0) or (view_url.len > last.url.len and std.mem.startsWith(u8, view_url, last.url));
+    nav.url = if (view_whole) view_url else last.url;
     nav.url_truncated = !view_whole and last.url_truncated;
     nav.scheme = schemeOf(last.url);
     if (last.mime.len > 0) nav.content_type = last.mime;
@@ -389,7 +444,7 @@ pub fn sentence(arena: std.mem.Allocator, nav: Nav) ![]const u8 {
         .download => try w.print("navigation: DOWNLOAD, not a page ({s}){s}{s}", .{ nav.content_type orelse "content type unknown", if (nav.download_path != null) " saved to " else "", nav.download_path orelse "" }),
         .blocked => try w.print("navigation: BLOCKED inside the engine ({s}); nothing left the process", .{nav.blocked_reason orelse "?"}),
         .non_http => try w.print("navigation: {s}: url, no HTTP status exists for it", .{if (nav.scheme.len > 0) nav.scheme else "non-HTTP"}),
-        .pending => try w.writeAll("navigation: the document had not finished inside the budget"),
+        .pending => try w.writeAll(if (nav.started) "navigation: the document had not finished inside the budget" else "navigation: sent, but it had not started inside the budget"),
         .no_request => try w.writeAll("navigation: no document request was logged (a back/forward-cache or same-document navigation)"),
         .redirect => try w.print("navigation: REDIRECT {d}{s}{s} to {s}, not followed (follow_redirects:false)", .{ nav.status orelse 0, if (nav.status_text != null) " " else "", nav.status_text orelse "", nav.location orelse "?" }),
     }
@@ -559,4 +614,37 @@ test "wait conditions: a navigation takes every one but response" {
     try t.expect(std.mem.indexOf(u8, NAV_WAIT_ITEMS, "\"response\"") == null);
     try t.expect(std.mem.indexOf(u8, NAV_WAIT_ITEMS, "\"selector\"") != null);
     try t.expect(WaitFor.selector.needsArg() and !WaitFor.load.needsArg());
+}
+
+test "what the log says of a navigation the view shows nothing of" {
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const row = "{\"seq\":4,\"blocked\":false,\"type\":\"document\",\"method\":\"GET\",\"url\":\"http://h/new\"";
+    const Case = struct { rows: []const u8, outcome: Outcome, started: bool = true, answered: bool = false, no_page: bool = false, pending: bool = false };
+    for ([_]Case{
+        .{ .rows = "", .outcome = .pending, .started = false },
+        .{ .rows = row ++ ",\"pending\":true}", .outcome = .pending, .pending = true },
+        // The response began; its body is still coming.
+        .{ .rows = row ++ ",\"pending\":true,\"mime\":\"text/html\"}", .outcome = .pending, .answered = true },
+        .{ .rows = row ++ ",\"status\":200,\"size\":3,\"mime\":\"text/html\"}", .outcome = .page, .answered = true },
+        .{ .rows = row ++ ",\"status\":204,\"size\":0}", .outcome = .page, .answered = true, .no_page = true },
+        .{ .rows = row ++ ",\"status\":0,\"size\":0,\"error_code\":-3,\"error\":\"net::ERR_ABORTED\"}", .outcome = .aborted, .answered = true, .no_page = true },
+        .{ .rows = row ++ ",\"status\":200,\"size\":3,\"mime\":\"application/zip\"}", .outcome = .download, .answered = true, .no_page = true },
+    }) |case| {
+        errdefer std.debug.print("rows: {s}\n", .{case.rows});
+        const log = testLog(ar, try std.fmt.allocPrint(ar, "{{\"next_seq\":5,\"detail\":true,\"entries\":[{s}]}}", .{case.rows}));
+        // The page before is a data: url, which has no HTTP status either.
+        const nav = try derive(ar, log, .{ .requested = "http://h/new", .view_url = "data:text/html,old", .unseen = true });
+        try t.expectEqual(case.outcome, nav.outcome);
+        try t.expectEqual(case.started, nav.started);
+        try t.expectEqual(case.answered, nav.answered());
+        try t.expectEqual(case.no_page, nav.leftNoPage());
+        try t.expectEqual(case.pending, documentPending(log));
+        try t.expectEqualStrings("http://h/new", nav.url);
+    }
+    try t.expect(sameAddress("http://h/a#x", "http://h/a") and !sameAddress("http://h/a#x", "http://h/b#x"));
+    try t.expect(staysPut("http://h/a#x", "http://h/a#x"));
+    try t.expect(!staysPut("http://h/a", "http://h/a"));
+    try t.expect(!staysPut("http://h/a", "http://h/a#x"));
 }

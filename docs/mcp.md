@@ -661,7 +661,7 @@ log exists):
 | `download` | the response became a file (a content type the engine does not render, e.g. `application/zip`); headless saves it, `download_path` says where |
 | `blocked` | refused inside the engine before it left the process: `blocked_reason` is the `web_network` reason (`filter_list`, `top_host`, ...) |
 | `non_http` | `data:`, `about:`, `file:`, `blob:`: no HTTP status exists, `status` is null |
-| `pending` | the document had not finished inside the call's budget |
+| `pending` | the document had not finished inside the call's budget; `started: false` when neither the tab nor the log shows that the navigation began |
 | `no_request` | nothing was logged: a back/forward-cache or same-document navigation |
 | `redirect` | `web_fetch` with `follow_redirects:false` only: the server redirected and the browser did not follow; `status`/`url` are the redirect's own, `location` is where it pointed |
 
@@ -716,6 +716,21 @@ FINISHED after the call (the view's load counter moved) with nothing in
 flight, so a navigation that completes between two polls, or one a page
 script replaces, is answered at once (`replaced`/`replaced_url` as on
 `web_open`) instead of after the whole budget.
+
+When `timeout_ms` ends first, the tab can still hold the page from BEFORE
+the navigation: `settled` is `false`, and the text says whether the
+navigation had not started, or had started without its page having come.
+Do not read the page then. Wait for something only the new page has
+(`web_wait` for a selector, text or title); `for: "load"` can already hold
+for the old page. A `snapshot` is skipped in that case, and a `wait` spends
+its own budget on the page asked for coming at all: it is never answered
+from the page before. `settled` is `true` at once where nothing has to load
+(a step back or forward from the page cache or with nowhere to go, a
+`stop`, a move inside the document, the address with a `#` that is already
+on show), and after the budget for a navigation that brings no page (a
+download in the user's GUI browser, a 204). `capabilities.web_navigate_settled_exact`
+says that a server answers this way; older ones answered `settled: true`
+with the old url.
 
 A main document that is `blocked` is answered at once, on `web_open`,
 `web_navigate` and `web_fetch`, on the first request as on a redirect hop:
@@ -851,11 +866,14 @@ tab of that helper is gone; the next `web_open` starts a new one. In the
 user's GUI the pane stays, and `web_navigate` with that `pane` and a `url`
 starts the browser again. A GUI window that is gone ends the call with
 `unavailable` as well; one that is only slow is asked again, and ends it
-the same way when the call's timeout is over. What became of the page is
-then unknown. A call is not repeated for you, because a page or script may
-already have acted: repeat it yourself when that is safe. A tab that closes
-while a call waits on it answers `not_found`. `web_fetch` reports a stopped
-helper and a closed tab per url, as `failed` with the reason in `error`.
+the same way when the call's timeout is over. A window that hangs takes no
+more than what is left of the `timeout_ms` a call names (at least a quarter
+of a second per question), and up to 30 s of a call that names none. What
+became of the page, or of a click that was sent, is then unknown. A call
+is not repeated for you, because a page or script may already have acted:
+repeat it yourself when that is safe. A tab that closes while a call waits
+on it answers `not_found`. `web_fetch` reports a stopped helper and a
+closed tab per url, as `failed` with the reason in `error`.
 
 ### Reading one tab: `web_read`
 
@@ -1415,7 +1433,9 @@ owns and names.
 `web_close` closes a view (or, with `label`, every view carrying that
 label). With a GUI attached it closes one page of the pane (the
 `web-close` control verb; an older GUI without it gets the whole-pane
-`close-pane`), and the pane only with its last page.
+`close-pane`), and the pane only with its last page. A close by `label`
+that fails halfway stops there, and its error says what is gone: `details`
+has the `closed_tabs`, the `failed_tab` and the tabs `not_tried`.
 
 ### What a web call leaves behind
 

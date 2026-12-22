@@ -8249,6 +8249,8 @@ const NavHttp = struct {
             // for 2s: a selector wait asked meanwhile polls a page the
             // helper refuses evaluations on ("navigating").
             tcpserver.respondOk(afd, "text/html", if (std.mem.indexOf(u8, raw, "bc=1") != null) passed else challenge, "");
+        } else if (eq(u8, path, "/slow")) {
+            tcpserver.respondOk(afd, "text/html", "<!doctype html><title>nav-slow</title><p>SLOW</p><img src=\"/slowimg\">", "");
         } else if (eq(u8, path, "/slowimg")) {
             _ = c.usleep(2_000_000);
             tcpserver.respond(afd, "404 Not Found", "image/png", "", "");
@@ -8499,6 +8501,43 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8)
         const r = capSc(arena, m.recvLine(40_000), "wn: botcheck with wait", false);
         if (!r.get("wait").?.object.get("met").?.bool) fail("wn: web_navigate's selector wait did not outlast the challenge's navigation");
         _ = m.callTool("web_eval", "{\"code\":\"document.cookie = 'bc=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/'\"}");
+    }
+    // (11) A server that takes the request and does not answer (for 4 s).
+    // What the reply then describes is the page before it, never a settled
+    // one, whether that page is idle or was itself still loading at the call.
+    for ([_]struct { from: []const u8, title: []const u8, timeout_ms: u32 }{
+        .{ .from = "final", .title = "nav-final", .timeout_ms = 100 },
+        .{ .from = "slow", .title = "nav-slow", .timeout_ms = 3000 },
+    }) |case| {
+        _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/{s}\",\"timeout_ms\":600}}", .{ http.lis.port, case.from }) catch unreachable), "wn: the page before", false);
+        const t0 = nowMs();
+        m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/hang\",\"timeout_ms\":{d}}}", .{ http.lis.port, case.timeout_ms }) catch unreachable);
+        const r = capSc(arena, m.recvLine(40_000), "wn: no answer yet", false);
+        const took = nowMs() - t0;
+        if (r.get("settled").?.bool) fail("wn: web_navigate calls the page before the navigation settled");
+        std.debug.print("smoke-mcp: wn from /{s} to a server that does not answer: {d}ms, loading {}, started {}\n", .{ case.from, took, r.get("loading").?.bool, navOf(r, "wn: no answer yet").get("started").?.bool });
+        if (took + 50 < case.timeout_ms) fail("wn: web_navigate gave up on the navigation before its timeout");
+        expectFact(r, "title", case.title, "wn: an unanswered navigation does not describe the page before it");
+        expectFact(navOf(r, "wn: no answer yet"), "outcome", "pending", "wn: an unanswered navigation is not outcome pending");
+        // What the reply says to wait for does come.
+        _ = capSc(arena, m.callTool("web_wait", "{\"for\":\"title\",\"arg\":\"nav-page\",\"timeout_ms\":15000}"), "wn: the page that came later", false);
+    }
+    // The `wait` of a call whose timeout ends first is asked of the new page.
+    m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/hang\",\"timeout_ms\":100,\"wait\":{{\"for\":\"title\",\"arg\":\"nav\"}}}}", .{http.lis.port}) catch unreachable);
+    {
+        const t0 = nowMs();
+        const r = capSc(arena, m.recvLine(40_000), "wn: a wait past the timeout", false);
+        if (!r.get("wait").?.object.get("met").?.bool) fail("wn: a wait past the timeout was not met by the page that came");
+        if (nowMs() - t0 < 3000) fail("wn: a wait past the timeout was met by the page before the navigation");
+    }
+    // Back and forward come from the page cache, with no load to see.
+    _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/final\"}}", .{http.lis.port}) catch unreachable), "wn: a page to go back from", false);
+    for ([_]struct { action: []const u8, title: []const u8 }{ .{ .action = "back", .title = "nav-page" }, .{ .action = "forward", .title = "nav-final" }, .{ .action = "reload", .title = "nav-final" } }) |case| {
+        const t0 = nowMs();
+        const r = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"action\":\"{s}\"}}", .{case.action}) catch unreachable), "wn: a history step", false);
+        if (!r.get("settled").?.bool) fail("wn: a history step did not settle");
+        expectFact(r, "title", case.title, "wn: a history step ended on the wrong page");
+        if (nowMs() - t0 > 5000) fail("wn: a history step waited out its budget");
     }
     // web_open's wait too.
     m.sendTool("web_open", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/late\",\"snapshot\":\"none\",\"label\":\"wn\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#late\"}}}}", .{http.lis.port}) catch unreachable);

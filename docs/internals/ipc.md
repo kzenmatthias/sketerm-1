@@ -742,9 +742,16 @@ ends it at once, `missed` is looked at again and becomes the answer only when th
 it (`SettleStep.next`, `WaitProbe.expired`). Both answer `unavailable`, also when the wait is
 only the `wait` option of a `web_open` or `web_navigate` (`WaitOutcome.gone`). Until 2026-12-22
 both were one null: `web_navigate` read it as done and answered `settled: true` with the page
-before the navigation, `web_open` and `web_wait` waited out their budget. One exchange with a
-window that hangs still takes up to `RealBackend.TALK_TIMEOUT_MS`, whatever the call's own budget
-is.
+before the navigation, `web_open` and `web_wait` waited out their budget.
+
+**A question to the window ends with the call that asks it.** `Backend.ends_at` is when that is,
+and `Backend.ask`, which every `mcp.ipc` goes through, gives the exchange what is left of it.
+`webBody` sets it for a call that names a `timeout_ms` (`ownTime`, the `wait` budget included), and
+each part with a budget of its own (a settle, a `WaitProbe`, an `OpFlight`, a log pull) narrows it
+with `endingAt`; the nearest end counts. A call without a timeout keeps `Backend.TALK_TIMEOUT_MS`.
+`LAST_ASK_MS` is the floor: a waiting call looks once more when its budget ends and pulls the
+request log after it, which a working window answers in milliseconds. A cut-off request may still
+be carried out, so `guiChangeUnknown` says so for an act, a navigation, an open and a close.
 
 ## Closing stdin ends the server at once, a call in flight included (`stdinrelay.zig`, `Watchdog.hangup`, fact `stdin_eof_ends_session`)
 
@@ -771,7 +778,17 @@ it itself (`pageLog`): `next_seq` is the newest seq the reply covered, so `since
 exactly what came after (the helper's wire `next_seq` stays one past its newest; only the tool
 surface changed, fact `web_network_cursor_exact`). `web_navigate` settles with `navSettled` (the
 view's `load_seq` moved past its value before the call), the same rule as `web_open`; "was
-loading, now is not" missed loads that finished between polls. A selector wait decides validity
+loading, now is not" missed loads that finished between polls. An idle view proves nothing by
+itself: until 2026-12-22 one that showed nothing of the navigation when the budget ended, or at the
+first look after a reload or a step back, was reported as `settled: true` with the url from before.
+`NavigateRun.seen` is what it takes: a sign in the view, or nothing to show for it (`asks`). A
+view that was still loading at the call gives no such sign, because that load can end after the
+navigation was sent, and the engine then reports no second loading state for the document it is
+still waiting for (measured, stage wn). There, and when the budget ends without a sign, `landed`
+asks the request log, which names every document asked for since the call. `settleAndDelta` asks it
+the same (`documentPending`) for an act on a page that was still loading. A `wait` is held back
+until the page asked for is there (`PageWait`), on `web_open` too, whose blank first document is
+idle by any measure. A selector wait decides validity
 from the page's own `SyntaxError` (`SELECTOR_PROBE`), never from an eval the helper refused
 while navigating.
 
