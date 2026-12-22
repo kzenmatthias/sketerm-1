@@ -335,6 +335,7 @@ comptime {
     _ = @import("ipc/mcp_term.zig");
     _ = @import("ipc/mcp_ui.zig");
     _ = @import("ipc/mcp_web.zig");
+    _ = @import("ipc/mcp_webfetch.zig");
     _ = @import("ipc/mcp_webgui.zig");
     _ = @import("ipc/mcp_agent.zig");
     _ = @import("ipc/mcp_agent_index.zig");

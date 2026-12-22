@@ -845,6 +845,18 @@ GUI browser (`web_gui`, `--shared`) every web call stays one at a time.
 `capabilities.web_concurrent_tabs` is the preflight: `available`,
 `waiting_tools`, and `in_flight` (calls waiting on a page now).
 
+If the browser helper stops while calls wait on it, each of them answers at
+once with the error `unavailable`, "the browser helper stopped ...". Every
+tab of that helper is gone; the next `web_open` starts a new one. In the
+user's GUI the pane stays, and `web_navigate` with that `pane` and a `url`
+starts the browser again. A GUI window that is gone ends the call with
+`unavailable` as well; one that is only slow is asked again, and ends it
+the same way when the call's timeout is over. What became of the page is
+then unknown. A call is not repeated for you, because a page or script may
+already have acted: repeat it yourself when that is safe. A tab that closes
+while a call waits on it answers `not_found`. `web_fetch` reports a stopped
+helper and a closed tab per url, as `failed` with the reason in `error`.
+
 ### Reading one tab: `web_read`
 
 `web_read` reads the tab it names, in one of five `mode`s. The modes and

@@ -738,6 +738,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         say("smoke-mcp: focused concurrent web calls ok");
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_MCP_WEBLOST_ONLY") != null) {
+        var bin_buf: [4096:0]u8 = undefined;
+        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the lost browser helper stage");
+        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
+        defer _ = unsetEnv("SKETERM_WEB_BIN");
+        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
+        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
+        webLostHelperStage(allocator, exe, rt);
+        say("smoke-mcp: focused lost browser helper ok");
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_MCP_HANGUP_ONLY") != null) {
         var bin_buf: [4096:0]u8 = undefined;
         const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the stdin hangup stage");
@@ -2417,6 +2428,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             say("smoke-mcp: shared-browser tab targeting (real CEF) ok");
             webPersistStage(allocator, exe, rt);
             say("smoke-mcp: web persistence facts (real CEF) ok");
+            webLostHelperStage(allocator, exe, rt);
+            say("smoke-mcp: calls under a lost browser helper (real CEF) ok");
             _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
             webSharedProfileStage(allocator, exe, rt);
             say("smoke-mcp: broker-owned shared profiles (real CEF) ok");
@@ -8822,6 +8835,133 @@ fn webConcStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
     m.closeStdinWait();
 }
 
+/// Stage lh's loopback site: `/held...` is asked for and never answered.
+const HeldHttp = struct {
+    lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
+    fds: [16]c_int = undefined,
+    /// Requests held so far.
+    held: std.atomic.Value(usize) = .init(0),
+
+    fn onConn(user: ?*anyopaque, afd: c_int) bool {
+        const self: *HeldHttp = @ptrCast(@alignCast(user.?));
+        var buf: [8192]u8 = undefined;
+        const raw = tcpserver.readRequest(afd, &buf, 3000);
+        if (!std.mem.startsWith(u8, raw, "GET /held")) {
+            tcpserver.respondOk(afd, "text/html", "<!doctype html><title>lh-page</title><p>LH-PAGE</p>", "");
+            return false;
+        }
+        const n = self.held.load(.acquire);
+        if (n == self.fds.len) return false;
+        self.fds[n] = afd;
+        self.held.store(n + 1, .release);
+        return true;
+    }
+
+    fn awaitHeld(self: *HeldHttp, n: usize) void {
+        const until = nowMs() + 60_000;
+        while (self.held.load(.acquire) < n) {
+            if (nowMs() > until) fail("lh: a held page was never asked for");
+            _ = c.usleep(5_000);
+        }
+    }
+
+    fn deinit(self: *HeldHttp) void {
+        self.lis.deinit();
+        for (self.fds[0..self.held.load(.acquire)]) |fd| _ = c.close(fd);
+    }
+};
+
+/// Stage lh: the browser helper dies under calls that wait on it, and the
+/// next call starts its successor before any of them looks again. Each must
+/// say that its helper stopped; they waited out their whole budget, and
+/// some then answered as if nothing had happened.
+///
+/// The order is forced, not timed. A web_download runs inside the server
+/// loop, so nothing else is looked at while it lasts, and the web_open that
+/// starts the successor lies right behind it in the same write. The helper
+/// is killed once the download's request has reached the site.
+fn webLostHelperStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var http = HeldHttp{};
+    if (!http.lis.start(&http, &HeldHttp.onConn)) fail("lh: could not bind the loopback fixture");
+    defer http.deinit();
+    const port = http.lis.port;
+
+    var m = Mcp.spawn(allocator, exe, &.{});
+    m.initialize();
+    var tabs: [4]i64 = undefined;
+    for (&tabs) |*tab| tab.* = capInt(capSc(arena, m.callToolTimeout("web_open", std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}/page\",\"snapshot\":\"none\"}}", .{port}) catch fail("oom"), 60_000), "lh: a tab", false), "view");
+
+    // A fetch waits on a tab no listing names: with a healthy helper its
+    // wait is met.
+    {
+        const line = m.callToolTimeout("web_fetch", std.fmt.allocPrint(arena, "{{\"urls\":[\"http://127.0.0.1:{d}/page\"],\"wait\":{{\"for\":\"title\",\"arg\":\"lh-page\",\"timeout_ms\":30000}}}}", .{port}) catch fail("oom"), 60_000);
+        const row = fetchResults(capSc(arena, line, "lh: fetch", false), "lh: fetch")[0].object;
+        if (!row.get("wait").?.object.get("met").?.bool) {
+            say(line);
+            fail("lh: a web_fetch never saw the title of its own page");
+        }
+    }
+
+    const Waiting = struct { tool: []const u8, args: []const u8, id: i64 = 0, answered: bool = false };
+    var waiting = [_]Waiting{
+        .{ .tool = "web_wait", .args = std.fmt.allocPrint(arena, "{{\"pane\":{d},\"for\":\"title\",\"arg\":\"never\",\"timeout_ms\":60000}}", .{tabs[0]}) catch fail("oom") },
+        .{ .tool = "web_eval", .args = std.fmt.allocPrint(arena, "{{\"pane\":{d},\"code\":\"new Promise(() => {{}})\",\"timeout_ms\":60000}}", .{tabs[1]}) catch fail("oom") },
+        .{ .tool = "web_navigate", .args = std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/held-navigate\",\"timeout_ms\":60000}}", .{ tabs[2], port }) catch fail("oom") },
+        .{ .tool = "web_open", .args = std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}/held-open\",\"timeout_ms\":60000}}", .{port}) catch fail("oom") },
+        .{ .tool = "web_fetch", .args = std.fmt.allocPrint(arena, "{{\"urls\":[\"http://127.0.0.1:{d}/held-fetch\"],\"timeout_ms\":60000}}", .{port}) catch fail("oom") },
+    };
+    for (&waiting) |*w| {
+        m.sendTool(w.tool, w.args);
+        w.id = m.id;
+    }
+    // The last three have asked for their pages; the first two were sent
+    // before them.
+    http.awaitHeld(3);
+
+    const helper = primaryWebenginePid(allocator, rt);
+    if (helper <= 0) fail("lh: not exactly one browser helper to kill");
+    const download = m.id + 1;
+    const next = m.id + 2;
+    m.id += 2;
+    const both = std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"web_download\",\"arguments\":{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/held-download\",\"path\":\"{s}/lh-download\",\"timeout_ms\":60000}}}}}}\n" ++
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"web_open\",\"arguments\":{{\"url\":\"http://127.0.0.1:{d}/page\"}}}}}}\n", .{ download, tabs[3], port, rt, next, port }) catch fail("oom");
+    if (c.write(m.to_child, both.ptr, both.len) != @as(isize, @intCast(both.len))) fail("lh: the two calls did not go out in one write");
+    http.awaitHeld(4);
+    if (c.kill(helper, c.SIGKILL) != 0) fail("lh: could not kill the browser helper");
+    const t0 = nowMs();
+
+    // The page of the call that started the successor comes after every
+    // answer the dead helper owed.
+    while (true) {
+        const r = recvReply(&m, arena, 60_000);
+        if (r.id == download) {
+            expectContains(r.line, "the browser helper stopped", "lh: the download that was running");
+            continue;
+        }
+        if (r.id == next) {
+            for (waiting) |w| if (!w.answered) {
+                std.debug.print("smoke-mcp: lh {s} is still waiting for a helper that is gone\n", .{w.tool});
+                fail("lh: a call outlived its browser helper");
+            };
+            expectFact(navOf(capSc(arena, r.line, "lh: the next open", false), "lh: the next open"), "outcome", "page", "lh: the successor did not open the page");
+            break;
+        }
+        for (&waiting) |*w| if (w.id == r.id) {
+            w.answered = true;
+            std.debug.print("smoke-mcp: lh {s}: {d}ms after the kill\n", .{ w.tool, nowMs() - t0 });
+            expectContains(r.line, "the browser helper stopped while this call was waiting", "lh: a call whose helper died does not say so");
+            // A fetch reports per url; the others are errors as a whole.
+            if (std.mem.eql(u8, w.tool, "web_fetch")) {
+                expectFact(fetchResults(capSc(arena, r.line, "lh: the lost fetch", false), "lh: the lost fetch")[0].object, "status", "failed", "lh: a lost fetch is not failed");
+            } else expectFact(capSc(arena, r.line, "lh: a lost call", true).get("error").?.object, "code", "unavailable", "lh: a lost call is not unavailable");
+        };
+    }
+    m.closeStdinWait();
+}
+
 /// Stage hu: web_eval answers by the timeout it is given (a never-settled
 /// promise, a blocked main thread, the 100ms floor), and a client that
 /// closes stdin during a call ends the server at once, the call's browser
@@ -9894,6 +10034,8 @@ fn webOnly(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) u
     say("smoke-mcp: focused web_fetch ok");
     webConcStage(allocator, exe);
     say("smoke-mcp: focused concurrent web calls ok");
+    webLostHelperStage(allocator, exe, rt);
+    say("smoke-mcp: focused lost browser helper ok");
     webHangupStage(allocator, exe, rt);
     say("smoke-mcp: focused stdin hangup ok");
     webReadStage(allocator, exe, rt);

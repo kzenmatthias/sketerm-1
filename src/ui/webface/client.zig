@@ -1452,6 +1452,14 @@ pub fn testOlderFailure() !void {
     try fails(peer, "https://refused.test/");
     face.navAction(.reload);
     cl.teardownConnection();
+    // Until there is a next one the page says why it cannot come; one that
+    // is starting may still bring it.
+    try t.expect(face.helperLost() == null);
+    cl.state = .unavailable;
+    cl.reason = LOST_MSG;
+    try t.expectEqualStrings(LOST_MSG, face.helperLost().?);
+    cl.state = .connecting;
+    try t.expect(face.helperLost() == null);
     try connect(&cl, &peer);
     try fails(peer, "https://slow.test/");
     try t.expect(cl.readIn(0));

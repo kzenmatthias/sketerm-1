@@ -25,6 +25,7 @@ const webread = @import("webread.zig");
 const webpersist = @import("webpersist.zig");
 const webnav = @import("webnav.zig");
 const filter = @import("../web/filter.zig");
+const c = @import("../c.zig").c;
 const clock = @import("../util/clock.zig");
 const pathz = @import("../util/pathz.zig");
 const mcp_term = @import("mcp_term.zig");
@@ -148,7 +149,8 @@ const Phase = enum { queued, loading, waiting, downloading, done };
 
 const Item = struct {
     phase: Phase = .queued,
-    view: u32 = 0,
+    /// Its tab and the helper that holds it; view 0 before it opens.
+    tab: webdrive.WaitedTab = .{ .view = 0, .helper = 0 },
     enqueued_ms: i64,
     started_ms: i64 = 0,
     deadline: i64 = 0,
@@ -354,7 +356,7 @@ fn closeAll(job: *Job) void {
     const e = web.headlessEngine();
     for (job.items) |*it| {
         if (it.phase == .queued or it.phase == .done) continue;
-        if (e) |eng| eng.closeView(it.view);
+        if (e) |eng| eng.closeView(it.tab.view);
         g_queue.finish(job.call);
         it.phase = .done;
         it.row.status = .cancelled;
@@ -385,7 +387,7 @@ fn open(job: *Job, it: *Item, e: *webdrive.Engine) !void {
         }),
         else => return err,
     };
-    it.view = v.id;
+    it.tab = e.waitOn(v.id);
     it.phase = .loading;
     job.background_honoured = job.background_honoured and e.backgroundHonoured();
 }
@@ -395,9 +397,9 @@ fn step(job: *Job, it: *Item, e: *webdrive.Engine, scratch: std.mem.Allocator) !
     switch (it.phase) {
         .queued, .done => {},
         .loading => {
-            const v = e.findView(it.view) orelse return failItem(job, it, e, "the fetch tab vanished (the browser helper restarted?)");
+            const v = e.findView(it.tab.view) orelse return tabGone(job, it, e);
             if (v.create_failed) |why| return failItem(job, it, e, try job.arena().dupe(u8, why));
-            if (web.downloadSince(e, it.view, it.started_ms)) {
+            if (web.downloadSince(e, it.tab.view, it.started_ms)) {
                 it.phase = .downloading;
                 return;
             }
@@ -439,6 +441,9 @@ fn step(job: *Job, it: *Item, e: *webdrive.Engine, scratch: std.mem.Allocator) !
             }
         },
         .waiting => {
+            // Its probe cannot tell a helper that died from a page that is
+            // not there yet.
+            if (e.tabEnded(it.tab) != null) return tabGone(job, it, e);
             if (now < it.next_poll_ms) return;
             const p = &it.probe.?;
             const w = job.opts.wait.?;
@@ -455,6 +460,7 @@ fn step(job: *Job, it: *Item, e: *webdrive.Engine, scratch: std.mem.Allocator) !
         },
         .downloading => {
             const d = downloadOf(e, it) orelse {
+                if (e.tabEnded(it.tab) != null) return tabGone(job, it, e);
                 if (now >= it.deadline) {
                     it.row.status = .timed_out;
                     it.row.@"error" = "the download was offered but never started";
@@ -481,7 +487,7 @@ fn downloadOf(e: *webdrive.Engine, it: *Item) ?*const webdrive.Download {
     if (it.dl_req) |req| return e.download(req);
     var found: ?*const webdrive.Download = null;
     for (e.downloadList()) |*d| {
-        if (d.view == it.view and d.started_ms >= it.started_ms) found = d;
+        if (d.view == it.tab.view and d.started_ms >= it.started_ms) found = d;
     }
     if (found) |d| it.dl_req = d.req;
     return found;
@@ -492,7 +498,7 @@ fn downloadOf(e: *webdrive.Engine, it: *Item) ?*const webdrive.Download {
 fn finish(job: *Job, it: *Item, e: *webdrive.Engine) !void {
     const ar = job.arena();
     const drv: web.Driver = .{ .headless = e };
-    const v = e.findView(it.view) orelse return failItem(job, it, e, "the fetch tab vanished before it could be read");
+    const v = e.findView(it.tab.view) orelse return tabGone(job, it, e);
     const rec = try web.viewRecord(ar, e, v, false);
     switch (try web.navOf(drv, ar, rec, 0, it.row.url, it.started_ms)) {
         .nav => |n| it.row.navigation = n,
@@ -530,7 +536,7 @@ fn finish(job: *Job, it: *Item, e: *webdrive.Engine) !void {
         // A file the engine shows as a page (a PDF): fetch it again
         // through the download path, inside this tab's session.
         const path = try web.batchPath(ar, &job.used, job.file_dir, try web.nameFromUrl(ar, nav.url));
-        it.dl_req = e.startDownload(it.view, nav.url, path) catch |err| {
+        it.dl_req = e.startDownload(it.tab.view, nav.url, path) catch |err| {
             it.row.status = .failed;
             it.row.@"error" = try std.fmt.allocPrint(ar, "the file could not be downloaded ({s})", .{@errorName(err)});
             return close(job, it, e);
@@ -550,7 +556,7 @@ fn readBody(job: *Job, it: *Item, e: *webdrive.Engine, kind: webfetch.Kind, nav:
     // mode unless the caller asked for its source.
     const want_raw = kind == .text or o.mode == .raw or (o.regex != null and o.regex.?.in == .raw);
     const got: web.Source = if (want_raw)
-        try web.sourceOf(.{ .headless = e }, ar, it.view, kind == .text, @max(it.deadline, clock.nowMs() + 3000))
+        try web.sourceOf(.{ .headless = e }, ar, it.tab.view, kind == .text, @max(it.deadline, clock.nowMs() + 3000))
     else
         try readerText(e, ar, it);
     const body = switch (got) {
@@ -600,7 +606,7 @@ fn readBody(job: *Job, it: *Item, e: *webdrive.Engine, kind: webfetch.Kind, nav:
 
 fn readerText(e: *webdrive.Engine, ar: std.mem.Allocator, it: *Item) !web.Source {
     const budget = @max(it.deadline - clock.nowMs(), 3000);
-    return switch (try web.readerOp(.{ .headless = e }, ar, it.view, budget)) {
+    return switch (try web.readerOp(.{ .headless = e }, ar, it.tab.view, budget)) {
         .err => |f| .{ .err = f.text },
         .legacy => |md| .{ .ok = .{ .text = md, .source = .reader } },
         .rich => |parsed| blk: {
@@ -625,7 +631,7 @@ fn fileDone(job: *Job, it: *Item, e: *webdrive.Engine, d: *const webdrive.Downlo
     // A download the navigation itself became has no navigation fact
     // read yet.
     if (it.row.navigation == null) {
-        if (e.findView(it.view)) |v| {
+        if (e.findView(it.tab.view)) |v| {
             const rec = try web.viewRecord(ar, e, v, false);
             switch (try web.navOf(.{ .headless = e }, ar, rec, 0, it.row.url, it.started_ms)) {
                 .nav => |n| it.row.navigation = n,
@@ -637,6 +643,12 @@ fn fileDone(job: *Job, it: *Item, e: *webdrive.Engine, d: *const webdrive.Downlo
         it.row.content_type = n.content_type;
     };
     return close(job, it, e);
+}
+
+/// The url's tab ended before it had an answer: say how.
+fn tabGone(job: *Job, it: *Item, e: *webdrive.Engine) !void {
+    const f = try web.endedFail(job.arena(), e, e.tabEnded(it.tab) orelse .closed);
+    failItem(job, it, e, f.text);
 }
 
 fn failItem(job: *Job, it: *Item, e: ?*webdrive.Engine, why: []const u8) void {
@@ -653,7 +665,7 @@ fn failItem(job: *Job, it: *Item, e: ?*webdrive.Engine, why: []const u8) void {
 
 /// The url has its answer: its tab closes and frees a fetch slot.
 fn close(job: *Job, it: *Item, e: ?*webdrive.Engine) void {
-    if (it.view != 0) if (e) |eng| eng.closeView(it.view);
+    if (it.tab.view != 0) if (e) |eng| eng.closeView(it.tab.view);
     it.row.elapsed_ms = clock.nowMs() - it.started_ms;
     it.phase = .done;
     g_queue.finish(job.call);
@@ -724,4 +736,47 @@ fn answer(job: *Job) !void {
     }
     if (any_body) try res.text(web.TRUST_LINE);
     mcp.replyLater(ar, job.id_json, try res.finish());
+}
+
+test "a fetch waits on its own tab, which no listing names, and fails at once when its helper dies" {
+    const t = std.testing;
+    web.configureHeadless(t.allocator, "/tmp/sketerm-lost-in-fetch-test", null, null, null, false);
+    defer web.shutdownHeadless();
+    const e = web.headlessEngine().?;
+    // No profile store: nothing here may touch the user's.
+    e.store_tried = true;
+    var peer: c_int = -1;
+    defer if (peer >= 0) {
+        _ = c.close(peer);
+    };
+    var job = Job{ .arena_state = .init(t.allocator), .call = 0, .id_json = "1", .opts = .{ .wait = .{ .what = .title, .arg = "never", .budget = 60_000 } }, .items = &.{}, .file_dir = "" };
+    defer job.arena_state.deinit();
+    const ar = job.arena();
+    for ([_]Phase{ .waiting, .loading, .downloading }) |phase| {
+        errdefer std.debug.print("phase {s}\n", .{@tagName(phase)});
+        try webdrive.testConnect(e, &peer);
+        const v = try e.openViewBackground("https://slow.test/", VIEW_W, VIEW_H, null, .{});
+        v.loading = true;
+        const now = clock.nowMs();
+        var it = Item{ .phase = phase, .tab = e.waitOn(v.id), .enqueued_ms = now, .started_ms = now, .deadline = now + 60_000, .row = .{ .index = 0, .url = "https://slow.test/" } };
+        const rec = try web.viewRecord(ar, e, v, false);
+        if (phase == .waiting) it.probe = (try web.WaitProbe.init(.{ .headless = e }, ar, rec, .title, "never", 60_000)).probe;
+        try step(&job, &it, e, ar);
+        try t.expectEqual(phase, it.phase);
+        if (it.probe) |*p| {
+            v.title = try t.allocator.dupe(u8, "never say never");
+            try t.expect((try p.step(ar) orelse return error.NeverMet) == .met);
+        }
+
+        // The helper dies, and another call starts the next one first.
+        _ = c.close(peer);
+        peer = -1;
+        e.pumpOnce(0);
+        try webdrive.testConnect(e, &peer);
+        it.next_poll_ms = 0;
+        try step(&job, &it, e, ar);
+        try t.expectEqual(Phase.done, it.phase);
+        try t.expectEqual(webfetch.Status.failed, it.row.status);
+        try t.expectEqualStrings(webdrive.LOST_IN_CALL_MSG, it.row.@"error".?);
+    }
 }

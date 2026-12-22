@@ -2876,6 +2876,13 @@ pub const WebFace = struct {
         self.setStatus(reason, retryable);
     }
 
+    /// Why this page's own helper is gone, null while it runs or starts.
+    /// Nothing restarts it by itself, so a caller that waits for the page
+    /// must hear it.
+    pub fn helperLost(self: *const WebFace) ?[]const u8 {
+        return if (self.cl.state == .unavailable) self.cl.reason else null;
+    }
+
     /// The helper behind an attached view is gone: say which kind.
     fn onAttachedLost(self: *WebFace) void {
         if (self.observed) {

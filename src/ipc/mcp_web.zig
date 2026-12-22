@@ -1191,6 +1191,11 @@ pub const View = struct {
     /// dismissed it (nobody to choose an account). Cleared by the next
     /// started load.
     fedcm: ?FedcmState = null,
+    /// GUI only: why the helper this page lives in is gone. Its pane stays
+    /// open without a page until somebody reloads it, so a call that waits
+    /// on the page has nothing left to wait for. (A headless view goes with
+    /// its helper, `webdrive.Engine.tabEnded`.)
+    helper_lost: ?[]const u8 = null,
     /// The caller's label from `web_open label:` ("" = none).
     label: []const u8 = "",
     /// Headless: a person watches this tab (Watch / Take control); null
@@ -1256,6 +1261,17 @@ const Views = struct {
     views: []const View = &.{},
     helper: []const u8 = "",
     helper_reason: []const u8 = "",
+};
+
+/// The open tabs, or why the window did not list them. A headless engine
+/// always does.
+const Listing = union(enum) {
+    views: Views,
+    /// No answer this time: slow, cut off or unreadable. The next can be
+    /// fine, so this says nothing about any tab.
+    missed: Fail,
+    /// No answer will come: the window is gone, or it refuses.
+    gone: Fail,
 };
 
 /// One semantic request, backend-agnostic (string-keyed; each backend
@@ -1725,28 +1741,40 @@ fn pick(backend: mcp.Backend, handle: ?u32) error{WebGuiUnavailable}!Driver {
     return .{ .gui = backend };
 }
 
-fn listViews(drv: Driver, arena: std.mem.Allocator) !?Views {
+fn listViews(drv: Driver, arena: std.mem.Allocator) !Listing {
     switch (drv) {
         .gui => |backend| {
-            const resp = mcp.ipc(arena, backend, .{ .cmd = "web-list" }) catch return null;
+            const resp = mcp.ipc(arena, backend, .{ .cmd = "web-list" }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.NoGuiSocket => .{ .gone = fail(.unavailable, NO_WEB_BACKEND) },
+                // Nothing listens on the window's socket any more, its path
+                // is too long for a socket, or our own client left.
+                error.ConnectFailed, error.BadPath, error.PathTooLong, error.CallerGone => .{ .gone = try guiUnreachable(arena, err) },
+                // Everything else can pass. A window that died under the
+                // request refuses the next connection.
+                else => .{ .missed = try guiUnreachable(arena, err) },
+            };
             const parsed = std.json.parseFromSliceLeaky(struct {
-                ok: bool = false,
-                @"error": []const u8 = "",
+                ok: bool,
+                @"error": []const u8 = "no reason given",
                 views: []const View = &.{},
                 helper: []const u8 = "",
                 helper_reason: []const u8 = "",
-            }, arena, resp, .{ .ignore_unknown_fields = true }) catch return null;
-            if (!parsed.ok) return null;
+            }, arena, resp, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => .{ .missed = fail(.unavailable, try std.fmt.allocPrint(arena, "the sketerm GUI sent a tab list that cannot be read ({s})", .{@errorName(err)})) },
+            };
+            if (!parsed.ok) return .{ .gone = fail(.unavailable, try std.fmt.allocPrint(arena, "the sketerm GUI refused to list its tabs: {s}", .{parsed.@"error"})) };
             // A Watch viewer shows ANOTHER browser's tab: listing it made
             // it a handle this server "drove" while the GUI did nothing.
             var own: std.ArrayList(View) = .empty;
             for (parsed.views) |v| if (!v.observed) try own.append(arena, v);
             try annotate(arena, .gui, own.items);
-            return Views{
+            return .{ .views = .{
                 .views = own.items,
                 .helper = parsed.helper,
                 .helper_reason = parsed.helper_reason,
-            };
+            } };
         },
         .headless => |e| {
             // Views live per ENGINE and one engine is one route, so the
@@ -1764,11 +1792,11 @@ fn listViews(drv: Driver, arena: std.mem.Allocator) !?Views {
             // An engine outside the table (unit tests build one by hand).
             if (!listed) try appendEngineViews(arena, e, &out, true);
             try annotate(arena, .headless, out.items);
-            return Views{
+            return .{ .views = .{
                 .views = out.items,
                 .helper = @tagName(e.state),
                 .helper_reason = e.reason,
-            };
+            } };
         },
     }
 }
@@ -1874,6 +1902,55 @@ pub fn viewRecord(arena: std.mem.Allocator, e: *webdrive.Engine, v: *const webdr
     };
 }
 
+const TAB_CLOSED = "the tab was closed while this call was waiting on it";
+
+/// What a waiting call sees when it looks at its tab: the tab, no answer
+/// this time, or that nothing more will come from it. A call may look
+/// again after `missed`, and answers with it once its budget is over: a
+/// tab it saw earlier is no answer to what it waits for.
+const Look = union(enum) { view: View, missed: Fail, gone: Fail };
+
+/// `listing` is a fresh `listViews`. A caller that waits on a headless tab
+/// goes through `Pending` (web_fetch asks `Engine.tabEnded` itself), which
+/// tells a dead helper from a closed tab: here both are a missing view.
+fn lookAt(drv: Driver, arena: std.mem.Allocator, listing: Listing, pane: u32) !Look {
+    const vs = switch (listing) {
+        .views => |v| v,
+        .missed => |f| return .{ .missed = try unseen(arena, f, pane) },
+        .gone => |f| return .{ .gone = try unseen(arena, f, pane) },
+    };
+    const v = viewFor(vs, pane) orelse unlisted: {
+        // A fetch waits on a background tab, which no listing names.
+        if (drv == .headless) if (drv.headless.findView(pane)) |own|
+            break :unlisted try viewRecord(arena, drv.headless, own, false);
+        return .{ .gone = fail(.not_found, TAB_CLOSED) };
+    };
+    if (v.helper_lost) |why| return .{ .gone = fail(.unavailable, try std.fmt.allocPrint(
+        arena,
+        "pane {d} shows no page: {s} (web_navigate with this pane and a url starts the browser again)",
+        .{ pane, why },
+    )) };
+    return .{ .view = v };
+}
+
+/// The answer of a call whose window did not list the tab it waits on.
+fn unseen(arena: std.mem.Allocator, why: Fail, pane: u32) !Fail {
+    return fail(why.code, try std.fmt.allocPrint(arena, "{s}; what became of pane {d}, and of a navigation in it, is unknown", .{ why.text, pane }));
+}
+
+/// What a waiting call answers when its headless tab ended under it.
+pub fn endedFail(arena: std.mem.Allocator, e: *webdrive.Engine, end: webdrive.TabEnd) !Fail {
+    return switch (end) {
+        .closed => fail(.not_found, TAB_CLOSED),
+        // Until the next helper starts the engine still holds this one's
+        // exit status and stderr; after that they are the next one's.
+        .helper_stopped => if (e.state == .unavailable)
+            try headlessFail(arena, e, error.Unavailable)
+        else
+            fail(.unavailable, webdrive.LOST_IN_CALL_MSG),
+    };
+}
+
 fn viewFor(views: Views, handle: ?u32) ?View {
     if (views.views.len == 0) return null;
     if (handle) |p| {
@@ -1903,12 +1980,15 @@ const Target = union(enum) { view: View, err: []const u8 };
 /// sibling sub-agent on the same server) touched last, so acting on it
 /// would be a guess. The refusal lists the tabs to choose from. The
 /// resolved tab counts as used (`webtabs` idle clock).
-fn resolveTarget(drv: Driver, arena: std.mem.Allocator, views: ?Views, handle: ?u32) !Target {
-    const vs = views orelse return .{ .err = try helperErr(drv, arena, views) };
+fn resolveTarget(drv: Driver, arena: std.mem.Allocator, listing: Listing, handle: ?u32) !Target {
+    const vs = switch (listing) {
+        .views => |v| v,
+        .missed, .gone => |f| return .{ .err = try failRes(arena, f) },
+    };
     const view: View = if (handle) |h|
-        viewFor(vs, h) orelse return .{ .err = try missingTarget(drv, arena, views, h) }
+        viewFor(vs, h) orelse return .{ .err = try missingTarget(drv, arena, vs, h) }
     else blk: {
-        if (vs.views.len == 0) return .{ .err = try helperErr(drv, arena, views) };
+        if (vs.views.len == 0) return .{ .err = try helperErr(drv, arena, vs) };
         var handles: [64]u32 = undefined;
         var n: usize = 0;
         for (vs.views) |v| {
@@ -1926,7 +2006,7 @@ fn resolveTarget(drv: Driver, arena: std.mem.Allocator, views: ?Views, handle: ?
 
 /// A named tab that is not open: closed by the idle sweep (said, with
 /// what it was), or simply unknown.
-fn missingTarget(drv: Driver, arena: std.mem.Allocator, views: ?Views, handle: u32) ![]const u8 {
+fn missingTarget(drv: Driver, arena: std.mem.Allocator, vs: Views, handle: u32) ![]const u8 {
     if (drv == .headless) {
         if (g_tabs.closedRecord(handle)) |rec| return mcp.errRes(arena, .not_found, try std.fmt.allocPrint(
             arena,
@@ -1941,7 +2021,7 @@ fn missingTarget(drv: Driver, arena: std.mem.Allocator, views: ?Views, handle: u
             },
         ));
     }
-    return helperErr(drv, arena, views);
+    return helperErr(drv, arena, vs);
 }
 
 /// One open tab as the `target_required` refusal lists it. Only the
@@ -3035,7 +3115,7 @@ pub fn navWaitReport(w: NavWait, out: WaitOutcome, view: View, elapsed_ms: i64) 
             report.detail = n.msg;
             v = n.view;
         },
-        .err => |f| report.detail = f.text,
+        .err, .gone => |f| report.detail = f.text,
     }
     report.elapsed_ms = elapsed_ms;
     return .{ .report = report, .view = v };
@@ -3486,7 +3566,12 @@ fn settleAndDelta(drv: Driver, arena: std.mem.Allocator, view: View, args: std.j
     while (true) {
         drv.sleep(100);
         waited += 100;
-        const vs1 = (try listViews(drv, arena)) orelse break;
+        const vs1 = switch (try listViews(drv, arena)) {
+            .views => |v| v,
+            // A navigation can be under way unseen.
+            .missed => if (drv.now() < churn_deadline) continue else break,
+            .gone => break,
+        };
         const cur = viewFor(vs1, view.pane) orelse break;
         if (cur.loading or cur.load_seq != pre_seq) {
             nav_hard = true;
@@ -3513,7 +3598,11 @@ fn settleAndDelta(drv: Driver, arena: std.mem.Allocator, view: View, args: std.j
         const deadline = drv.now() + @min(timeoutOf(args, DEFAULT_TIMEOUT_MS), 10_000);
         while (drv.now() < deadline) {
             drv.sleep(100);
-            const vs1 = (try listViews(drv, arena)) orelse break;
+            const vs1 = switch (try listViews(drv, arena)) {
+                .views => |v| v,
+                .missed => continue,
+                .gone => break,
+            };
             const cur = viewFor(vs1, view.pane) orelse break;
             if (!cur.loading and cur.load_seq != pre_seq) break;
         }
@@ -3544,11 +3633,17 @@ fn settleAndDelta(drv: Driver, arena: std.mem.Allocator, view: View, args: std.j
             }
         },
     }
-    if (try listViews(drv, arena)) |vs2| {
-        if (viewFor(vs2, view.pane)) |a| {
+    switch (try listViews(drv, arena)) {
+        .views => |vs2| if (viewFor(vs2, view.pane)) |a| {
             if (!std.mem.eql(u8, a.url, view.url)) after.navigated_to = a.url;
             after.loading_after = a.loading;
-        }
+        },
+        // No `navigated_to` reads as "it stayed", which nobody saw.
+        .missed, .gone => |f| after.note = try std.fmt.allocPrint(arena, "{s}{s}{s}; whether the page moved to another url is unknown", .{
+            after.note orelse "",
+            if (after.note != null) "; " else "",
+            f.text,
+        }),
     }
     after.file_chooser = switch (drv) {
         .gui => false,
@@ -4732,29 +4827,26 @@ pub fn timeoutOf(args: std.json.Value, fallback: i64) i64 {
     return @min(@max(t, 100), mcp.WAIT_CAP_MS);
 }
 
-fn helperErr(drv: Driver, arena: std.mem.Allocator, views: ?Views) ![]const u8 {
-    if (views) |v| {
-        if (v.views.len == 0) {
-            return mcp.errRes(arena, .not_found, switch (drv) {
-                .gui => "no web view is open in the sketerm GUI. web_open makes one (the GUI must be running, and the sketerm-webengine helper installed).",
-                .headless => "no web view is open. web_open makes one (headless: this MCP server runs its own sketerm-webengine, no GUI needed).",
-            });
-        }
-        if (!std.mem.eql(u8, v.helper, "ready") and !std.mem.eql(u8, v.helper, "idle")) {
-            return mcp.errRes(arena, .unavailable, try std.fmt.allocPrint(
-                arena,
-                "the browser helper is not connected ({s}): {s}",
-                .{ v.helper, v.helper_reason },
-            ));
-        }
-        return mcp.errRes(arena, .not_found, "no web view with that id (web_tabs lists them; web_open makes one)");
+/// A web call under --shared with no GUI, or a server without a headless
+/// browser.
+const NO_WEB_BACKEND = "the web backends are unavailable: no sketerm GUI control socket is attached and this server has no headless browser configured. In the DEFAULT isolated mode web tools run headlessly without any GUI; under --shared they need the GUI running (or pass --socket), and under the web_gui grant they find or start one.";
+
+/// Why the tab a call means is not in `vs`.
+fn helperErr(drv: Driver, arena: std.mem.Allocator, vs: Views) ![]const u8 {
+    if (vs.views.len == 0) {
+        return mcp.errRes(arena, .not_found, switch (drv) {
+            .gui => "no web view is open in the sketerm GUI. web_open makes one (the GUI must be running, and the sketerm-webengine helper installed).",
+            .headless => "no web view is open. web_open makes one (headless: this MCP server runs its own sketerm-webengine, no GUI needed).",
+        });
     }
-    return mcp.errRes(arena, .unavailable, switch (drv) {
-        .gui =>
-        \\the web backends are unavailable: no sketerm GUI control socket is attached and this server has no headless browser configured. In the DEFAULT isolated mode web tools run headlessly without any GUI; under --shared they need the GUI running (or pass --socket), and under the web_gui grant they find or start one.
-        ,
-        .headless => "the headless browser backend failed to initialize",
-    });
+    if (!std.mem.eql(u8, vs.helper, "ready") and !std.mem.eql(u8, vs.helper, "idle")) {
+        return mcp.errRes(arena, .unavailable, try std.fmt.allocPrint(
+            arena,
+            "the browser helper is not connected ({s}): {s}",
+            .{ vs.helper, vs.helper_reason },
+        ));
+    }
+    return mcp.errRes(arena, .not_found, "no web view with that id (web_tabs lists them; web_open makes one)");
 }
 
 /// The fail-closed answer under the web_gui grant: the reason the
@@ -4823,7 +4915,12 @@ pub fn webTool(arena: std.mem.Allocator, backend: mcp.Backend, name: []const u8,
 
 /// Hand a waiting call's rest to `pend`; the reply text is the Pending's.
 fn deferTo(pend: *?Pending, drv: Driver, pane: u32, run: Pending.Run) []const u8 {
-    pend.* = .{ .drv = drv, .pane = pane, .run = run };
+    pend.* = .{
+        .drv = drv,
+        .pane = pane,
+        .tab = if (drv == .headless) drv.headless.waitOn(pane) else null,
+        .run = run,
+    };
     return "";
 }
 
@@ -4880,12 +4977,12 @@ fn webBody(
     };
 
     var drv = pick(backend, handle_u) catch return webGuiUnavailable(arena);
-    const views = try listViews(drv, arena);
+    const listing = try listViews(drv, arena);
 
-    if (eql(u8, name, "web_tabs")) {
-        const v = views orelse return helperErr(drv, arena, views);
-        return tabsResult(arena, drv.mode(), v);
-    }
+    if (eql(u8, name, "web_tabs")) return switch (listing) {
+        .views => |vs| tabsResult(arena, drv.mode(), vs),
+        .missed, .gone => |f| failRes(arena, f),
+    };
 
     if (eql(u8, name, "web_open")) {
         const max_fps: ?u16 = switch (try parseMaxFps(arena, args)) {
@@ -5049,9 +5146,8 @@ fn webBody(
                 .wanted_blank = if (url) |u| isBlankDoc(u) else true,
                 .v = .{ .pane = new_handle },
                 .settled = url == null,
-                // How many views exist now that this one does: the polled
-                // list when it answered, else the pre-open count plus this.
-                .open_views = (if (views) |vs| vs.views.len else 0) + 1,
+                // Every look sets it.
+                .open_views = 0,
             },
         });
     }
@@ -5060,20 +5156,24 @@ fn webBody(
     // is about to remove), and the profile tools work with zero views —
     // both therefore sit ABOVE the "addresses an existing view" cut.
     if (eql(u8, name, "web_close")) {
-        if (mcp.argStr(args, "label")) |label| {
-            if (handle_u != null) return mcp.errRes(arena, .invalid_args, "web_close takes 'pane' (one tab) or 'label' (every tab carrying it), not both");
-            return closeByLabelTool(drv, arena, views, label);
-        }
-        return closeTool(drv, arena, views, handle_u);
+        const label = mcp.argStr(args, "label");
+        if (label != null and handle_u != null)
+            return mcp.errRes(arena, .invalid_args, "web_close takes 'pane' (one tab) or 'label' (every tab carrying it), not both");
+        const vs = switch (listing) {
+            .views => |v| v,
+            .missed, .gone => |f| return failRes(arena, f),
+        };
+        if (label) |l| return closeByLabelTool(drv, arena, vs, l);
+        return closeTool(drv, arena, vs, handle_u);
     }
     if (eql(u8, name, "web_profiles")) return profilesTool(drv, arena);
     if (eql(u8, name, "web_profile_reset")) return profileResetTool(drv, arena, args);
     if (eql(u8, name, "web_profile_save")) return profileSaveTool(drv, arena, args);
-    if (eql(u8, name, "web_policy")) return policyTool(drv, arena, args, views, handle_u);
-    if (eql(u8, name, "web_policy_set")) return policySetTool(drv, arena, args, views, handle_u);
+    if (eql(u8, name, "web_policy")) return policyTool(drv, arena, args, listing, handle_u);
+    if (eql(u8, name, "web_policy_set")) return policySetTool(drv, arena, args, listing, handle_u);
 
     // Everything below addresses an existing view.
-    const view = switch (try resolveTarget(drv, arena, views, handle_u)) {
+    const view = switch (try resolveTarget(drv, arena, listing, handle_u)) {
         .err => |e| return e,
         .view => |v| v,
     };
@@ -5550,16 +5650,34 @@ pub const Pending = struct {
     drv: Driver,
     /// The tab it works on.
     pane: u32,
+    /// Headless: that tab and the helper it lives in. A GUI tab outlives
+    /// its helper, and each look at it says so (`lookAt`).
+    tab: ?webdrive.WaitedTab,
     run: Run,
 
     pub const Run = union(enum) { open: OpenRun, navigate: NavigateRun, wait: WaitRun, eval: EvalRun };
 
     /// One step; null while it still waits. Allocates in `arena`, which
     /// must outlive the whole call.
+    ///
+    /// A tab that ended answers here, whatever the call waits for and in
+    /// every phase: no look of its own could tell a page that never comes
+    /// from a slow one. It is asked again after the step, because a step
+    /// talks to the helper more than once and the helper can die in
+    /// between; a step that closed its tab itself has said why.
     pub fn step(self: *Pending, arena: std.mem.Allocator) !?[]const u8 {
-        return switch (self.run) {
+        if (self.ended()) |end| return try failRes(arena, try endedFail(arena, self.drv.headless, end));
+        const reply = try switch (self.run) {
             inline else => |*r| r.step(self.drv, arena),
         };
+        if (self.ended()) |end| if (reply == null or end == .helper_stopped)
+            return try failRes(arena, try endedFail(arena, self.drv.headless, end));
+        return reply;
+    }
+
+    fn ended(self: *const Pending) ?webdrive.TabEnd {
+        const tab = self.tab orelse return null;
+        return self.drv.headless.tabEnded(tab);
     }
 
     /// How long until the next step has something to do.
@@ -5578,7 +5696,26 @@ pub const Pending = struct {
     }
 };
 
-const SettleStep = union(enum) { more, done, reply: []const u8 };
+/// One look of a call that settles on a page; `missed`: the window did not
+/// answer it.
+const SettleStep = union(enum) {
+    more,
+    done,
+    missed: Fail,
+    reply: []const u8,
+
+    /// What the call does next. Its budget may end on a page still loading,
+    /// never on one it could not see: the view it holds is then an earlier
+    /// one, for `web_navigate` the page before the navigation.
+    fn next(self: SettleStep, arena: std.mem.Allocator, in_time: bool) !union(enum) { again, settled, reply: []const u8 } {
+        return switch (self) {
+            .more => if (in_time) .again else .settled,
+            .done => .settled,
+            .missed => |f| if (in_time) .again else .{ .reply = try failRes(arena, f) },
+            .reply => |r| .{ .reply = r },
+        };
+    }
+};
 
 /// `web_open` once its tab exists: settle on the navigation it asked
 /// for, the optional `wait`, the navigation fact, the first snapshot.
@@ -5610,16 +5747,13 @@ const OpenRun = struct {
     fn step(self: *OpenRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
         if (drv.now() < self.due) return null;
         switch (self.phase) {
-            .settle => {
-                if (drv.now() < self.deadline) switch (try self.settleOnce(drv, arena)) {
-                    .more => {
-                        self.due = drv.now() + 100;
-                        return null;
-                    },
-                    .done => {},
-                    .reply => |r| return r,
-                };
-                return self.afterSettle(drv, arena);
+            .settle => switch (try (try self.settleOnce(drv, arena)).next(arena, drv.now() < self.deadline)) {
+                .again => {
+                    self.due = drv.now() + 100;
+                    return null;
+                },
+                .settled => return self.afterSettle(drv, arena),
+                .reply => |r| return r,
             },
             .wait => {
                 const p = &self.probe.?;
@@ -5631,6 +5765,7 @@ const OpenRun = struct {
                     break :blk try p.expired(arena);
                 };
                 self.probe = null;
+                if (o == .gone) return try failRes(arena, o.gone);
                 self.applyWait(o, drv.now() - self.wait_t0);
                 return self.finish(drv, arena);
             },
@@ -5663,11 +5798,13 @@ const OpenRun = struct {
     /// document a create-then-navigate mints, and web_open then returned
     /// a first snapshot of a blank page.
     fn settleOnce(self: *OpenRun, drv: Driver, arena: std.mem.Allocator) !SettleStep {
-        if (self.due != 0 and drv == .headless and drv.headless.state == .unavailable)
-            return .{ .reply = try failRes(arena, try headlessFail(arena, drv.headless, error.Unavailable)) };
-        const vs = (try listViews(drv, arena)) orelse return .more;
-        self.open_views = vs.views.len;
-        const found = viewFor(vs, self.new_handle) orelse return .more;
+        const listing = try listViews(drv, arena);
+        if (listing == .views) self.open_views = listing.views.views.len;
+        const found = switch (try lookAt(drv, arena, listing, self.new_handle)) {
+            .view => |v| v,
+            .missed => |f| return .{ .missed = f },
+            .gone => |f| return .{ .reply = try failRes(arena, f) },
+        };
         self.v = found;
         // The helper refused the identity context. There is no ack for
         // context_create, so this event is the ONLY way that failure
@@ -5823,14 +5960,14 @@ const NavigateRun = struct {
         if (drv.now() < self.due) return null;
         switch (self.phase) {
             .settle => {
-                if (drv.now() < self.deadline) switch (try self.settleOnce(drv, arena)) {
-                    .more => {
+                switch (try (try self.settleOnce(drv, arena)).next(arena, drv.now() < self.deadline)) {
+                    .again => {
                         self.due = drv.now() + 100;
                         return null;
                     },
-                    .done => {},
+                    .settled => {},
                     .reply => |r| return r,
-                };
+                }
                 if (self.nav_wait) |w| if (self.navigates and self.settled.loadBlocked()) {
                     self.post.wait = notWaited(w);
                 } else {
@@ -5857,6 +5994,7 @@ const NavigateRun = struct {
                     break :blk try p.expired(arena);
                 };
                 self.probe = null;
+                if (o == .gone) return try failRes(arena, o.gone);
                 self.applyWait(o, drv.now() - self.wait_t0);
                 return self.finish(drv, arena);
             },
@@ -5883,8 +6021,11 @@ const NavigateRun = struct {
     /// polls, and a navigation to the url the view already showed then
     /// waited out the whole budget.
     fn settleOnce(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator) !SettleStep {
-        const now = (try listViews(drv, arena)) orelse return .done;
-        const found = viewFor(now, self.view.pane) orelse return .done;
+        const found = switch (try lookAt(drv, arena, try listViews(drv, arena), self.view.pane)) {
+            .view => |v| v,
+            .missed => |f| return .{ .missed = f },
+            .gone => |f| return .{ .reply = try failRes(arena, f) },
+        };
         self.settled = found;
         if (found.loadBlocked()) return .done;
         if (drv == .headless and downloadSince(drv.headless, self.view.pane, self.nav_started)) return .done;
@@ -5967,7 +6108,7 @@ fn waitReply(drv: Driver, arena: std.mem.Allocator, o: WaitOutcome, what_s: []co
     return switch (o) {
         .met => |m| waitResult(arena, drv.mode(), m.view, what_s, arg, m.detail),
         .not_met => |n| mcp.errRes(arena, n.code, n.msg),
-        .err => |f| failRes(arena, f),
+        .err, .gone => |f| failRes(arena, f),
     };
 }
 
@@ -6191,12 +6332,12 @@ pub fn capturePng(drv: Driver, arena: std.mem.Allocator, view: View, timeout: i6
 /// browser (`web-close`); only the pane's last page takes the pane with
 /// it. A GUI that predates the verb answers "unknown command" and gets
 /// the old whole-pane close instead, which is all it can do.
-fn closeTool(drv: Driver, arena: std.mem.Allocator, views: ?Views, handle: ?u32) ![]const u8 {
-    const view = switch (try resolveTarget(drv, arena, views, handle)) {
+fn closeTool(drv: Driver, arena: std.mem.Allocator, vs: Views, handle: ?u32) ![]const u8 {
+    const view = switch (try resolveTarget(drv, arena, .{ .views = vs }, handle)) {
         .err => |r| return r,
         .view => |v| v,
     };
-    const remaining = if (views) |vs| distinctHandles(vs) -| 1 else 0;
+    const remaining = distinctHandles(vs) -| 1;
     switch (try closeOne(drv, arena, view)) {
         .err => |f| return failRes(arena, f),
         .closed => |pane_closed| switch (drv) {
@@ -6212,20 +6353,25 @@ fn closeTool(drv: Driver, arena: std.mem.Allocator, views: ?Views, handle: ?u32)
 /// `web_close label:` closes every tab carrying that label, and only
 /// those: how a caller that labelled its tabs cleans up after itself
 /// without touching a sibling's.
-fn closeByLabelTool(drv: Driver, arena: std.mem.Allocator, views: ?Views, label: []const u8) ![]const u8 {
-    const vs = views orelse return helperErr(drv, arena, views);
+fn closeByLabelTool(drv: Driver, arena: std.mem.Allocator, vs: Views, label: []const u8) ![]const u8 {
     var closed: std.ArrayList(View) = .empty;
+    var panes_closed: usize = 0;
     for (vs.views) |v| {
         if (!std.mem.eql(u8, v.label, label)) continue;
         // A GUI pane's pages share one handle; each labelled page is its
         // own close (`web-close` names the page).
         switch (try closeOne(drv, arena, v)) {
             .err => |f| return failRes(arena, f),
-            .closed => try closed.append(arena, v),
+            .closed => |pane_closed| {
+                try closed.append(arena, v);
+                if (pane_closed) panes_closed += 1;
+            },
         }
     }
     const left = switch (drv) {
-        .gui => if (try listViews(drv, arena)) |now| distinctHandles(now) else 0,
+        // Counted, not listed again: a pane that is closing can still be
+        // in a new listing.
+        .gui => distinctHandles(vs) -| panes_closed,
         .headless => totalHeadlessViews(),
     };
     var res = mcp.Res.init(arena);
@@ -6686,7 +6832,7 @@ fn policyGate(arena: std.mem.Allocator, v: View) !?Fail {
 
 /// `web_policy`: report a live view's policy + accounting, or a
 /// profile's session default.
-fn policyTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, views: ?Views, handle: ?u32) ![]const u8 {
+fn policyTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, listing: Listing, handle: ?u32) ![]const u8 {
     const e = switch (drv) {
         .gui => return mcp.errRes(arena, .unavailable, GUI_POLICY_REFUSAL),
         .headless => |eng| eng,
@@ -6704,7 +6850,7 @@ fn policyTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, views
         try res.textf("profile '{s}' session-default policy (in-memory; applied by web_open profile:\"{s}\" when no explicit policy rides the call)", .{ name, name });
         return res.finish();
     }
-    const listed = switch (try resolveTarget(drv, arena, views, handle)) {
+    const listed = switch (try resolveTarget(drv, arena, listing, handle)) {
         .err => |r| return r,
         .view => |v| v,
     };
@@ -6847,7 +6993,7 @@ fn policyViewResult(arena: std.mem.Allocator, listed: View, fresh: *const webdri
 
 /// `web_policy_set`: register a profile session default, or TIGHTEN a
 /// live view's policy.
-fn policySetTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, views: ?Views, handle: ?u32) ![]const u8 {
+fn policySetTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, listing: Listing, handle: ?u32) ![]const u8 {
     const e = switch (drv) {
         .gui => return mcp.errRes(arena, .unavailable, GUI_POLICY_REFUSAL),
         .headless => |eng| eng,
@@ -6872,7 +7018,7 @@ fn policySetTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, vi
         try res.textf("registered the session-default policy for profile '{s}' (in-memory: it lasts until this MCP server exits, deliberately — a durable copy could be silently lost by a store rebuild)", .{name});
         return res.finish();
     }
-    const view = switch (try resolveTarget(drv, arena, views, handle)) {
+    const view = switch (try resolveTarget(drv, arena, listing, handle)) {
         .err => |r| return r,
         .view => |v| v,
     };
@@ -6889,7 +7035,8 @@ fn policySetTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, vi
             .{try joinNames(arena, report.ignored[0..report.n_ignored])},
         ));
     }
-    const fresh = e_view.findView(view.pane) orelse return helperErr(drv, arena, views);
+    const fresh = e_view.findView(view.pane) orelse
+        return failRes(arena, try headlessFail(arena, e_view, if (e_view.state == .unavailable) error.Unavailable else error.NoView));
     var res = mcp.Res.init(arena);
     try head(&res, arena, .headless, view);
     try res.fact("policy_serial", fresh.pol_serial);
@@ -8898,6 +9045,9 @@ pub const WaitOutcome = union(enum) {
     /// is what `web_wait` reports it as.
     not_met: struct { view: View, code: mcp.ErrCode, msg: []const u8 },
     err: Fail,
+    /// The tab or its window is gone, or did not answer the last look: a
+    /// call this wait is only a part of ends with it too.
+    gone: Fail,
 };
 
 /// THE wait, checked one poll at a time: `step` until it answers or
@@ -8930,6 +9080,8 @@ pub const WaitProbe = struct {
     eval_failed: []const u8 = "",
     /// selector: the probe's eval, while the page has not answered it.
     flight: ?OpFlight = null,
+    /// load, title: the newest look, when the window did not answer it.
+    unseen: ?Fail = null,
 
     /// How long to wait before the next `step`: a probe in flight is
     /// looked at again soon, a fresh one after the poll interval.
@@ -8985,8 +9137,11 @@ pub const WaitProbe = struct {
         const view = self.view;
         const arg = self.arg;
         switch (self.what) {
-            .load, .title => if (try listViews(drv, arena)) |vs| {
-                if (viewFor(vs, view.pane)) |v| {
+            .load, .title => switch (try lookAt(drv, arena, try listViews(drv, arena), view.pane)) {
+                .gone => |f| return .{ .gone = f },
+                .missed => |f| self.unseen = f,
+                .view => |v| {
+                    self.unseen = null;
                     self.last = v;
                     if (self.what == .load) {
                         // A load that cannot arrive is an error now,
@@ -9007,7 +9162,7 @@ pub const WaitProbe = struct {
                     } else if (std.mem.indexOf(u8, v.title, arg) != null) {
                         return .{ .met = .{ .view = v, .detail = "the title contains the text" } };
                     }
-                }
+                },
             },
             .text => switch (try runOp(drv, arena, view.pane, .{
                 .op = "query",
@@ -9067,9 +9222,10 @@ pub const WaitProbe = struct {
                         }
                         switch (selectorVerdict(arena, r.payload)) {
                             .match => {
-                                if (try listViews(drv, arena)) |vs| if (viewFor(vs, view.pane)) |v| {
-                                    self.last = v;
-                                };
+                                switch (try lookAt(drv, arena, try listViews(drv, arena), view.pane)) {
+                                    .view => |v| self.last = v,
+                                    .missed, .gone => {},
+                                }
                                 return .{ .met = .{ .view = self.last, .detail = "an element matches the selector" } };
                             },
                             .invalid => |why| return .{ .not_met = .{ .view = self.last, .code = .invalid_args, .msg = try std.fmt.allocPrint(arena, "\"{s}\" is not a valid CSS selector: {s}", .{ arg, firstLine(why, 300) }) } },
@@ -9102,6 +9258,7 @@ pub const WaitProbe = struct {
     /// to re-read to notice.
     pub fn expired(self: *WaitProbe, arena: std.mem.Allocator) !WaitOutcome {
         self.abandon();
+        if (self.unseen) |f| return .{ .gone = f };
         const drv = self.drv;
         const what_s = @tagName(self.what);
         const arg = self.arg;
@@ -9339,14 +9496,14 @@ test "a call naming no tab is refused while several are open, listing them" {
         .{ .pane = 5, .view = 50, .url = "https://a.test/" },
         .{ .pane = 5, .view = 51, .url = "https://b.test/", .active = true },
     }, .helper = "ready" };
-    const same = try resolveTarget(drv, arena, one_pane, null);
+    const same = try resolveTarget(drv, arena, .{ .views = one_pane }, null);
     try t.expectEqual(@as(u32, 51), same.view.view);
 
     const two: Views = .{ .views = &.{
         .{ .pane = 5, .url = "https://a.test/", .title = "A", .label = "scan-a" },
         .{ .pane = 9, .url = "https://b.test/", .title = "B" },
     }, .helper = "ready" };
-    const refused = try resolveTarget(drv, arena, two, null);
+    const refused = try resolveTarget(drv, arena, .{ .views = two }, null);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, refused.err, .{});
     try t.expect(parsed.object.get("isError").?.bool);
     const err = parsed.object.get("structuredContent").?.object.get("error").?.object;
@@ -9363,10 +9520,10 @@ test "a call naming no tab is refused while several are open, listing them" {
     try t.expect(std.mem.indexOfScalar(u8, refused.err, '\n') == null);
 
     // Naming one always works, whatever else is open.
-    const named = try resolveTarget(drv, arena, two, 9);
+    const named = try resolveTarget(drv, arena, .{ .views = two }, 9);
     try t.expectEqualStrings("https://b.test/", named.view.url);
     // A name that is not open is not_found, never a fallback.
-    const missing = try resolveTarget(drv, arena, two, 77);
+    const missing = try resolveTarget(drv, arena, .{ .views = two }, 77);
     try t.expect(std.mem.indexOf(u8, missing.err, "\"not_found\"") != null);
 }
 
@@ -9378,7 +9535,7 @@ test "an idle-closed tab is named as such when a late call addresses it" {
     defer g_tabs.deinit(tabs_alloc);
     g_tabs.noteClosed(424242, "scan-a", "https://a.test/", 61_000, 5);
     var engine = webdrive.Engine{ .gpa = arena, .dir = @constCast(""), .client_name = @constCast("") };
-    const out = try resolveTarget(.{ .headless = &engine }, arena, .{ .views = &.{.{ .pane = 1, .url = "x" }}, .helper = "ready" }, 424242);
+    const out = try resolveTarget(.{ .headless = &engine }, arena, .{ .views = .{ .views = &.{.{ .pane = 1, .url = "x" }}, .helper = "ready" } }, 424242);
     try t.expect(std.mem.indexOf(u8, out.err, "closed automatically after 61s") != null);
     try t.expect(std.mem.indexOf(u8, out.err, "[scan-a]") != null);
 }
@@ -9500,6 +9657,164 @@ test "web_navigate to a refused document answers at once, and never with the pag
     try t.expect(!sc.get("wait").?.object.get("met").?.bool);
     try t.expectEqualStrings(NOT_SNAPSHOTTED, sc.get("snapshot_error").?.string);
     try t.expect(sc.get("document") == null);
+}
+
+test "a waiting call whose helper died answers at once, also when another call already started the next one" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = std.testing;
+    configureHeadless(t.allocator, "/tmp/sketerm-lost-in-call-test", null, null, null, false);
+    defer {
+        shutdownHeadless();
+        g_headless_alloc = null;
+        g_headless_dir = null;
+    }
+    const e = headlessEngine().?;
+    // No profile store: nothing here may touch the user's.
+    e.store_tried = true;
+    var peer: c_int = -1;
+    defer if (peer >= 0) {
+        _ = @import("../c.zig").c.close(peer);
+    };
+    var none = ScriptedBackend{ .allocator = t.allocator, .responses = &.{} };
+    defer none.deinit();
+
+    const Case = struct { tool: []const u8, args: []const u8 };
+    for ([_]Case{
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\"" },
+        .{ .tool = "web_navigate", .args = "{\"url\":\"https://slow.test/\"" },
+        .{ .tool = "web_wait", .args = "{\"for\":\"load\"" },
+        .{ .tool = "web_wait", .args = "{\"for\":\"title\",\"arg\":\"never\"" },
+        .{ .tool = "web_wait", .args = "{\"for\":\"selector\",\"arg\":\"#never\"" },
+        .{ .tool = "web_eval", .args = "{\"code\":\"1\"" },
+    }) |case| {
+        // Who looks first after the helper died: the waiting call, or
+        // another call, which finds no helper and starts the next one.
+        for ([_]bool{ false, true }) |replaced| {
+            errdefer std.debug.print("{s} {s}, replaced={}\n", .{ case.tool, case.args, replaced });
+            try webdrive.testConnect(e, &peer);
+            const args = if (std.mem.eql(u8, case.tool, "web_open")) try std.fmt.allocPrint(arena, "{s}}}", .{case.args}) else blk: {
+                const v = try e.openView("https://site.test/", 800, 600);
+                v.loading = true;
+                break :blk try std.fmt.allocPrint(arena, "{s},\"pane\":{d}}}", .{ case.args, v.id });
+            };
+            var call = (try webCall(arena, none.backend(), case.tool, try jsonArgs(arena, args))).pending;
+            try t.expect(try call.step(arena) == null);
+
+            _ = @import("../c.zig").c.close(peer);
+            peer = -1;
+            pumpEngines();
+            try t.expect(e.state == .unavailable);
+            if (replaced) try webdrive.testConnect(e, &peer);
+
+            // Its next look is due.
+            switch (call.run) {
+                inline else => |*r| r.due = 1,
+            }
+            const reply = (try call.step(arena)) orelse return error.StillWaiting;
+            const r = (try mcp.expectToolResultShape(arena, case.tool, reply)).object;
+            try t.expect(r.get("isError").?.bool);
+            const err = r.get("structuredContent").?.object.get("error").?.object;
+            try t.expectEqualStrings("unavailable", err.get("code").?.string);
+            try t.expect(std.mem.startsWith(u8, err.get("message").?.string, "the browser helper stopped"));
+        }
+    }
+
+    // A tab that closes by itself (a sign-in popup) ends the wait as well.
+    try webdrive.testConnect(e, &peer);
+    const popup = try e.openView("https://popup.test/", 800, 600);
+    var wait = (try webCall(arena, none.backend(), "web_wait", try jsonArgs(arena, try std.fmt.allocPrint(arena, "{{\"for\":\"title\",\"arg\":\"never\",\"pane\":{d}}}", .{popup.id})))).pending;
+    try t.expect(try wait.step(arena) == null);
+    e.closeView(popup.id);
+    const closed = (try wait.step(arena)) orelse return error.StillWaiting;
+    try t.expect(std.mem.indexOf(u8, closed, "\"code\":\"not_found\"") != null);
+    try t.expect(std.mem.indexOf(u8, closed, TAB_CLOSED) != null);
+}
+
+test "a GUI page that is gone, or a window that stops answering, ends the call that waits on it" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = std.testing;
+    const opened = "{\"ok\":true,\"pane\":7,\"view\":7}";
+    const loading = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://slow.test/\",\"loading\":true}]}";
+    const lost = "{\"ok\":true,\"helper\":\"unavailable\",\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://slow.test/\",\"loading\":true,\"helper_lost\":\"The browser helper stopped.\"}]}";
+    const gone = "{\"ok\":true,\"views\":[]}";
+    const before = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://before.test/\",\"load_seq\":1}]}";
+    const after = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://after.test/\",\"title\":\"After\",\"load_seq\":2}]}";
+    const cut = "{\"ok\":true,\"views\":[{\"pane\":7,\"vi";
+    const refused = "{\"ok\":false,\"error\":\"the window is closing\"}";
+    const no_log = "{\"ok\":false,\"error\":\"no log\"}";
+    const done = "{\"ok\":true}";
+    const token = "{\"ok\":true,\"token\":1}";
+    const acted = "{\"ok\":true,\"done\":true,\"result_ok\":true,\"payload\":\"clicked\"}";
+    const NAVIGATE = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":2000}";
+    const Case = struct {
+        tool: []const u8,
+        args: []const u8,
+        responses: []const []const u8,
+        /// What the window does after those; null: it is not asked again.
+        then: ?anyerror = null,
+        /// The error's code; null: the call succeeds.
+        code: ?[]const u8 = "unavailable",
+        says: []const u8,
+        /// The answer may still come, so the call waits out its 2 s.
+        waits: bool = false,
+
+        fn check(case: @This(), ar: std.mem.Allocator) !void {
+            var fake = @import("mcp_testkit.zig").FakeBackend{ .allocator = t.allocator, .responses = case.responses, .then = case.then orelse error.NoResponse };
+            defer fake.deinit();
+            const out = try webTool(ar, fake.backend(), case.tool, try jsonArgs(ar, case.args));
+            const r = (try mcp.expectToolResultShape(ar, case.tool, out)).object;
+            const failed = if (r.get("isError")) |v| v.bool else false;
+            const said = r.get("content").?.array.items[0].object.get("text").?.string;
+            errdefer std.debug.print("  {d} ms, {d} requests: {s}\n", .{ fake.clock_ms, fake.requests.items.len, said });
+            try t.expectEqual(case.code != null, failed);
+            if (case.code) |code|
+                try t.expectEqualStrings(code, r.get("structuredContent").?.object.get("error").?.object.get("code").?.string);
+            try t.expect(std.mem.indexOf(u8, said, case.says) != null);
+            if (case.waits) return t.expect(fake.clock_ms >= 2000 and fake.clock_ms < 2500);
+            // The look that showed it was the last one.
+            try t.expectEqual(case.responses.len + @intFromBool(case.then != null), fake.requests.items.len);
+            try t.expect(fake.clock_ms < 1000);
+        }
+    };
+    var failures: usize = 0;
+    for ([_]Case{
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\"}", .responses = &.{ gone, opened, loading, lost }, .says = "The browser helper stopped." },
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\"}", .responses = &.{ gone, opened, loading, gone }, .code = "not_found", .says = TAB_CLOSED },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"action\":\"reload\"}", .responses = &.{ loading, no_log, done, loading, lost }, .says = "The browser helper stopped." },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"load\"}", .responses = &.{ loading, loading, lost }, .says = "The browser helper stopped." },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"title\",\"arg\":\"never\"}", .responses = &.{ loading, loading, gone }, .code = "not_found", .says = TAB_CLOSED },
+        // The window is gone, or refuses: nothing more can come.
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\"}", .responses = &.{ gone, opened, loading }, .then = error.ConnectFailed, .says = "did not answer (ConnectFailed); what became of pane 7" },
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\"}", .responses = &.{ gone, opened, refused }, .says = "the window is closing; what became of pane 7" },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done }, .then = error.ConnectFailed, .says = "did not answer (ConnectFailed); what became of pane 7" },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done, refused }, .says = "the window is closing; what became of pane 7" },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"load\"}", .responses = &.{ loading, loading }, .then = error.ConnectFailed, .says = "did not answer (ConnectFailed); what became of pane 7" },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"title\",\"arg\":\"After\"}", .responses = &.{ loading, refused }, .says = "the window is closing; what became of pane 7" },
+        .{ .tool = "web_open", .args = "{\"url\":\"https://after.test/\",\"wait\":{\"for\":\"title\",\"arg\":\"never\"}}", .responses = &.{ gone, opened, after }, .then = error.ConnectFailed, .says = "did not answer (ConnectFailed); what became of pane 7" },
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"wait\":{\"for\":\"title\",\"arg\":\"never\"}}", .responses = &.{ before, no_log, done, after, lost }, .says = "The browser helper stopped." },
+        // Slow answers only: the call waits, and never answers from a view it saw earlier.
+        .{ .tool = "web_open", .args = "{\"url\":\"https://slow.test/\",\"timeout_ms\":2000}", .responses = &.{ gone, opened, loading }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = true },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = true },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"load\",\"timeout_ms\":2000}", .responses = &.{ loading, loading }, .then = error.Timeout, .says = "did not answer (Timeout); what became of pane 7", .waits = true },
+        // One answer cut short, then good ones: the call goes on.
+        .{ .tool = "web_open", .args = "{\"url\":\"https://after.test/\",\"snapshot\":\"none\"}", .responses = &.{ gone, opened, cut, after, no_log }, .code = null, .says = "https://after.test/" },
+        .{ .tool = "web_navigate", .args = NAVIGATE, .responses = &.{ before, no_log, done, cut, after }, .code = null, .says = "https://after.test/" },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"title\",\"arg\":\"After\"}", .responses = &.{ loading, cut, after }, .code = null, .says = "https://after.test/" },
+        // A budget that ends with the first look still looks once.
+        .{ .tool = "web_navigate", .args = "{\"pane\":7,\"url\":\"https://after.test/\",\"timeout_ms\":100}", .responses = &.{ before, no_log, done, after }, .code = null, .says = "https://after.test/" },
+        // An action's follow-up reads the tree after the load it started, not at a look without an answer.
+        .{ .tool = "web_act", .args = "{\"pane\":7,\"id\":3}", .responses = &.{ before, token, acted, cut, loading, cut, after, token, acted }, .then = error.ConnectFailed, .code = null, .says = "whether the page moved to another url is unknown" },
+        // A window that is attached and silent is not "no window attached".
+        .{ .tool = "web_tabs", .args = "{}", .responses = &.{}, .then = error.ConnectFailed, .says = "did not answer (ConnectFailed)" },
+    }, 0..) |case, i| case.check(arena) catch |err| {
+        std.debug.print("row {d}, {s} {s}: {s}\n", .{ i, case.tool, case.args, @errorName(err) });
+        failures += 1;
+    };
+    try t.expectEqual(@as(usize, 0), failures);
 }
 
 test "a network-change retry is a fact and a sentence, and does not block the load" {
@@ -11187,7 +11502,7 @@ test "the headless backend keeps one engine per route, keyed by its slug" {
     try tor.views.append(t.allocator, tv);
     tor.current = 2;
 
-    const vs = (try listViews(.{ .headless = tor }, arena)).?;
+    const vs = (try listViews(.{ .headless = tor }, arena)).views;
     try t.expectEqual(@as(usize, 2), vs.views.len);
     try t.expectEqualStrings("direct", vs.views[0].route);
     try t.expectEqualStrings("tor", vs.views[1].route);
@@ -11518,6 +11833,17 @@ test "web_close with a GUI closes one PAGE of the pane, and falls back to the pa
     try t.expect(std.mem.indexOf(u8, old.requests.items[2], "\"cmd\":\"close-pane\"") != null);
     const oparsed = try mcp.expectToolResultShape(arena, "web_close", old_out);
     try t.expect(oparsed.object.get("structuredContent").?.object.get("pane_closed").?.bool);
+
+    // By label: what is left is the listing minus what was closed. A
+    // second listing the window did not answer once read as "0 left".
+    const TWO_PANES = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":11,\"url\":\"https://a.example/\",\"active\":true},{\"pane\":8,\"view\":12,\"url\":\"https://b.example/\",\"active\":true}]}";
+    defer g_tabs.deinit(tabs_alloc);
+    try g_tabs.setLabel(tabs_alloc, tabKey(.gui, .{ .pane = 7, .view = 11 }), "scan", 0);
+    var labelled = ScriptedBackend{ .allocator = t.allocator, .responses = &.{ TWO_PANES, "{\"ok\":true,\"view\":11,\"pane_closed\":true}" } };
+    defer labelled.deinit();
+    const lparsed = try mcp.expectToolResultShape(arena, "web_close", try webTool(arena, labelled.backend(), "web_close", try jsonArgs(arena, "{\"label\":\"scan\"}")));
+    try t.expectEqual(@as(i64, 1), lparsed.object.get("structuredContent").?.object.get("count").?.integer);
+    try t.expectEqual(@as(i64, 1), lparsed.object.get("structuredContent").?.object.get("remaining").?.integer);
 }
 
 test "a GUI's Watch viewer is not one of this server's tabs" {

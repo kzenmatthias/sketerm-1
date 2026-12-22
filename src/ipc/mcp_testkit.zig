@@ -18,6 +18,8 @@ pub const FakeBackend = struct {
     /// Optional direct-transport failures aligned with `responses`.
     talk_failures: []const ?DirectTalkFailure = &.{},
     idx: usize = 0,
+    /// What every exchange past the script fails with.
+    then: anyerror = error.NoResponse,
     clock_ms: i64 = 0,
     /// False scripts a server with no GUI socket.
     gui_attached: bool = true,
@@ -26,7 +28,7 @@ pub const FakeBackend = struct {
     pub fn talk(ctx: *anyopaque, allocator: std.mem.Allocator, line: []const u8) anyerror![]u8 {
         const self: *FakeBackend = @ptrCast(@alignCast(ctx));
         try self.requests.append(self.allocator, try self.allocator.dupe(u8, line));
-        if (self.idx >= self.responses.len) return error.NoResponse;
+        if (self.idx >= self.responses.len) return self.then;
         const r = self.responses[self.idx];
         self.idx += 1;
         return allocator.dupe(u8, r);
@@ -52,7 +54,7 @@ pub const FakeBackend = struct {
             }
         }
         if (self.idx >= self.responses.len)
-            return .{ .failure = .{ .err = error.NoResponse, .delivery = .pre_delivery } };
+            return .{ .failure = .{ .err = self.then, .delivery = .pre_delivery } };
         const response = self.responses[self.idx];
         self.idx += 1;
         const owned = allocator.dupe(u8, response) catch

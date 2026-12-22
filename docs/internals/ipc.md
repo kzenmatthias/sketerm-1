@@ -713,6 +713,39 @@ peek, `web_wait for:"response"`. Cancellation and a step that fails with an erro
 machine (an unfinished web_open closes the tab nobody learned about); each call keeps its own
 timeout. Steps touch their tab, so an idle close never takes a tab a call is waiting on.
 
+**A waiting call holds the helper process its tab lives in, not only the tab.** A helper that
+dies takes its views along (`Engine.lost`), and `state` cannot tell a call that looks later: the
+next call on another tab starts the successor inside its own `ensure`, and the engine reads
+`.ready` again. Until 2026-12-22 a waiting call only looked at `state`, every 100 ms, so a call
+that got in between hid the loss: `web_open` and `web_wait` for `load`/`title` looked for their
+view until the budget ended, and `web_navigate` and that `web_open` then answered without an
+error, for a page nobody had loaded. `Pending.tab` is a `webdrive.WaitedTab` (view and
+`helper_gen`), and `Pending.step` asks `Engine.tabEnded` before and after every step, in one
+place for all four tools and all their phases. The answer is `unavailable`, "the browser helper
+stopped ...", with the exit status and stderr while no successor runs (after that they are the
+successor's). It is not retried: the server cannot know what the page or the script had done.
+`web_fetch` asks the same per url. A synchronous operation asks `Engine.liveView`, which puts
+the connection before the view, so a helper that dies under a `web_snapshot` is not "no web view
+with that id". In the GUI a pane outlives its helper, so `web-list` says it per page
+(`helper_lost`, `WebFace.helperLost`) and `lookAt` ends the wait; nothing restarts that helper
+until somebody reloads. A tab that closes under a call (a sign-in popup, a pane the user
+closes) ends it too, as `not_found`. `web_fetch` tabs are in no listing, so `lookAt` finds them
+in the engine: before, its `wait` for `load` or `title` was never met. smoke-mcp stage lh
+(`SKETERM_SMOKE_MCP_WEBLOST_ONLY`) kills the helper under all five and forces the order: a
+`web_download` keeps the server loop busy while the helper dies, with the `web_open` that starts
+the successor behind it in the same write.
+
+**A GUI window can stop answering too, and its silence says nothing about the page.**
+`listViews` tells `gone` (nothing listens on the socket, or the GUI refuses `web-list`) from
+`missed` (a timeout, an answer cut short), and `lookAt` hands both to every waiting call: `gone`
+ends it at once, `missed` is looked at again and becomes the answer only when the budget ends on
+it (`SettleStep.next`, `WaitProbe.expired`). Both answer `unavailable`, also when the wait is
+only the `wait` option of a `web_open` or `web_navigate` (`WaitOutcome.gone`). Until 2026-12-22
+both were one null: `web_navigate` read it as done and answered `settled: true` with the page
+before the navigation, `web_open` and `web_wait` waited out their budget. One exchange with a
+window that hangs still takes up to `RealBackend.TALK_TIMEOUT_MS`, whatever the call's own budget
+is.
+
 ## Closing stdin ends the server at once, a call in flight included (`stdinrelay.zig`, `Watchdog.hangup`, fact `stdin_eof_ends_session`)
 
 The serve loop never reads fd 0 itself: a relay thread copies stdin into a pipe the loop polls,

@@ -1410,6 +1410,10 @@ const WebViewInfo = struct {
     /// Why a load is held or failed (`navfault`); absent when neither.
     cert: ?navfault.CertWire,
     load_error: ?navfault.LoadErrWire,
+    /// Why the helper of this page is gone: the pane stands without a page
+    /// and only a reload brings one back. Absent while there is a helper,
+    /// or one is starting.
+    helper_lost: ?[]const u8,
     /// This tab's network route in web/route.zig text; "direct" for a
     /// plain tab. `web_tabs` shows it and `web_open route:` sets it.
     route: []const u8,
@@ -1458,6 +1462,7 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
                         .load_seq = face.load_seq,
                         .cert = if (face.cert_rec) |*rec| rec.wire() else null,
                         .load_error = if (face.load_error_rec) |*rec| rec.wire() else null,
+                        .helper_lost = face.helperLost(),
                         .route = face.routeSpec().format(try arena.alloc(u8, webroute.MAX_TEXT)) orelse face.routeSpec().kind.word(),
                         .observed = face.observed,
                     });

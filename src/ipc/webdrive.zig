@@ -165,6 +165,18 @@ pub const MISSING_MSG =
 
 pub const LOST_MSG = "the browser helper stopped (it is restarted on the next web tool call)";
 
+/// The same loss, told to a call that was waiting when it happened and
+/// looks only after another call has started the next helper.
+pub const LOST_IN_CALL_MSG = "the browser helper stopped while this call was waiting, and the tab it waited on is gone (the next helper already runs; web_open opens a new tab)";
+
+/// The tab a call waits on, held with the helper process it lives in.
+/// `Engine.state` cannot say later that this helper died: another call may
+/// have started the next one by then, and it reads `.ready` again.
+pub const WaitedTab = struct { view: u32, helper: u32 };
+
+/// How a waited-on tab ended.
+pub const TabEnd = enum { helper_stopped, closed };
+
 pub const OpKind = enum(u3) { snapshot, act, expand, query, read, eval };
 
 const N_KINDS = 6;
@@ -2559,6 +2571,26 @@ pub const Engine = struct {
         return null;
     }
 
+    /// Hold the open view `id` for a call that is about to wait on it.
+    pub fn waitOn(self: *const Engine, id: u32) WaitedTab {
+        return .{ .view = id, .helper = self.helper_gen };
+    }
+
+    /// How `tab` ended, null while it is open. View ids are never reused
+    /// and a lost helper's views go with it, so a missing view is the end.
+    pub fn tabEnded(self: *Engine, tab: WaitedTab) ?TabEnd {
+        if (self.findView(tab.view) != null) return null;
+        return if (self.state == .unavailable or self.helper_gen != tab.helper) .helper_stopped else .closed;
+    }
+
+    /// The view an operation in progress works on. The connection comes
+    /// first: a helper that died took its views along, and that is not
+    /// "no view with that id".
+    fn liveView(self: *Engine, id: u32) error{ Unavailable, NoView }!*View {
+        if (self.state != .ready) return error.Unavailable;
+        return self.findView(id) orelse error.NoView;
+    }
+
     /// Make `id` what a handle-less call resolves to. Called whenever a
     /// tool addresses a view, so "current" tracks what the caller is
     /// actually working on rather than what it opened first.
@@ -3390,8 +3422,7 @@ pub const Engine = struct {
         };
         const deadline = clock.nowMs() + @max(budget_ms, 0);
         while (true) {
-            if (self.state != .ready) return error.Unavailable;
-            const v = self.findView(id) orelse return error.NoView;
+            const v = try self.liveView(id);
             if (v.create_failed != null) return error.PolicyRefused;
             if (v.pol_reply) |ev| if (ev.serial == serial) return ev;
             const left = deadline - clock.nowMs();
@@ -3437,8 +3468,7 @@ pub const Engine = struct {
             self.send(proto.NetPolicyReq{ .view = id }) catch return error.Unavailable;
             const deadline = clock.nowMs() + @max(budget_ms, 0);
             while (true) {
-                if (self.state != .ready) return error.Unavailable;
-                const live = self.findView(id) orelse return error.NoView;
+                const live = try self.liveView(id);
                 if (live.pol_seen != seen) return live;
                 const left = deadline - clock.nowMs();
                 if (left <= 0) return error.PolicyAckTimeout;
@@ -3595,12 +3625,11 @@ pub const Engine = struct {
     fn awaitMotionDone(self: *Engine, arena: std.mem.Allocator, id: u32, req: u32, budget_ms: i64) !MotionScrollOut {
         const deadline = clock.nowMs() + @max(budget_ms, 1_000);
         while (true) {
-            const live = self.findView(id) orelse return error.NoView;
+            const live = try self.liveView(id);
             if (live.motion_done) |d| if (d.req == req) {
                 live.motion_done = null;
                 return .{ .ok = d.ok, .duration_ms = d.duration_ms, .msg = try arena.dupe(u8, d.msg()) };
             };
-            if (self.state != .ready) return error.Unavailable;
             if (clock.nowMs() >= deadline) return error.Timeout;
             self.pumpOnce(40);
         }
@@ -3670,10 +3699,9 @@ pub const Engine = struct {
         if (self.findView(view_id) == null) return error.NoView;
         const deadline = clock.nowMs() + @max(budget_ms, 0);
         while (true) {
-            const v = self.findView(view_id) orelse return error.NoView;
+            const v = try self.liveView(view_id);
             if (v.buf_fd >= 0 and v.frame_gen != 0 and v.frame_gen != since) break;
             if (clock.nowMs() >= deadline) return null;
-            if (self.state != .ready) return error.Unavailable;
             self.pumpOnce(20);
         }
         const v = self.findView(view_id) orelse return error.NoView;
@@ -4230,7 +4258,7 @@ pub const Engine = struct {
             self.pumpOnce(40);
             break;
         }
-        const current = self.findView(id) orelse return error.NoView;
+        const current = try self.liveView(id);
         return .{ .enabled = current.net_enabled, .blocked = current.net_blocked, .total = current.net_total, .rules = current.net_rules };
     }
 
@@ -4254,13 +4282,11 @@ pub const Engine = struct {
         }
         const deadline = clock.nowMs() + @max(budget_ms, 100);
         while (clock.nowMs() < deadline) {
-            if (self.findView(id)) |vv| {
-                if (vv.net_log) |json| {
-                    vv.net_log_waiting = false;
-                    return arena.dupe(u8, json);
-                }
-            } else return error.NoView;
-            if (self.state != .ready) return error.Unavailable;
+            const vv = try self.liveView(id);
+            if (vv.net_log) |json| {
+                vv.net_log_waiting = false;
+                return arena.dupe(u8, json);
+            }
             self.pumpOnce(40);
         }
         return error.Timeout;
@@ -4314,7 +4340,7 @@ pub const Engine = struct {
         }) catch return error.Unavailable;
         const deadline = clock.nowMs() + @max(budget_ms, 1);
         while (clock.nowMs() < deadline) {
-            const live = self.findView(id) orelse return error.NoView;
+            const live = try self.liveView(id);
             if (live.stream_reply) |raw| {
                 const reply = try proto.decode(proto.EvStreamOpen, try arena.dupe(u8, raw));
                 if (reply.err.len == 0) {
@@ -4326,7 +4352,6 @@ pub const Engine = struct {
                 } else if (reply.path.len != 0 or reply.token.len != 0) return error.BadStreamReply;
                 return reply;
             }
-            if (self.state != .ready) return error.Unavailable;
             self.pumpOnce(@intCast(@min(40, @max(0, deadline - clock.nowMs()))));
         }
         return error.Timeout;
@@ -4353,14 +4378,13 @@ pub const Engine = struct {
         }) catch return error.Unavailable;
         const deadline = clock.nowMs() + @max(budget_ms, 100);
         while (clock.nowMs() < deadline) {
-            const vv = self.findView(id) orelse return error.NoView;
+            const vv = try self.liveView(id);
             if (vv.cap_list) |raw| {
                 // Owned by the arena from here: the view's copy is
                 // replaced by the next reply.
                 const mine = try arena.dupe(u8, raw);
                 return proto.CaptureList.decodeAlloc(mine, arena) catch error.Unavailable;
             }
-            if (self.state != .ready) return error.Unavailable;
             self.pumpOnce(40);
         }
         return error.Timeout;
@@ -4380,7 +4404,7 @@ pub const Engine = struct {
         self.send(proto.CaptureBodyReq{ .view = id, .seq = seq, .part = @intFromEnum(part), .offset = offset, .max = max }) catch return error.Unavailable;
         const deadline = clock.nowMs() + @max(budget_ms, 100);
         while (clock.nowMs() < deadline) {
-            const vv = self.findView(id) orelse return error.NoView;
+            const vv = try self.liveView(id);
             if (vv.cap_body) |raw| {
                 const mine = try arena.dupe(u8, raw);
                 self.gpa.free(raw);
@@ -4389,7 +4413,6 @@ pub const Engine = struct {
                 if (b.seq == seq and b.part == @intFromEnum(part) and b.offset == offset) return b;
                 continue;
             }
-            if (self.state != .ready) return error.Unavailable;
             self.pumpOnce(40);
         }
         return error.Timeout;
@@ -4531,7 +4554,7 @@ pub const Engine = struct {
     /// it is still out. Every non-null return (and every error) ends the
     /// op; dispatching what the helper sent is the caller's (`pumpOnce`).
     pub fn pollOp(self: *Engine, arena: std.mem.Allocator, t: OpTicket) !?OpOut {
-        const vv = self.findView(t.view) orelse return error.NoView;
+        const vv = try self.liveView(t.view);
         if (vv.inbox[t.ki]) |sem| {
             vv.inbox[t.ki] = null;
             defer self.gpa.free(sem.text);
@@ -4546,10 +4569,6 @@ pub const Engine = struct {
                 .duration_ms = sem.duration_ms,
                 .total = sem.total,
             };
-        }
-        if (self.state != .ready) {
-            self.finishWait(t.view, t.ki, t.request, false);
-            return error.Unavailable;
         }
         if (clock.nowMs() >= t.deadline) {
             self.finishWait(t.view, t.ki, t.request, true);
@@ -5468,6 +5487,33 @@ test "wait cleanup tolerates a view destroyed while the operation ran" {
 // FRAMES, because context publication has no ack and its correctness IS
 // the byte order on the wire.
 
+/// Test rig: put `eng` on a fresh socket, `.ready`, as the start of the
+/// next helper would. `peer` is the helper's end; the one before it is
+/// closed. Public for the tests of the calls that wait on an engine.
+pub fn testConnect(eng: *Engine, peer: *c_int) !void {
+    var fds: [2]c_int = undefined;
+    if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) != 0) return error.SkipZigTest;
+    if (peer.* >= 0) _ = c.close(peer.*);
+    if (eng.fd >= 0) _ = c.close(eng.fd);
+    eng.fd = fds[0];
+    // Exactly what startHelper does to the real socket: `ensure`
+    // drains the fd on every call, and a blocking one would park
+    // there forever with no helper to answer.
+    _ = c.fcntl(eng.fd, c.F_SETFL, c.O_NONBLOCK);
+    peer.* = fds[1];
+    testHandshake(eng, true, true);
+}
+
+/// Bring the engine to `.ready` as a fresh helper generation would.
+fn testHandshake(eng: *Engine, contexts: bool, fail_closed: bool) void {
+    eng.state = .ready;
+    eng.helper_gen +%= 1;
+    eng.caps.setPresent(.semantic, true);
+    eng.caps.setPresent(.view_create_url, true);
+    eng.caps.setPresent(.contexts, contexts);
+    eng.caps.setPresent(.contexts_fail_closed, fail_closed);
+}
+
 const EnvSave = @import("../util/env.zig").Saved;
 
 const Pair = struct {
@@ -5485,30 +5531,16 @@ const Pair = struct {
         try self.saved_state.override("XDG_STATE_HOME", @ptrCast(&self.tmpl));
         errdefer self.saved_state.restore();
 
-        var fds: [2]c_int = undefined;
-        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) != 0) return error.SkipZigTest;
         self.eng = try Engine.init(gpa, "/tmp/webdrive-test", "unit", null, .{});
-        self.eng.fd = fds[0];
-        // Exactly what startHelper does to the real socket: `ensure`
-        // drains the fd on every call, and a blocking one would park
-        // there forever with no helper to answer.
-        _ = c.fcntl(self.eng.fd, c.F_SETFL, c.O_NONBLOCK);
-        self.peer = fds[1];
-        self.handshake(true, true);
+        errdefer self.eng.deinit();
+        try testConnect(&self.eng, &self.peer);
         return self;
     }
 
     /// A fresh socket + handshake, as a restarted helper would be:
     /// `lost` closed the old fd, so nothing could be sent over it.
     fn reconnect(self: *Pair) void {
-        var fds: [2]c_int = undefined;
-        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) != 0) return;
-        if (self.peer >= 0) _ = c.close(self.peer);
-        if (self.eng.fd >= 0) _ = c.close(self.eng.fd);
-        self.eng.fd = fds[0];
-        _ = c.fcntl(self.eng.fd, c.F_SETFL, c.O_NONBLOCK);
-        self.peer = fds[1];
-        self.handshake(true, true);
+        testConnect(&self.eng, &self.peer) catch {};
     }
 
     /// The scratch state dir, read off THIS copy of the struct (the
@@ -5517,14 +5549,8 @@ const Pair = struct {
         return std.mem.span(@as([*:0]const u8, @ptrCast(&self.tmpl)));
     }
 
-    /// Bring the engine to `.ready` as a fresh helper generation would.
     fn handshake(self: *Pair, contexts: bool, fail_closed: bool) void {
-        self.eng.state = .ready;
-        self.eng.helper_gen +%= 1;
-        self.eng.caps.setPresent(.semantic, true);
-        self.eng.caps.setPresent(.view_create_url, true);
-        self.eng.caps.setPresent(.contexts, contexts);
-        self.eng.caps.setPresent(.contexts_fail_closed, fail_closed);
+        testHandshake(&self.eng, contexts, fail_closed);
     }
 
     fn deinit(self: *Pair) void {
@@ -8040,4 +8066,36 @@ test "a screenshot is fenced by the helper's repaint answer, and takes the grace
     pair.eng.caps.remove(.frame_repaint);
     try std.testing.expect(!(try pair.eng.screenshotPng(arena, view.id, 200)).repainted);
     try std.testing.expectEqual(@as(usize, 0), pair.drain(&buf).len);
+}
+
+test "a waited-on tab says that its helper died, also once the next one runs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const t = std.testing;
+    var pair = try Pair.init(t.allocator);
+    defer pair.deinit();
+    const view = try pair.eng.openViewIn("https://site.example/", 800, 600, .default, null);
+    const tab = pair.eng.waitOn(view.id);
+    const op = try pair.eng.startOp(tab.view, .{ .kind = .snapshot }, 60_000);
+    try t.expect(pair.eng.tabEnded(tab) == null);
+    try t.expect(try pair.eng.pollOp(arena_state.allocator(), op) == null);
+
+    // The helper dies. An operation it still owed says so, not "no such view".
+    _ = c.close(pair.peer);
+    pair.peer = -1;
+    pair.eng.pumpOnce(0);
+    try t.expectEqual(TabEnd.helper_stopped, pair.eng.tabEnded(tab).?);
+    try t.expectError(error.Unavailable, pair.eng.pollOp(arena_state.allocator(), op));
+
+    // Another call starts the next one before the first call looks: the
+    // engine is `.ready` and only the tab still knows.
+    pair.reconnect();
+    try t.expect(pair.eng.state == .ready);
+    try t.expectEqual(TabEnd.helper_stopped, pair.eng.tabEnded(tab).?);
+
+    // A tab that merely closed is no stopped helper.
+    const next = try pair.eng.openViewIn("https://site.example/", 800, 600, .default, null);
+    const closed = pair.eng.waitOn(next.id);
+    pair.eng.closeView(next.id);
+    try t.expectEqual(TabEnd.closed, pair.eng.tabEnded(closed).?);
 }
